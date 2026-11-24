@@ -23,6 +23,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChannelPickerModelList(t *testing.T) {
+	db, _ := openTaskDialectDatabase(t, &model.User{}, &model.Channel{})
+	oldDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = oldDB })
+	admin := model.User{Username: "channel-picker-admin", Role: common.RoleAdminUser}
+	require.NoError(t, db.Create(&admin).Error)
+	ch := model.Channel{Name: "East", Key: "private-key", Models: "gemini-pro,gemini-flash"}
+	require.NoError(t, db.Create(&ch).Error)
+	query := func(userID int, suffix string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/channel/channel-name-list"+suffix, nil)
+		common.SetContextKey(c, constant.ContextKeyUserId, userID)
+		GetNameIdList(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		return w.Body.String()
+	}
+	basic := fmt.Sprintf(`{"id":%d,"name":"East","status":%d}`, ch.Id, ch.Status)
+	withModels := fmt.Sprintf(`{"id":%d,"name":"East","status":%d,"models":"gemini-pro,gemini-flash"}`, ch.Id, ch.Status)
+	for _, tc := range []struct {
+		userID int
+		suffix string
+		want   string
+	}{
+		{admin.Id, "", "[" + basic + "]"},
+		{admin.Id, "?include_models=true", "[" + withModels + "]"},
+		{0, "?include_models=true", "[]"},
+	} {
+		var result struct {
+			Success bool
+			Data    common.RawMessage
+		}
+		require.NoError(t, common.UnmarshalJsonStr(query(tc.userID, tc.suffix), &result))
+		require.True(t, result.Success)
+		assert.JSONEq(t, tc.want, string(result.Data))
+	}
+}
+
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	originalBaseURLs := constant.ChannelBaseURLs
 	constant.ChannelBaseURLs = append([]string(nil), originalBaseURLs...)

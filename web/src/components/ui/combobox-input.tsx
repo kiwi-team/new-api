@@ -30,6 +30,8 @@ export type ComboboxInputOption = {
   icon?: React.ReactNode
   disabled?: boolean
   description?: string
+  /** Additional text to search without including it in the displayed label. */
+  searchText?: string
 }
 
 interface ComboboxInputProps {
@@ -41,7 +43,7 @@ interface ComboboxInputProps {
   className?: string
   popupClassName?: string
   id?: string
-  allowCustomValue?: boolean
+  allowCustomValue?: boolean | ((value: string) => boolean)
   openOnFocus?: boolean
   type?: React.HTMLInputTypeAttribute
   clearable?: boolean
@@ -96,6 +98,10 @@ export function ComboboxInput({
     [options, value]
   )
   const displayValue = open ? searchValue : (selectedOption?.label ?? value)
+  const acceptsCustomValue = (input: string) =>
+    typeof allowCustomValue === 'function'
+      ? allowCustomValue(input.trim())
+      : allowCustomValue
 
   const filteredOptions = React.useMemo(() => {
     if (!searchChanged || !searchValue.trim()) return options
@@ -103,7 +109,8 @@ export function ComboboxInput({
     return options.filter(
       (option) =>
         option.label.toLowerCase().includes(search) ||
-        option.value.toLowerCase().includes(search)
+        option.value.toLowerCase().includes(search) ||
+        option.searchText?.toLowerCase().includes(search)
     )
   }, [options, searchValue, searchChanged])
 
@@ -194,7 +201,7 @@ export function ComboboxInput({
         if (highlightedIndex >= 0 && filteredOptions[highlightedIndex]) {
           e.preventDefault()
           handleSelect(filteredOptions[highlightedIndex].value)
-        } else if (allowCustomValue && searchValue.trim()) {
+        } else if (acceptsCustomValue(searchValue) && searchValue.trim()) {
           e.preventDefault()
           handleSelect(searchValue.trim())
         } else {
@@ -223,7 +230,9 @@ export function ComboboxInput({
   const showDropdown =
     open &&
     !disabled &&
-    (filteredOptions.length > 0 || (allowCustomValue && searchValue.trim()))
+    (filteredOptions.length > 0 ||
+      typeof allowCustomValue === 'function' ||
+      (allowCustomValue && searchValue.trim()))
 
   return (
     <div ref={containerRef} className='relative'>
@@ -255,7 +264,7 @@ export function ComboboxInput({
           setSearchValue(nextValue)
           setSearchChanged(true)
           if (allowCustomValue) {
-            onValueChange(nextValue)
+            onValueChange(acceptsCustomValue(nextValue) ? nextValue : '')
           }
           if (!open) setOpen(true)
         }}
@@ -359,7 +368,7 @@ export function ComboboxInput({
             ) : (
               <div className='px-2 py-6 text-center text-sm'>
                 {t(emptyText)}
-                {allowCustomValue && searchValue.trim() && (
+                {acceptsCustomValue(searchValue) && searchValue.trim() && (
                   <div className='text-muted-foreground mt-1 text-xs'>
                     {t('Press Enter to use "{{value}}"', {
                       value: searchValue.trim(),

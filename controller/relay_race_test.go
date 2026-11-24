@@ -29,6 +29,7 @@ func TestRaceResponseWriterWaitsForMeaningfulSSEData(t *testing.T) {
 
 	_, err := writer.WriteString(": PING\n\n")
 	require.NoError(t, err)
+	assert.False(t, writer.Written())
 	assert.Empty(t, recorder.Body.String())
 	select {
 	case <-coordinator.winnerCh:
@@ -42,6 +43,24 @@ func TestRaceResponseWriterWaitsForMeaningfulSSEData(t *testing.T) {
 	assert.Equal(t, 11, winner.channelId)
 	assert.Equal(t, "winner", child.GetString(common.KeyChannelRaceResult))
 	assert.Contains(t, recorder.Body.String(), `data: {"ok":true}`)
+}
+
+func TestRaceBufferedHeartbeatBeforeUpstreamRejection(t *testing.T) {
+	parent, _ := gin.CreateTestContext(httptest.NewRecorder())
+	coordinator := &raceCoordinator{winnerCh: make(chan raceWinner, 1)}
+	writer := newRaceResponseWriter(parent.Writer, coordinator, &raceLogState{}, "", raceWinner{}, parent.Copy())
+	writer.Header().Set("Content-Type", "text/event-stream")
+	writer.WriteHeader(http.StatusOK)
+	_, err := writer.WriteString(": PING\n\n")
+	require.NoError(t, err)
+	require.False(t, writer.Written())
+	writer.WriteHeader(http.StatusUnauthorized)
+	_, err = writer.WriteString(`{"error":"unauthorized"}`)
+	require.NoError(t, err)
+	status, _, body := writer.errorSnapshot()
+	assert.Equal(t, http.StatusUnauthorized, status)
+	assert.JSONEq(t, `{"error":"unauthorized"}`, string(body))
+	assert.False(t, parent.Writer.Written())
 }
 
 func TestRaceResponseWriterOnlyForwardsOneWinner(t *testing.T) {

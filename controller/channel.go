@@ -80,29 +80,26 @@ func clearChannelInfo(channel *model.Channel) {
 }
 
 func GetNameIdList(c *gin.Context) {
-	var channels []struct {
-		Id     int    `json:"id"`
+	type channelOption struct {
+		ID     int    `json:"id"`
 		Name   string `json:"name"`
 		Status int    `json:"status"`
+		Models string `json:"models,omitempty"`
 	}
-	isAdmin := model.IsAdmin(common.GetContextKeyInt(c, constant.ContextKeyUserId))
-	if isAdmin {
-		err := model.DB.Model(&model.Channel{}).Select("id, name, status").Order("id asc").Find(&channels).Error
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		common.ApiSuccess(c, channels)
-		return
-	} else {
-		channels = make([]struct {
-			Id     int    `json:"id"`
-			Name   string `json:"name"`
-			Status int    `json:"status"`
-		}, 0)
+	channels := make([]channelOption, 0)
+	if !model.IsAdmin(common.GetContextKeyInt(c, constant.ContextKeyUserId)) {
 		common.ApiSuccess(c, channels)
 		return
 	}
+	columns := []string{"id", "name", "status"}
+	if c.Query("include_models") == "true" {
+		columns = append(columns, "models")
+	}
+	if err := model.DB.Model(&model.Channel{}).Select(columns).Order("id asc").Find(&channels).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, channels)
 }
 
 func channelIDsFromChannels(channels []*model.Channel) []int {

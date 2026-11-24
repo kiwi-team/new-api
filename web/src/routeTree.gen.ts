@@ -56,6 +56,7 @@ import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authent
 import { Route as AuthenticatedProjectBudgetIndexRouteImport } from './routes/_authenticated/project-budget/index'
 import { Route as AuthenticatedQuotaStatisticsIndexRouteImport } from './routes/_authenticated/quota-statistics/index'
 import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
+import { Route as AuthenticatedRequestDebugIndexRouteImport } from './routes/_authenticated/request-debug/index'
 import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
 import { Route as AuthenticatedSettlementConfigIndexRouteImport } from './routes/_authenticated/settlement-config/index'
@@ -341,6 +342,12 @@ const AuthenticatedRedemptionCodesIndexRoute =
     path: '/redemption-codes/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedRequestDebugIndexRoute =
+  AuthenticatedRequestDebugIndexRouteImport.update({
+    id: '/request-debug/',
+    path: '/request-debug/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedRequestProcessingIndexRoute =
   AuthenticatedRequestProcessingIndexRouteImport.update({
     id: '/request-processing/',
@@ -574,6 +581,7 @@ export interface FileRoutesByFullPath {
   '/project-budget/': typeof AuthenticatedProjectBudgetIndexRoute
   '/quota-statistics/': typeof AuthenticatedQuotaStatisticsIndexRoute
   '/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
+  '/request-debug/': typeof AuthenticatedRequestDebugIndexRoute
   '/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/security/': typeof AuthenticatedSecurityIndexRoute
   '/settlement-config/': typeof AuthenticatedSettlementConfigIndexRoute
@@ -651,6 +659,7 @@ export interface FileRoutesByTo {
   '/project-budget': typeof AuthenticatedProjectBudgetIndexRoute
   '/quota-statistics': typeof AuthenticatedQuotaStatisticsIndexRoute
   '/redemption-codes': typeof AuthenticatedRedemptionCodesIndexRoute
+  '/request-debug': typeof AuthenticatedRequestDebugIndexRoute
   '/request-processing': typeof AuthenticatedRequestProcessingIndexRoute
   '/security': typeof AuthenticatedSecurityIndexRoute
   '/settlement-config': typeof AuthenticatedSettlementConfigIndexRoute
@@ -732,6 +741,7 @@ export interface FileRoutesById {
   '/_authenticated/project-budget/': typeof AuthenticatedProjectBudgetIndexRoute
   '/_authenticated/quota-statistics/': typeof AuthenticatedQuotaStatisticsIndexRoute
   '/_authenticated/redemption-codes/': typeof AuthenticatedRedemptionCodesIndexRoute
+  '/_authenticated/request-debug/': typeof AuthenticatedRequestDebugIndexRoute
   '/_authenticated/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/_authenticated/security/': typeof AuthenticatedSecurityIndexRoute
   '/_authenticated/settlement-config/': typeof AuthenticatedSettlementConfigIndexRoute
@@ -812,6 +822,7 @@ export interface FileRouteTypes {
     | '/project-budget/'
     | '/quota-statistics/'
     | '/redemption-codes/'
+    | '/request-debug/'
     | '/request-processing/'
     | '/security/'
     | '/settlement-config/'
@@ -889,6 +900,7 @@ export interface FileRouteTypes {
     | '/project-budget'
     | '/quota-statistics'
     | '/redemption-codes'
+    | '/request-debug'
     | '/request-processing'
     | '/security'
     | '/settlement-config'
@@ -969,6 +981,7 @@ export interface FileRouteTypes {
     | '/_authenticated/project-budget/'
     | '/_authenticated/quota-statistics/'
     | '/_authenticated/redemption-codes/'
+    | '/_authenticated/request-debug/'
     | '/_authenticated/request-processing/'
     | '/_authenticated/security/'
     | '/_authenticated/settlement-config/'
@@ -1350,6 +1363,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRedemptionCodesIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/request-debug/': {
+      id: '/_authenticated/request-debug/'
+      path: '/request-debug'
+      fullPath: '/request-debug/'
+      preLoaderRoute: typeof AuthenticatedRequestDebugIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/request-processing/': {
       id: '/_authenticated/request-processing/'
       path: '/request-processing'
@@ -1686,6 +1706,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedProjectBudgetIndexRoute: typeof AuthenticatedProjectBudgetIndexRoute
   AuthenticatedQuotaStatisticsIndexRoute: typeof AuthenticatedQuotaStatisticsIndexRoute
   AuthenticatedRedemptionCodesIndexRoute: typeof AuthenticatedRedemptionCodesIndexRoute
+  AuthenticatedRequestDebugIndexRoute: typeof AuthenticatedRequestDebugIndexRoute
   AuthenticatedRequestProcessingIndexRoute: typeof AuthenticatedRequestProcessingIndexRoute
   AuthenticatedSecurityIndexRoute: typeof AuthenticatedSecurityIndexRoute
   AuthenticatedSettlementConfigIndexRoute: typeof AuthenticatedSettlementConfigIndexRoute
@@ -1734,6 +1755,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
     AuthenticatedQuotaStatisticsIndexRoute,
   AuthenticatedRedemptionCodesIndexRoute:
     AuthenticatedRedemptionCodesIndexRoute,
+  AuthenticatedRequestDebugIndexRoute: AuthenticatedRequestDebugIndexRoute,
   AuthenticatedRequestProcessingIndexRoute:
     AuthenticatedRequestProcessingIndexRoute,
   AuthenticatedSecurityIndexRoute: AuthenticatedSecurityIndexRoute,

@@ -600,6 +600,11 @@ func SetApiRouter(router *gin.Engine) {
 		debugRoute := apiRouter.Group("/debug")
 		debugRoute.Use(middleware.RootAuth())
 		{
+			debugRoute.GET("/request-preview-channels", controller.ListChatPreviewChannels)
+			debugRoute.POST("/request-previews/channel/:id", controller.CreateChatRequestPreview)
+			debugRoute.GET("/request-previews", controller.ListChatRequestPreviews)
+			debugRoute.GET("/request-previews/:id", controller.ReadChatRequestPreview)
+			debugRoute.GET("/request-previews/:id/body", controller.DownloadChatRequestPreview)
 			// 渠道和 Key 信息
 			debugRoute.GET("/channels", controller.GetDebugChannels)
 			debugRoute.GET("/keys", controller.GetDebugKeys)

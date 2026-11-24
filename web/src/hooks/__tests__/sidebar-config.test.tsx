@@ -305,6 +305,7 @@ describe('merged sidebar navigation', () => {
     ])
     expect(routesByGroup.admin).toEqual([
       '/channels',
+      '/request-debug',
       '/models/metadata',
       '/models/deployments',
       '/users',

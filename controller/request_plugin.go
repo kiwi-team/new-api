@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
 	"github.com/gin-gonic/gin"
@@ -206,8 +208,9 @@ func DryRunRequestPlugins(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	var body map[string]any
-	if request.Format == "" || request.Model == "" || common.Unmarshal(request.Body, &body) != nil || body == nil {
+	// The envelope decoder validated Body. Checking its JSON type avoids
+	// decoding a potentially large request into an unused map.
+	if request.Format == "" || request.Model == "" || common.GetJsonType(request.Body) != "object" {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("A dry run needs a format, a model and a JSON object body"))
 		return
 	}
@@ -249,6 +252,22 @@ func DryRunRequestPlugins(c *gin.Context) {
 			return
 		}
 		input.Channel = &jsplugin.TransformChannel{ID: channel.Id, Type: channel.Type}
+		path, _, _ := strings.Cut(request.Path, "?")
+		if request.Format == string(types.RelayFormatOpenAI) && (path == "" || strings.TrimSuffix(path, "/") == "/v1/chat/completions") {
+			session := requestplugin.NewDryRunSession(input)
+			preview, apiErr := prepareChatRequestPreview(c, channel, bytes.NewReader(request.Body), request.Model, request.Group, session.Plan)
+			if apiErr != nil && !session.Stopped() {
+				common.ApiErrorStatus(c, apiErr.StatusCode, apiErr)
+				return
+			}
+			result := session.Finish(c.Request.Context())
+			if preview != nil {
+				result.Body = preview.Body
+				result.UpstreamPath = preview.Path
+			}
+			common.ApiSuccess(c, result)
+			return
+		}
 		input.Bound = channel.GetSetting().RequestPlugins
 	}
 	common.ApiSuccess(c, requestplugin.DryRun(c.Request.Context(), input))

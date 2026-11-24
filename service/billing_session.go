@@ -170,7 +170,7 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 
 	if s.relayInfo != nil {
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
-		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0 || s.relayInfo.RelayFormat == types.RelayFormatOpenAIRealtime
+		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0 || s.relayInfo.RelayFormat == types.RelayFormatOpenAIRealtime || s.relayInfo.RelayFormat == types.RelayFormatOpenAILive
 	}
 	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
 		return nil

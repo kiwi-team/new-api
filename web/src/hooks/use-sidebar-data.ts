@@ -20,6 +20,7 @@ import {
   Activity,
   Box,
   Boxes,
+  Bug,
   ChartColumn,
   ChartLine,
   ClipboardList,
@@ -225,6 +226,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/channels',
             icon: Radio,
             pageKeys: ['channel'],
+          },
+          {
+            title: t('Request debugger'),
+            url: '/request-debug',
+            icon: Bug,
+            requiredRole: ROLE.SUPER_ADMIN,
           },
           {
             title: t('Models'),

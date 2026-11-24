@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,8 +9,10 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -21,12 +24,15 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestShouldRetryHonorsPinRetryMode(t *testing.T) {
@@ -174,10 +180,15 @@ func TestExplicitChannelRoutesIgnoreRetryStatusCodes(t *testing.T) {
 	}
 }
 
-func TestExplicitChannelRouteRetriesUpstreamRejections(t *testing.T) {
+func setupGeminiRouteTest(t *testing.T) *gorm.DB {
+	t.Helper()
 	require.NoError(t, i18n.Init())
 	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	db := modelManagementDB(t, "sqlite", "")
+	metrics := config.GlobalConfig.Get("perf_metrics_setting").(*perf_metrics_setting.PerfMetricsSetting)
+	previousMetrics := metrics.Enabled
+	metrics.Enabled = false
+	t.Cleanup(func() { metrics.Enabled = previousMetrics })
 	require.NoError(t, db.AutoMigrate(&model.SettlementConfig{}))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gemini-route-test":0}`))
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "route-test", Group: "default"}).Error)
@@ -207,6 +218,11 @@ func TestExplicitChannelRouteRetriesUpstreamRejections(t *testing.T) {
 	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
 	common.OptionMap["GeminiFileRouting"] = `{"enabled":true,"mode":"forward","chat_model_patterns":["gemini-route-test"]}`
 	service.InitHttpClient()
+	return db
+}
+
+func TestExplicitChannelRouteRetriesUpstreamRejections(t *testing.T) {
+	db := setupGeminiRouteTest(t)
 	var firstStatus, secondStatus atomic.Int32
 	var calls [3]atomic.Int32
 	for i := range calls {
@@ -312,6 +328,164 @@ func TestExplicitChannelRouteRetriesUpstreamRejections(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestNativeGeminiInlineChannelRace(t *testing.T) {
+	db := setupGeminiRouteTest(t)
+	require.NoError(t, db.AutoMigrate(&model.ErrorLog{}))
+	const modelName = "gemini-3.1-flash-image"
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gemini-3.1-flash-image":0}`))
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const inline = `{"inline_data":{"mime_type":"image/png","data":"iVBORw0KGgo="}}`
+	const remote = `{"fileData":{"mimeType":"image/png","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/test"}}`
+	for _, tc := range []struct {
+		name, first        string
+		extraPart, cache   string
+		stream             bool
+		wantStatus, winner int // winner is the one-based position in the channel group
+		wantCalls          [2]int32
+	}{
+		{name: "invalid port", first: "dial", wantStatus: 200, winner: 2, wantCalls: [2]int32{0, 1}},
+		{name: "explicit rejection", first: "401", wantStatus: 200, winner: 2, wantCalls: [2]int32{1, 1}},
+		{name: "slow first still running when second wins", first: "wait", wantStatus: 200, winner: 2, wantCalls: [2]int32{1, 1}},
+		{name: "first succeeds", first: "ok", wantStatus: 200, winner: 1, wantCalls: [2]int32{1, 0}},
+		{name: "large first SSE image", first: "ok", stream: true, wantStatus: 200, winner: 1, wantCalls: [2]int32{1, 0}},
+		{name: "submitted then disconnected", first: "disconnect", wantStatus: 500, wantCalls: [2]int32{1, 0}},
+		{name: "provider cache handle", first: "401", cache: `,"cachedContent":"cachedContents/test"`, wantStatus: 401, wantCalls: [2]int32{1, 0}},
+		{name: "mixed provider file and inline", first: "401", extraPart: remote, wantStatus: 401, wantCalls: [2]int32{1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			release := make(chan struct{})
+			releaseFirst := sync.OnceFunc(func() { close(release) })
+			defer releaseFirst()
+			var calls [2]atomic.Int32
+			secondStarted := make(chan time.Time, 1)
+			var ids []int
+			for i := range calls {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls[i].Add(1)
+					if i == 1 && tc.first == "wait" {
+						secondStarted <- time.Now()
+					}
+					var input kitdto.GeminiChatRequest
+					if !assert.NoError(t, common.DecodeJson(r.Body, &input)) || !assert.Len(t, input.Contents, 1) ||
+						!assert.GreaterOrEqual(t, len(input.Contents[0].Parts), 2) {
+						w.WriteHeader(400)
+						return
+					}
+					for _, part := range input.Contents[0].Parts[:2] {
+						if assert.NotNil(t, part.InlineData) {
+							assert.Equal(t, "iVBORw0KGgo=", part.InlineData.Data)
+						}
+					}
+					if i == 0 {
+						switch tc.first {
+						case "wait":
+							select {
+							case <-release:
+							case <-bound.Done():
+								return
+							}
+						case "401":
+							w.WriteHeader(401)
+							fmt.Fprint(w, `{"error":{"message":"upstream rejected request"}}`)
+							return
+						case "disconnect":
+							conn, _, err := w.(http.Hijacker).Hijack()
+							if assert.NoError(t, err) {
+								assert.NoError(t, conn.Close())
+							}
+							return
+						}
+					}
+					if tc.stream {
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"%s\"}}]},\"finishReason\":\"STOP\"}]}\n\n", strings.Repeat("A", 96<<10))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[{"text":"result-%d"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`, i+1)
+				}))
+				t.Cleanup(upstream.Close)
+				baseURL := upstream.URL
+				if i == 0 && tc.first == "dial" {
+					baseURL = "http://127.0.0.1:152301"
+				}
+				channel := &model.Channel{Name: fmt.Sprintf("race-%d", i), Type: constant.ChannelTypeGemini, Key: "test-only", BaseURL: &baseURL, Status: common.ChannelStatusEnabled, Group: "default", Models: modelName}
+				require.NoError(t, db.Create(channel).Error)
+				ids = append(ids, channel.Id)
+			}
+			engine := gin.New()
+			timeout := 60
+			if tc.first == "wait" {
+				timeout = 1
+			}
+			engine.Use(func(c *gin.Context) {
+				defer common.CleanupBodyStorage(c)
+				c.Set(common.RequestIdKey, t.Name())
+				c.Set("id", 7)
+				common.SetContextKey(c, constant.ContextKeyUserSetting, kitdto.UserSetting{BillingPreference: "wallet_only"})
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				c.Set("token_channel_rules", map[string]dto.ChannelRulesItem{
+					modelName: {RandomType: "race", RaceTimeout: timeout, Channels: []dto.ChannelItem{{Ids: ids, RaceMode: "order"}}},
+				})
+				c.Next()
+			}, middleware.Distribute())
+			winner := 0
+			engine.POST("/v1beta/models/*path", func(c *gin.Context) {
+				Relay(c, types.RelayFormatGemini)
+				winner = c.GetInt(common.KeyChannelRaceWinnerChannelId)
+			})
+			parts := inline + "," + inline
+			if tc.extraPart != "" {
+				parts += "," + tc.extraPart
+			}
+			body := `{"contents":[{"role":"user","parts":[` + parts + `]}]` + tc.cache + "}"
+			path := "/v1beta/models/" + modelName + ":generateContent"
+			if tc.stream {
+				path = "/v1beta/models/" + modelName + ":streamGenerateContent"
+			}
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			returned := make(chan struct{})
+			started := time.Now()
+			go func() {
+				defer close(returned)
+				engine.ServeHTTP(recorder, req)
+			}()
+			select {
+			case <-returned:
+			case <-bound.Done():
+				releaseFirst()
+				<-returned
+				t.Fatal("request did not finish before the test deadline")
+			}
+			releaseFirst()
+			require.True(t, WaitChannelRaceAttempts(bound))
+			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			if tc.winner > 0 {
+				assert.Equal(t, ids[tc.winner-1], winner)
+				if tc.stream {
+					assert.Contains(t, recorder.Body.String(), strings.Repeat("A", 96<<10))
+				} else {
+					assert.Contains(t, recorder.Body.String(), fmt.Sprintf("result-%d", tc.winner))
+				}
+			} else {
+				assert.Zero(t, winner)
+			}
+			assert.Equal(t, tc.wantCalls, [2]int32{calls[0].Load(), calls[1].Load()})
+			if tc.first == "wait" {
+				require.NotEmpty(t, secondStarted)
+				assert.GreaterOrEqual(t, (<-secondStarted).Sub(started), time.Duration(timeout)*time.Second)
+			}
+		})
 	}
 }
 

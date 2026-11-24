@@ -1750,10 +1750,9 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 	return nil
 }
 
-func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
+func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse, frameUsage *dto.Usage) bool) (*dto.Usage, *types.NewAPIError) {
 	var usage = &dto.Usage{}
 	var imageCount int
-	var hasBillableUsageMetadata bool
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
 	var grounding geminiGroundingCounter
@@ -1805,29 +1804,15 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 		responseText.WriteString(geminiResponseUsageText(&geminiResponse))
 
-		// 更新使用量统计
-		// if geminiResponse.UsageMetadata.TotalTokenCount != 0 {
-		// 	usage.PromptTokens = geminiResponse.UsageMetadata.PromptTokenCount
-		// 	usage.CompletionTokens = geminiResponse.UsageMetadata.CandidatesTokenCount + geminiResponse.UsageMetadata.ThoughtsTokenCount
-		// 	usage.CompletionTokenDetails.ReasoningTokens = geminiResponse.UsageMetadata.ThoughtsTokenCount
-		// 	usage.TotalTokens = geminiResponse.UsageMetadata.TotalTokenCount
-		// 	usage.PromptTokensDetails.CachedTokens = geminiResponse.UsageMetadata.CachedContentTokenCount
-		// 	for _, detail := range geminiResponse.UsageMetadata.PromptTokensDetails {
-		// 		if detail.Modality == "AUDIO" {
-		// 			usage.PromptTokensDetails.AudioTokens = detail.TokenCount
-		// 		} else if detail.Modality == "TEXT" {
-		// 			usage.PromptTokensDetails.TextTokens = detail.TokenCount
-		// 		}
-		// 	}
-		// }
-		if metadata := geminiResponse.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
+		var frameUsage *dto.Usage
+		metadata := geminiResponse.GetUsageMetadata()
+		if dto.HasGeminiUsageMetadataTokens(metadata) || (accumulatedUsageMetadata != nil && metadata.ReportsThoughtsTokenCount()) {
 			accumulatedUsageMetadata = dto.MergeGeminiUsageMetadataNonZero(accumulatedUsageMetadata, metadata)
-			mappedUsage := buildUsageFromGeminiMetadata(accumulatedUsageMetadata, info.GetEstimatePromptTokens())
-			*usage = mappedUsage
-			hasBillableUsageMetadata = true
+			usage = relayconvert.UsageFromGeminiMetadata(accumulatedUsageMetadata, info.GetEstimatePromptTokens())
+			frameUsage = usage
 		}
 
-		if !callback(data, &geminiResponse) {
+		if !callback(data, &geminiResponse, frameUsage) {
 			if isGeminiDownstreamStop(c, info) {
 				sr.Stop(nil)
 				return
@@ -1838,7 +1823,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	})
 	info.StreamStatus.RequireTerminal()
 
-	if !hasBillableUsageMetadata {
+	if accumulatedUsageMetadata == nil {
 		if info.ReceivedResponseCount > 0 {
 			usage = service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		} else {
@@ -1891,7 +1876,7 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		}
 	}
 
-	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+	usage, err := geminiStreamHandler(c, info, resp, func(_ string, geminiResponse *dto.GeminiChatResponse, frameUsage *dto.Usage) bool {
 		if chatState != nil {
 			var results []relayconvert.ResponseResult
 			results, conversionErr = service.ConvertStreamResponseChunk(c, info, chatState, geminiResponse)
@@ -1903,8 +1888,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 				// Keep this endpoint's existing usage contract: only the
 				// upstream frame may report usage. Converter-generated terminal
 				// chunks and local prompt estimates do not add usage frames.
-				if resultIndex > 0 || !dto.HasGeminiUsageMetadataTokens(geminiResponse.GetUsageMetadata()) {
-					response.Usage = nil
+				response.Usage = nil
+				if resultIndex == 0 {
+					response.Usage = frameUsage
 				}
 				if info.SendResponseCount == 0 {
 					emptyResponse := helper.GenerateStartEmptyResponse(id, createAt, info.UpstreamModelName, nil)

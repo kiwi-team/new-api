@@ -46,7 +46,11 @@ func planOf(c *gin.Context) *Plan {
 // the request, it starts capturing the response for Report; Reply starts it
 // for those a channel attempt brings.
 func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+	return NewPlan().Ingress(c, format)
+}
+
+// Ingress runs the selected plan, including an unsaved instance in a dry run.
+func (plan *Plan) Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
 	if plan == nil {
 		return nil, nil, nil
 	}
@@ -620,6 +624,7 @@ type DryRunResult struct {
 	Steps           []Step                            `json:"steps"`
 	Record          []relaycommon.RequestPluginRecord `json:"record"`
 	Body            json.RawMessage                   `json:"body"`
+	UpstreamPath    string                            `json:"upstream_path,omitempty"`
 	Headers         DryRunHeaders                     `json:"headers"`
 	ReasoningEffort string                            `json:"reasoning_effort,omitempty"`
 	// ReasoningEffortBefore is the effort before any plugin ran: a modifier's,
@@ -630,9 +635,15 @@ type DryRunResult struct {
 	Reply json.RawMessage `json:"reply,omitempty"`
 }
 
-// DryRun runs the four stages on input without sending or charging
-// anything. It stops at a rejection or a failure that stops the request.
-func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
+// DryRunSession collects the actual plugin stages of one simulated request.
+type DryRunSession struct {
+	Plan   *Plan
+	input  DryRunInput
+	result DryRunResult
+	call   Call
+}
+
+func NewDryRunSession(input DryRunInput) *DryRunSession {
 	result := DryRunResult{Steps: []Step{}, Record: []relaycommon.RequestPluginRecord{}, Body: input.Body, Headers: DryRunHeaders{Set: map[string]string{}, Remove: []string{}}}
 	result.ReasoningEffortBefore = input.ModifierEffort
 	if result.ReasoningEffortBefore == "" {
@@ -648,10 +659,47 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 		instance.Enabled, instance.Global, instance.Models, instance.PluginScope = true, true, nil, nil
 		plan = newPlanOf([]request_plugin_setting.Instance{instance})
 	}
-	if plan == nil {
-		return result
+	session := &DryRunSession{Plan: plan, input: input, result: result, call: Call{
+		Format: input.Format, Path: input.Path, Model: input.Model, UpstreamModel: input.Model,
+		Group: input.Group, User: input.User, Body: input.Body,
+	}}
+	if plan != nil {
+		plan.dryRun = session
 	}
-	call := Call{Format: input.Format, Path: input.Path, Model: input.Model, UpstreamModel: input.Model, Group: input.Group, User: input.User, Body: input.Body}
+	return session
+}
+
+func (s *DryRunSession) record(call Call, outcome Outcome) {
+	s.call = call
+	s.result.Steps = append(s.result.Steps, outcome.Steps...)
+	s.result.Record = append(s.result.Record, outcome.Record...)
+	s.result.Rejected, s.result.Failed = outcome.Rejected, outcome.Failed
+	if call.Body != nil {
+		s.result.Body = call.Body
+	}
+	if s.Stopped() {
+		return
+	}
+	if outcome.Body != nil {
+		s.result.Body = outcome.Body
+	}
+	s.call.Headers = outcome.Headers
+	if outcome.Reasoning != nil {
+		s.result.ReasoningEffort = outcome.Reasoning.Effort
+	}
+}
+
+func (s *DryRunSession) Stopped() bool {
+	return s.result.Rejected != nil || s.result.Failed != nil
+}
+
+// DryRun simulates the stages in the input protocol when no relay preview is used.
+func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
+	session := NewDryRunSession(input)
+	plan, call := session.Plan, session.call
+	if plan == nil {
+		return session.result
+	}
 	stages := append([]struct {
 		stage string
 		late  bool
@@ -671,22 +719,29 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 			call.Summary = &summary
 		}
 		outcome := plan.Run(ctx, call)
-		result.Steps = append(result.Steps, outcome.Steps...)
-		result.Record = append(result.Record, outcome.Record...)
-		if outcome.Rejected != nil || outcome.Failed != nil {
-			result.Rejected, result.Failed = outcome.Rejected, outcome.Failed
+		if session.Stopped() {
 			break
-		}
-		if outcome.Reasoning != nil {
-			result.ReasoningEffort = outcome.Reasoning.Effort
 		}
 		call.Body, call.Headers = outcome.Body, outcome.Headers
 	}
-	result.Body = call.Body
+	return session.Finish(ctx)
+}
+
+// Finish checks the optional sample reply in the client protocol, then returns
+// the administrative trace and the record visible in user logs.
+func (s *DryRunSession) Finish(ctx context.Context) DryRunResult {
+	input, result, plan, call := s.input, s.result, s.Plan, s.call
+	if plan == nil {
+		return result
+	}
+	call.Format = input.Format
 	if input.Reply != nil {
 		result.Reply = []byte("null")
 		if result.Rejected == nil && result.Failed == nil {
-			call.Channel, call.Bound = input.Channel, input.Bound
+			call.Channel = input.Channel
+			if call.Bound == nil {
+				call.Bound = input.Bound
+			}
 			result.Reply, _ = common.Marshal(dryRunReply(ctx, plan, call, *input.Reply, &result))
 		}
 	}

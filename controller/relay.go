@@ -110,7 +110,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		ws          *websocket.Conn
 	)
 
-	if relayFormat == types.RelayFormatOpenAIRealtime {
+	websocketRelay := relayFormat == types.RelayFormatOpenAIRealtime || relayFormat == types.RelayFormatOpenAILive
+	if relayFormat == types.RelayFormatOpenAILive {
+		ws, _ = common.GetContextKeyType[*websocket.Conn](c, constant.ContextKeyLiveSocket)
+	} else if relayFormat == types.RelayFormatOpenAIRealtime {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
@@ -135,12 +138,12 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError = service.ClientError(c, newAPIError)
 			upstreamURLs := common.UpstreamAddresses(c)
-			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
+			if !websocketRelay && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				writeRelayStreamError(c, relayFormat, newAPIError)
 				return
 			}
-			if relayFormat != types.RelayFormatOpenAIRealtime {
+			if !websocketRelay {
 				c.Header("Content-Type", "application/json; charset=utf-8")
 			}
 			switch relayFormat {
@@ -172,7 +175,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	var ingressSteps []relaycommon.RequestPluginStep
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		requestplugin.StartRealtime(c)
-	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
+	} else if relayFormat != types.RelayFormatOpenAILive {
+		ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat)
+	}
+	if newAPIError != nil {
 		// The request reached no channel; its error log shows what the
 		// plugins did.
 		ingress := &relaycommon.RelayInfo{}
@@ -212,7 +218,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		if resultErr == nil {
 			service.RecordStreamError(c, relayInfo.StreamStatus)
 		}
-		if relayFormat != types.RelayFormatOpenAIRealtime {
+		if !websocketRelay {
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
 		}
 		c.Set("alert_outcome", service.AlertRelayOutcome(c.Request.Context(), relayInfo, resultErr))
@@ -334,12 +340,17 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		// writes; without a reply instance nothing changes.
 		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
 		switch relayFormat {
-		case types.RelayFormatOpenAIRealtime:
+		case types.RelayFormatOpenAIRealtime, types.RelayFormatOpenAILive:
 			newAPIError = relay.WssHelper(c, relayInfo)
 		case types.RelayFormatClaude:
 			newAPIError = relay.ClaudeHelper(c, relayInfo)
 		case types.RelayFormatGemini:
 			newAPIError = geminiRelayHandler(c, relayInfo)
+			if newAPIError != nil {
+				if writer, ok := originalWriter.(*raceResponseWriter); ok {
+					writer.stopSubmittedFileReplay()
+				}
+			}
 		default:
 			newAPIError = relayHandler(c, relayInfo)
 		}

@@ -58,6 +58,7 @@ const (
 	RelayModeDecisions
 	RelayModeToolsSearch
 	RelayModeToolsFetch
+	RelayModeLive
 )
 
 func Path2RelayMode(path string) int {
@@ -100,6 +101,8 @@ func Path2RelayMode(path string) int {
 		relayMode = RelayModeAudioTranslation
 	} else if strings.HasPrefix(path, "/v1/rerank") {
 		relayMode = RelayModeRerank
+	} else if path == "/v1/live/sessions" {
+		relayMode = RelayModeLive
 	} else if strings.HasPrefix(path, "/v1/realtime") {
 		relayMode = RelayModeRealtime
 	} else if strings.HasPrefix(path, "/v1beta/models") || strings.HasPrefix(path, "/v1/models") {

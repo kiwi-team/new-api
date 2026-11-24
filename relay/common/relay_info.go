@@ -97,6 +97,15 @@ type TokenCountMeta struct {
 	estimatePromptTokens int
 }
 
+// LiveReserveInterval is the next block of voice time reserved while a session is open.
+const LiveReserveInterval = 10 * time.Second
+
+type LiveSessionStart struct {
+	Type    string                       `json:"type"`
+	EventID string                       `json:"event_id,omitempty"`
+	Session map[string]common.RawMessage `json:"session"`
+}
+
 type RelayInfo struct {
 	TokenId           int
 	TokenKey          string
@@ -297,6 +306,9 @@ type RelayInfo struct {
 	WsRequestMessages []string
 	// WsResponseMessages collects non-binary upstream→client WebSocket messages for logging.
 	WsResponseMessages []string
+	LiveStart          *LiveSessionStart
+	LiveUsageSeconds   *float64
+	LiveUsageSource    string
 	// RealtimeUsageIncomplete marks sessions whose upstream usage could not be fully verified.
 	RealtimeUsageIncomplete bool
 	// RealtimeBillingUsage is a provider-normalized copy used by both reservation
@@ -836,6 +848,11 @@ func GenRelayInfo(c *gin.Context, relayFormat types.RelayFormat, request dto.Req
 		info = GenRelayInfoOpenAIAudio(c, request)
 	case types.RelayFormatOpenAIImage:
 		info = GenRelayInfoImage(c, request)
+	case types.RelayFormatOpenAILive:
+		info = GenRelayInfoWs(c, ws)
+		info.RelayFormat = relayFormat
+		info.IsStream, info.ClientIsStream, info.ForcePreConsume = true, true, true
+		info.LiveStart, _ = common.GetContextKeyType[*LiveSessionStart](c, constant.ContextKeyLiveSessionStart)
 	case types.RelayFormatOpenAIRealtime:
 		info = GenRelayInfoWs(c, ws)
 	case types.RelayFormatClaude:

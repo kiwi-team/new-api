@@ -20,6 +20,7 @@ import (
 var AlertEngine = &alerting.Engine{BootID: common.AlertingBootID}
 var AlertTargetVault *alerting.TargetVault
 var alertingStartOnce sync.Once
+var alertingPaused bool
 var alertingFailed atomic.Bool
 var alertingOffered atomic.Int64
 var alertingStartedAt = time.Now().UnixMilli()
@@ -41,8 +42,9 @@ func StartAlerting() {
 	alertingStartOnce.Do(func() {
 		// Persisted controls survive disabling collection or rolling back rules.
 		common.AlertingControlsEnabled = true
-		common.AlertingEnabled = os.Getenv("ALERTING_ENABLED") == "true"
-		common.AlertingActionsEnabled = os.Getenv("ALERTING_ACTIONS_ENABLED") == "true"
+		alertingPaused = common.GetEnvOrDefaultBool("ALERTING_PAUSED", false)
+		common.AlertingEnabled = !alertingPaused && os.Getenv("ALERTING_ENABLED") == "true"
+		common.AlertingActionsEnabled = !alertingPaused && os.Getenv("ALERTING_ACTIONS_ENABLED") == "true"
 		common.AlertingShadowMode = common.GetEnvOrDefaultBool("ALERTING_SHADOW_MODE", true)
 		var keys map[string]string
 		if raw := os.Getenv("ALERTING_ENCRYPTION_KEYS"); raw != "" && common.UnmarshalJsonStr(raw, &keys) == nil {
@@ -57,6 +59,11 @@ func StartAlerting() {
 		if err := model.InitializeAlertNamespace(context.Background()); err != nil {
 			common.AlertingEnabled = false
 			common.SysError(common.LogText("alerting deployment namespace initialization failed"))
+			return
+		}
+		// Leave queued work for a later restart during a database incident.
+		// A normal collection shutdown still drains the queue and expires old logs.
+		if alertingPaused {
 			return
 		}
 		alertingClockStart = time.Now()
@@ -263,7 +270,7 @@ func AlertEngineHealth(ctx context.Context) (map[string]any, error) {
 	}
 	mode := model.AlertReceiveMode()
 	hits, misses := alerting.MetricProjectionStats()
-	return map[string]any{"metric_cache_hits": strconv.FormatInt(hits, 10), "metric_cache_misses": strconv.FormatInt(misses, 10), "failed_rules": failedRules, "enabled": common.AlertingEnabled, "actions_enabled": common.AlertingActionsEnabled, "shadow_mode": common.AlertingShadowMode, "encryption_configured": AlertTargetVault != nil, "receive_mode": mode, "sources": sources, "uncovered_nodes": uncovered, "job_backlog": strconv.FormatInt(backlog, 10)}, nil
+	return map[string]any{"metric_cache_hits": strconv.FormatInt(hits, 10), "metric_cache_misses": strconv.FormatInt(misses, 10), "failed_rules": failedRules, "enabled": common.AlertingEnabled, "paused": alertingPaused, "actions_enabled": common.AlertingActionsEnabled, "shadow_mode": common.AlertingShadowMode, "encryption_configured": AlertTargetVault != nil, "receive_mode": mode, "sources": sources, "uncovered_nodes": uncovered, "job_backlog": strconv.FormatInt(backlog, 10)}, nil
 }
 
 // Drain a backlog in short transactions. Pause between full batches so expiry

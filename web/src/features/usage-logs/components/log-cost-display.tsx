@@ -32,6 +32,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { toIntlLocale } from '@/i18n/languages'
 import { formatLogQuota } from '@/lib/format'
 
 import { hasToolSurcharge } from '../lib/format'
@@ -79,9 +80,15 @@ function ToolSurchargeMarker() {
 }
 
 export function LogCostDisplay(props: LogCostDisplayProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const isSubscription = props.other?.billing_source === 'subscription'
   const showToolSurcharge = hasToolSurcharge(props.other)
+  const settlementRatio = props.other?.settlement_ratio
+  const showSettlementRatio =
+    settlementRatio != null &&
+    Number.isFinite(settlementRatio) &&
+    settlementRatio > 0 &&
+    settlementRatio !== 1
   const quota = isSubscription
     ? (props.other?.subscription_consumed ?? props.quota)
     : props.quota
@@ -102,7 +109,7 @@ export function LogCostDisplay(props: LogCostDisplayProps) {
 
   return (
     <TooltipProvider>
-      <div className='inline-flex w-fit items-center gap-1.5'>
+      <div className='inline-flex w-fit flex-wrap items-center gap-x-1.5 gap-y-0.5'>
         <StatusBadge
           type='badge'
           variant='neutral'
@@ -135,6 +142,16 @@ export function LogCostDisplay(props: LogCostDisplayProps) {
           <span className='whitespace-nowrap'>{formatLogQuota(quota)}</span>
         </StatusBadge>
         {showToolSurcharge ? <ToolSurchargeMarker /> : null}
+        {showSettlementRatio ? (
+          <span className='text-muted-foreground w-full text-xs tabular-nums'>
+            {t('Settlement Ratio')}{' '}
+            {settlementRatio.toLocaleString(
+              toIntlLocale(i18n.resolvedLanguage || i18n.language),
+              { maximumFractionDigits: 10 }
+            )}
+            ×
+          </span>
+        ) : null}
       </div>
     </TooltipProvider>
   )

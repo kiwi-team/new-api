@@ -71,6 +71,8 @@ var mediaPlaceholder = regexp.MustCompile(`\[media:\d+\]`)
 // requests. A request runs its stages one after another; a Plan is not safe
 // for concurrent use.
 type Plan struct {
+	// dryRun keeps the detailed outcomes only for an explicit administrator dry run.
+	dryRun    *DryRunSession
 	instances []request_plugin_setting.Instance
 	// plugins maps a plugin key to its loaded plugin, nil when it is missing,
 	// disabled or has no request processing part.
@@ -348,6 +350,14 @@ type Outcome struct {
 // Run runs call.Stage on the instances in scope. It stops at the first
 // rejection or failure of an instance whose plugin is not optional.
 func (p *Plan) Run(ctx context.Context, call Call) Outcome {
+	outcome := p.run(ctx, call)
+	if p.dryRun != nil {
+		p.dryRun.record(call, outcome)
+	}
+	return outcome
+}
+
+func (p *Plan) run(ctx context.Context, call Call) Outcome {
 	outcome := Outcome{Body: call.Body, Headers: call.Headers}
 	for _, instance := range p.scope(call.Stage, call.Group, call.Model, call.channelType(), call.Bound) {
 		if call.Stage == StageIngress {

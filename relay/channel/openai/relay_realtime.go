@@ -2,6 +2,7 @@ package openai
 
 import (
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,9 +31,27 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 
 	clientClosed := make(chan struct{})
 	targetClosed := make(chan struct{})
-	sendChan := make(chan []byte, 100)
-	receiveChan := make(chan []byte, 100)
 	errChan := make(chan error, 2)
+
+	var logMu sync.Mutex
+	saveBodies := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	record := func(messageType int, messages *[]string, prefix string, payload []byte) {
+		if messageType != websocket.TextMessage {
+			return
+		}
+		logMu.Lock()
+		defer logMu.Unlock()
+		if saveBodies {
+			*messages = append(*messages, prefix+string(payload))
+		}
+	}
+	// One reader may still be unwinding when the other ends the session.
+	// Freeze both slices before the caller reads them for the consume log.
+	defer func() {
+		logMu.Lock()
+		saveBodies = false
+		logMu.Unlock()
+	}()
 
 	usage := &dto.RealtimeUsage{}
 	localUsage := &dto.RealtimeUsage{}
@@ -84,7 +103,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 			case <-c.Done():
 				return
 			default:
-				_, message, err := clientConn.ReadMessage()
+				messageType, message, err := clientConn.ReadMessage()
 				if err != nil {
 					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 						errChan <- fmt.Errorf("error reading from client: %v", err)
@@ -92,6 +111,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					close(clientClosed)
 					return
 				}
+				record(messageType, &info.WsRequestMessages, "[client→upstream] ", message)
 
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
@@ -141,11 +161,6 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					errChan <- fmt.Errorf("error writing to target: %v", err)
 					return
 				}
-
-				select {
-				case sendChan <- message:
-				default:
-				}
 			}
 		}
 	})
@@ -161,7 +176,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 			case <-c.Done():
 				return
 			default:
-				_, message, err := targetConn.ReadMessage()
+				messageType, message, err := targetConn.ReadMessage()
 				if err != nil {
 					if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 						errChan <- fmt.Errorf("error reading from target: %v", err)
@@ -169,6 +184,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					close(targetClosed)
 					return
 				}
+				record(messageType, &info.WsResponseMessages, "[upstream→client] ", message)
 				info.SetFirstResponseTime()
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
@@ -254,11 +270,6 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 				} else if err = writeClient(message); err != nil {
 					errChan <- fmt.Errorf("error writing to client: %v", err)
 					return
-				}
-
-				select {
-				case receiveChan <- message:
-				default:
 				}
 			}
 		}

@@ -80,6 +80,9 @@ func LoadFileSource(c *gin.Context, source types.FileSource, reason ...string) (
 
 	switch s := source.(type) {
 	case *types.URLSource:
+		if c != nil && c.Request != nil && c.Request.Context().Value(constant.ContextKeyRequestPreview) == true {
+			return nil, fmt.Errorf("Request preview cannot download remote attachments")
+		}
 		if c != nil {
 			contextKey = getContextCacheKey(s.URL)
 			if cached, exists := c.Get(contextKey); exists {

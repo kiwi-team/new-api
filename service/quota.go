@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 
@@ -337,7 +338,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// record all the consume log even if quota is 0
-	if totalTokens == 0 {
+	if relayInfo.RelayFormat == kittypes.RelayFormatOpenAILive && relayInfo.LiveUsageSeconds == nil {
+		quota = 0 // The upstream never acknowledged or metered this session.
+	} else if totalTokens == 0 && relayInfo.RelayFormat != kittypes.RelayFormatOpenAILive {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0
@@ -396,6 +399,14 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		}
 	}
 
+	if relayInfo.RelayFormat == kittypes.RelayFormatOpenAILive {
+		other.SetPublic("billing_unit", "second")
+		other.SetPublic("live_usage_source", relayInfo.LiveUsageSource)
+		other.SetPublic("usage_incomplete", relayInfo.RealtimeUsageIncomplete)
+		other.SetPublic("billing_seconds", relayInfo.LiveUsageSeconds)
+		body, _ := common.Marshal(map[string]any{"seconds": relayInfo.LiveUsageSeconds})
+		usageStr = string(body)
+	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.InputTokens,
@@ -423,6 +434,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 }
 
 func tieredRealtimeLogContent(relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage, result *billingexpr.TieredResult) *common.Message {
+	if relayInfo.RelayFormat == kittypes.RelayFormatOpenAILive {
+		return common.NewMessage("Billing expression")
+	}
 	tier := "-"
 	unit := billingexpr.BillingUnitToken
 	if result != nil {

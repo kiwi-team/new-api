@@ -218,8 +218,8 @@ func MergeClaudeUsageNonZero(current *ClaudeUsage, incoming *ClaudeUsage) *Claud
 }
 
 // MergeGeminiUsageMetadataNonZero overlays Gemini's cumulative usage
-// snapshots: a later non-zero field overwrites the current value without
-// dropping fields omitted by a later chunk.
+// snapshots. Omitted counts survive later chunks, and an explicitly
+// reported thoughtsTokenCount can revise the earlier count down to zero.
 func MergeGeminiUsageMetadataNonZero(current *GeminiUsageMetadata, incoming *GeminiUsageMetadata) *GeminiUsageMetadata {
 	if current == nil && incoming == nil {
 		return nil
@@ -243,9 +243,15 @@ func MergeGeminiUsageMetadataNonZero(current *GeminiUsageMetadata, incoming *Gem
 	}
 	if incoming.CandidatesTokenCount > 0 {
 		merged.CandidatesTokenCount = incoming.CandidatesTokenCount
+	}
+	if incoming.ReportsThoughtsTokenCount() {
+		if incoming.TotalTokenCount == 0 && incoming.ThoughtsTokenCount < merged.ThoughtsTokenCount {
+			// The previous total still includes the thoughts the provider just retracted.
+			retracted := merged.ThoughtsTokenCount - incoming.ThoughtsTokenCount
+			merged.TotalTokenCount -= min(merged.TotalTokenCount, retracted)
+		}
 		merged.ThoughtsTokenCount = incoming.ThoughtsTokenCount
-	} else if incoming.ThoughtsTokenCount > 0 {
-		merged.ThoughtsTokenCount = incoming.ThoughtsTokenCount
+		merged.thoughtsPresence = incoming.thoughtsPresence
 	}
 	if incoming.TotalTokenCount > 0 {
 		merged.TotalTokenCount = incoming.TotalTokenCount

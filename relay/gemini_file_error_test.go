@@ -194,7 +194,7 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 		t.Run(dialect, func(t *testing.T) {
 			for _, migration := range []string{"fresh", "upgrade release", "upgrade previous"} {
 				t.Run(migration, func(t *testing.T) {
-					db, logDB := setupGeminiFileLogDatabases(t, dialect, migration)
+					db, logDB := setupRelayLogDatabases(t, dialect, migration)
 					user := model.User{Username: "gemini-log-owner", AffCode: "gemini-log", Quota: 1_000_000}
 					require.NoError(t, db.Create(&user).Error)
 					token := model.Token{UserId: user.Id, Key: "gemini-log-token", UnlimitedQuota: true}
@@ -335,7 +335,7 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 	}
 }
 
-// The released v1.0.0-rc.47 Log schema has no request column or error_logs table.
+// The released v1.0.0-rc.51 Log schema has no request or response columns or error_logs table.
 type geminiReleasedLog struct {
 	Id                int   `gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int   `gorm:"index;index:idx_user_id_id,priority:1"`
@@ -360,7 +360,7 @@ type geminiReleasedLog struct {
 	Other             string
 }
 
-func setupGeminiFileLogDatabases(t *testing.T, dialect, migration string) (*gorm.DB, *gorm.DB) {
+func setupRelayLogDatabases(t *testing.T, dialect, migration string) (*gorm.DB, *gorm.DB) {
 	t.Helper()
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
@@ -410,7 +410,8 @@ func setupGeminiFileLogDatabases(t *testing.T, dialect, migration string) (*gorm
 			} else {
 				legacyLog := &struct {
 					model.Log
-					Request string `gorm:"type:text"`
+					Request  string `gorm:"type:text"`
+					Response string `gorm:"type:text"`
 				}{}
 				legacyError := &struct {
 					model.ErrorLog
@@ -425,6 +426,7 @@ func setupGeminiFileLogDatabases(t *testing.T, dialect, migration string) (*gorm
 			}
 			if migration == "upgrade previous" {
 				preserved["request"] = `{"existing":"request body"}`
+				preserved["response"] = `{"existing":"response body"}`
 			}
 			require.NoError(t, db.Table(logTable).Create(preserved).Error)
 			previousIndexes, err = db.Migrator().GetIndexes(&model.Log{})
@@ -464,6 +466,7 @@ func setupGeminiFileLogDatabases(t *testing.T, dialect, migration string) (*gorm
 			}
 			if migration == "upgrade previous" {
 				assert.Equal(t, `{"existing":"request body"}`, preserved.Request)
+				assert.Equal(t, `{"existing":"response body"}`, preserved.Response)
 				var preservedError model.ErrorLog
 				require.NoError(t, db.First(&preservedError, 100).Error)
 				assert.Equal(t, "existing error body", preservedError.Body)

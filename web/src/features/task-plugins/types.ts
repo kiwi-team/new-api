@@ -196,6 +196,7 @@ export type RequestPluginDryRunStep = {
 }
 
 export type RequestPluginDryRunResult = {
+  upstream_path?: string
   rejected: { code: string; message: string; instance: string } | null
   failed: { instance: string; error: string } | null
   steps: RequestPluginDryRunStep[] | null

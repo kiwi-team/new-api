@@ -143,6 +143,86 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 	require.Equal(t, 3868, deltaUsage.BillingUsage.GeminiUsageMetadata.PromptTokenCount)
 }
 
+func TestGeminiChatStreamThoughtsUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 60
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	for _, tc := range []struct {
+		name     string
+		update   string
+		thoughts int
+	}{
+		{"omitted", `{"candidatesTokenCount":5,"totalTokenCount":22}`, 7},
+		{"explicit zero", `{"candidatesTokenCount":5,"thoughtsTokenCount":0,"totalTokenCount":15}`, 0},
+		{"repeated", `{"candidatesTokenCount":5,"thoughtsTokenCount":7,"totalTokenCount":22}`, 7},
+		{"increased", `{"candidatesTokenCount":5,"thoughtsTokenCount":9,"totalTokenCount":24}`, 9},
+		{"revised down", `{"thoughtsTokenCount":3}`, 3},
+		{"zero only", `{"thoughtsTokenCount":0}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:        types.RelayFormatOpenAI,
+				IsStream:           true,
+				ShouldIncludeUsage: true,
+				ChannelMeta:        &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeGemini, UpstreamModelName: "gemini-2.5-flash"},
+			}
+			body := strings.Join([]string{
+				`data: {"candidates":[{"content":{"parts":[{"text":"start"}]}}],"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":7,"totalTokenCount":17}}`,
+				`data: {"candidates":[{"content":{"parts":[{"text":"middle"}]}}],"usageMetadata":{}}`,
+				`data: {"candidates":[{"content":{"parts":[{"text":"answer"}]}}],"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":22}}`,
+				`data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"end"}]}}],"usageMetadata":` + tc.update + `}`,
+				"data: [DONE]",
+			}, "\n\n") + "\n\n"
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+			settled, apiErr := GeminiChatStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			var answerUsage, endUsage, finalUsage *dto.Usage
+			var sawMiddle bool
+			for line := range strings.SplitSeq(recorder.Body.String(), "\n") {
+				data, ok := strings.CutPrefix(line, "data: ")
+				if !ok || data == "[DONE]" {
+					continue
+				}
+				var chunk dto.ChatCompletionsStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(data, &chunk))
+				if len(chunk.Choices) == 0 {
+					finalUsage = chunk.Usage
+					continue
+				}
+				switch chunk.Choices[0].Delta.GetContentString() {
+				case "middle":
+					sawMiddle = true
+					assert.Nil(t, chunk.Usage)
+				case "answer":
+					answerUsage = chunk.Usage
+				case "end":
+					endUsage = chunk.Usage
+				}
+			}
+			assert.True(t, sawMiddle)
+			require.NotNil(t, answerUsage)
+			assert.Equal(t, 7, answerUsage.CompletionTokenDetails.ReasoningTokens)
+			assert.Equal(t, 12, answerUsage.CompletionTokens)
+			require.NotNil(t, settled)
+			require.NotNil(t, settled.BillingUsage)
+			billed, ok := settled.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			for _, usage := range []*dto.Usage{endUsage, finalUsage, settled, billed} {
+				require.NotNil(t, usage)
+				assert.Equal(t, 10, usage.PromptTokens)
+				assert.Equal(t, tc.thoughts, usage.CompletionTokenDetails.ReasoningTokens)
+				assert.Equal(t, 5+tc.thoughts, usage.CompletionTokens)
+				assert.Equal(t, 15+tc.thoughts, usage.TotalTokens)
+			}
+		})
+	}
+}
+
 func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {
 	t.Parallel()
 
@@ -240,7 +320,7 @@ func TestGeminiStreamHandlerCompletionTokensExcludeToolUsePromptTokens(t *testin
 		Body: io.NopCloser(bytes.NewReader(streamBody)),
 	}
 
-	usage, newAPIError := geminiStreamHandler(c, info, resp, func(_ string, _ *dto.GeminiChatResponse) bool {
+	usage, newAPIError := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse, *dto.Usage) bool {
 		return true
 	})
 	require.Nil(t, newAPIError)
@@ -399,7 +479,7 @@ func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *t
 		Body: io.NopCloser(bytes.NewReader(streamBody)),
 	}
 
-	usage, newAPIError := geminiStreamHandler(c, info, resp, func(_ string, _ *dto.GeminiChatResponse) bool {
+	usage, newAPIError := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse, *dto.Usage) bool {
 		return true
 	})
 	require.Nil(t, newAPIError)
@@ -549,7 +629,7 @@ func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *
 				Body: io.NopCloser(bytes.NewReader(streamBody)),
 			}
 
-			usage, newAPIError := geminiStreamHandler(c, info, resp, func(_ string, _ *dto.GeminiChatResponse) bool {
+			usage, newAPIError := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse, *dto.Usage) bool {
 				return true
 			})
 			require.Nil(t, newAPIError)
@@ -639,7 +719,7 @@ func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *tes
 		Body: io.NopCloser(bytes.NewReader(streamBody)),
 	}
 
-	usage, newAPIError := geminiStreamHandler(c, info, resp, func(_ string, _ *dto.GeminiChatResponse) bool {
+	usage, newAPIError := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse, *dto.Usage) bool {
 		return true
 	})
 	require.Nil(t, newAPIError)
@@ -737,7 +817,7 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 			var apiErr *types.NewAPIError
 			if tt.stream {
 				body := "data: " + strings.Join(tt.frames, "\ndata: ") + "\ndata: [DONE]\n"
-				_, apiErr = geminiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, func(string, *dto.GeminiChatResponse) bool {
+				_, apiErr = geminiStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, func(string, *dto.GeminiChatResponse, *dto.Usage) bool {
 					return true
 				})
 			} else {

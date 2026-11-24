@@ -1431,3 +1431,232 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 		})
 	}
 }
+
+func TestLiveWebSocketRoutingBillingAndLogs(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	user, token := setupResponsesWSRequestTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.ModelRouteConfig{}, &model.SettlementConfig{}, &model.QuotaDataEventRecord{}))
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	previousBatch, previousLogs, previousQPU := common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaPerUnit
+	common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaPerUnit = false, true, 500000
+	t.Cleanup(func() {
+		common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaPerUnit = previousBatch, previousLogs, previousQPU
+	})
+	for _, db := range []*gorm.DB{model.DB, model.LOG_DB} {
+		var version string
+		query := "SELECT version()"
+		if db.Dialector.Name() == "sqlite" {
+			query = "SELECT sqlite_version()"
+		}
+		require.NoError(t, db.Raw(query).Scan(&version).Error)
+		t.Logf("%s %s", db.Dialector.Name(), version)
+	}
+	const modelName = "gpt-live-1"
+	const path = "/v1/live/sessions"
+	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": 100000, "setting": `{"billing_preference":"wallet_only"}`}).Error)
+	require.NoError(t, model.DB.Model(token).Updates(map[string]any{"remain_quota": 100000, "model_limits_enabled": true, "model_limits": modelName}).Error)
+	upgrader := websocket.Upgrader{}
+	accepted := make(chan *websocket.Conn, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.URL.RawQuery)
+		if r.URL.Path == "/openai/v1/live/sessions" {
+			assert.Equal(t, "upstream-live", r.Header.Get("api-key"))
+		} else {
+			assert.Equal(t, path, r.URL.Path)
+			assert.Equal(t, "Bearer upstream-live", r.Header.Get("Authorization"))
+		}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if assert.NoError(t, err) {
+			accepted <- ws
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	mapping := `{"gpt-live-1":"azure-voice-production"}`
+	ch := &model.Channel{Name: "live", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAzure, BaseURL: &upstream.URL, Key: "upstream-live", Group: "default", Models: modelName, ModelMapping: &mapping}
+	require.NoError(t, model.DB.Create(ch).Error)
+	require.NoError(t, model.DB.Create(&model.Ability{ChannelId: ch.Id, Model: modelName, Group: "default", Enabled: true}).Error)
+	t.Cleanup(func() {
+		require.NoError(t, model.LOG_DB.Where("token_id = ?", token.Id).Delete(&model.Log{}).Error)
+		require.NoError(t, model.DB.Where("channel_id = ?", ch.Id).Delete(&model.Ability{}).Error)
+		require.NoError(t, model.DB.Delete(ch).Error)
+	})
+	engine := gin.New()
+	finished := make(chan struct{}, 1)
+	engine.GET(path, middleware.TokenAuth(), func(c *gin.Context) {
+		c.Set(common.RequestIdKey, common.NewRequestId())
+		LiveWebSocket(c)
+		finished <- struct{}{}
+	})
+	gateway := httptest.NewServer(engine)
+	t.Cleanup(gateway.Close)
+	address := "ws" + strings.TrimPrefix(gateway.URL, "http") + path
+	headers := http.Header{"Authorization": []string{"Bearer sk-" + token.Key}, "Uid": []string{"live-voice-user"}}
+	_, resp, err := websocket.DefaultDialer.Dial(address, nil)
+	require.Error(t, err)
+	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	require.NoError(t, resp.Body.Close())
+	for _, tc := range []struct {
+		name                              string
+		provider                          int
+		capture, disconnect, missingFinal bool
+		billed                            int
+	}{
+		{"Azure terminal", constant.ChannelTypeAzure, true, false, false, 5104},
+		{"OpenAI client disconnect", constant.ChannelTypeOpenAI, false, true, false, 5104},
+		{"Advanced custom missing terminal", constant.ChannelTypeAdvancedCustom, true, false, true, 2083},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SAVE_REQUEST_RESPONSE", fmt.Sprint(tc.capture))
+			t.Setenv("LIVE_LOG_MAX_BYTES", "90000")
+			ch.Type = tc.provider
+			if ch.Type == constant.ChannelTypeAdvancedCustom {
+				ch.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: path, UpstreamPath: path, Auth: &dto.AdvancedCustomRouteAuth{Type: "header", Name: "Authorization", Value: "Bearer {api_key}"}}}}})
+			}
+			require.NoError(t, model.DB.Save(ch).Error)
+			before := user.Quota
+			client, _, err := websocket.DefaultDialer.Dial(address, headers)
+			require.NoError(t, err)
+			defer client.Close()
+			req := `{"type":"session.start","event_id":"start","session":{"model":"gpt-live-1","instructions":"hello"}}`
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(req)))
+			var peer *websocket.Conn
+			select {
+			case peer = <-accepted:
+			case <-finished:
+				t.Fatalf("startup failed: %v", readResponsesWSTestEvent(t, client))
+			case <-time.After(4 * time.Second):
+				t.Fatal("upstream not connected")
+			}
+			defer peer.Close()
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+			start := readResponsesWSTestEvent(t, peer)
+			assert.Equal(t, "azure-voice-production", start["session"].(map[string]any)["model"])
+			audio := `{"type":"session.input_audio.append","audio":"AAA="}`
+			delta := `{"type":"session.output_audio.delta","delta":"AQI="}`
+			if tc.provider == constant.ChannelTypeAzure {
+				audio = `{"type":"session.input_audio.append","audio":"` + strings.Repeat("AAAA", 20000) + `"}`
+			}
+			for _, s := range []string{`{"type":"session.started"}`, `{"type":"session.usage.updated","usage":{"seconds":5}}`, `{"type":"session.usage.updated","usage":{"seconds":5}}`, delta} {
+				require.NoError(t, peer.WriteMessage(websocket.TextMessage, []byte(s)))
+				_ = readResponsesWSTestEvent(t, client)
+			}
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(audio)))
+			assert.Equal(t, "session.input_audio.append", readResponsesWSTestEvent(t, peer)["type"])
+			if tc.provider == constant.ChannelTypeAzure {
+				require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(audio)))
+				assert.Equal(t, "session.input_audio.append", readResponsesWSTestEvent(t, peer)["type"])
+			}
+			for _, blocked := range []string{
+				`{"type":"session.update","event_id":"invalid","session":{"model":"other"}}`,
+				`{"type":"session.update","event_id":"invalid","session":{"triggers":[{}]}}`,
+				`{"type":"response.create","event_id":"invalid"}`,
+				`{"type":"session.input_audio.append","type":"decision.create","event_id":"invalid"}`,
+			} {
+				require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(blocked)))
+				response := readResponsesWSTestEvent(t, client)
+				require.Equal(t, "error", response["type"])
+				assert.Equal(t, "invalid", response["error"].(map[string]any)["client_event_id"])
+			}
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.update","session":{"triggers":[]}}`)))
+			assert.Equal(t, "session.update", readResponsesWSTestEvent(t, peer)["type"])
+			if tc.disconnect {
+				require.NoError(t, client.Close())
+			} else {
+				require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.close"}`)))
+			}
+			assert.Equal(t, "session.close", readResponsesWSTestEvent(t, peer)["type"])
+			if tc.missingFinal {
+				require.NoError(t, peer.Close())
+			} else {
+				require.NoError(t, peer.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.closed","usage":{"seconds":12.25},"reason":"close_requested"}`)))
+				if !tc.disconnect {
+					assert.Equal(t, "session.closed", readResponsesWSTestEvent(t, client)["type"])
+				}
+			}
+			select {
+			case <-finished:
+			case <-time.After(6 * time.Second):
+				t.Fatal("settlement timed out")
+			}
+			var entry model.Log
+			require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", token.Id, model.LogTypeConsume).Last(&entry).Error)
+			require.NoError(t, model.DB.First(user, user.Id).Error)
+			require.NoError(t, model.DB.First(token, token.Id).Error)
+			assert.Equal(t, before-tc.billed, user.Quota)
+			assert.Equal(t, user.Quota, token.RemainQuota)
+			assert.Equal(t, tc.billed, entry.Quota)
+			assert.Equal(t, 0, entry.PromptTokens+entry.CompletionTokens)
+			assert.Equal(t, ch.Id, entry.ChannelId)
+			assert.Equal(t, modelName, entry.ModelName)
+			assert.Equal(t, "live-voice-user", entry.ClientUserId)
+			assert.Contains(t, entry.Other, `"billing_unit":"second"`)
+			if tc.missingFinal {
+				assert.JSONEq(t, `{"seconds":5}`, entry.Usage)
+			} else {
+				assert.JSONEq(t, `{"seconds":12.25}`, entry.Usage)
+			}
+			if tc.capture {
+				assert.Contains(t, entry.Request, audio)
+				assert.Contains(t, entry.Response, delta)
+				if tc.provider == constant.ChannelTypeAzure {
+					assert.Equal(t, 1, strings.Count(entry.Request, audio))
+					assert.Contains(t, entry.Request, "1 events omitted")
+					assert.Contains(t, entry.Response, "session.closed")
+				}
+			} else {
+				assert.Empty(t, entry.Request)
+				assert.Empty(t, entry.Response)
+			}
+		})
+	}
+	t.Run("upstream refuses startup", func(t *testing.T) {
+		t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+		before := user.Quota
+		client, _, err := websocket.DefaultDialer.Dial(address, headers)
+		require.NoError(t, err)
+		defer client.Close()
+		require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.start","session":{"model":"gpt-live-1"}}`)))
+		var peer *websocket.Conn
+		select {
+		case peer = <-accepted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("upstream not connected")
+		}
+		defer peer.Close()
+		assert.Equal(t, "session.start", readResponsesWSTestEvent(t, peer)["type"])
+		require.NoError(t, peer.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"code":"invalid_model","message":"unknown deployment"}}`)))
+		assert.Equal(t, "error", readResponsesWSTestEvent(t, client)["type"])
+		select {
+		case <-finished:
+		case <-time.After(4 * time.Second):
+			t.Fatal("startup refund did not finish")
+		}
+		var entry model.Log
+		require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", token.Id, model.LogTypeConsume).Last(&entry).Error)
+		require.NoError(t, model.DB.First(user, user.Id).Error)
+		require.NoError(t, model.DB.First(token, token.Id).Error)
+		assert.Equal(t, before, user.Quota)
+		assert.Equal(t, before, token.RemainQuota)
+		assert.Zero(t, entry.Quota)
+		assert.Contains(t, entry.Other, "not_started")
+		assert.Contains(t, entry.Response, "invalid_model")
+	})
+	require.NoError(t, model.DB.Model(user).Update("quota", 1).Error)
+	for _, body := range []string{`{"type":"session.start","session":{"model":"gpt-live-1"}}`, `{"type":"session.start","session":{"model":"forbidden"}}`, `{"type":"session.update","session":{"model":"gpt-live-1"}}`, `{"type":"session.start","session":{"model":"gpt-live-1","delegation":{"type":"responses"}}}`} {
+		client, _, err := websocket.DefaultDialer.Dial(address+"?model=gpt-live-1", headers)
+		require.NoError(t, err)
+		require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(body)))
+		assert.Equal(t, "error", readResponsesWSTestEvent(t, client)["type"])
+		require.NoError(t, client.Close())
+		select {
+		case <-finished:
+		case <-time.After(4 * time.Second):
+			t.Fatal("rejected session did not exit")
+		}
+		select {
+		case <-accepted:
+			t.Fatal("rejected session reached upstream")
+		default:
+		}
+	}
+}

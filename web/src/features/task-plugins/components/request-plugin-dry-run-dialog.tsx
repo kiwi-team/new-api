@@ -16,15 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Play } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { JsonCodeEditor } from '@/components/json-code-editor'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
+import { ComboboxInput } from '@/components/ui/combobox-input'
 import {
   Field,
   FieldDescription,
@@ -48,7 +50,12 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import type { TaskPluginOption } from '@/features/channels/api'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
+import {
+  getChannelNamesWithModels,
+  type TaskPluginOption,
+} from '@/features/channels/api'
 import { RequestPluginRecord } from '@/features/usage-logs/components/request-plugin-record'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -100,6 +107,38 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
   const [model, setModel] = useState<string>(DEFAULT_FORMAT.model)
   const [group, setGroup] = useState('')
   const [channelId, setChannelId] = useState('')
+  const channels = useQuery({
+    queryKey: ['channel-name-list', 'with-models'],
+    queryFn: getChannelNamesWithModels,
+    staleTime: 5 * 60 * 1000,
+    meta: { errorToast: false },
+  })
+  const modelKeyword = model.trim().toLowerCase()
+  const channelOptions = useMemo(
+    () =>
+      (channels.data ?? [])
+        .filter(
+          (channel) =>
+            !modelKeyword ||
+            channel.models?.toLowerCase().includes(modelKeyword)
+        )
+        .map((channel) => ({
+          value: String(channel.id),
+          label: `${channel.name} (#${channel.id})`,
+          searchText: channel.models,
+        })),
+    [channels.data, modelKeyword]
+  )
+  const changeModel = (next: string) => {
+    const keyword = next.trim().toLowerCase()
+    if (channelId && keyword && keyword !== modelKeyword) {
+      const selected = channels.data?.find(
+        (channel) => String(channel.id) === channelId
+      )
+      if (!selected?.models?.toLowerCase().includes(keyword)) setChannelId('')
+    }
+    setModel(next)
+  }
   const [body, setBody] = useState(() =>
     JSON.stringify(
       requestPluginDryRunExample(DEFAULT_FORMAT.value, DEFAULT_FORMAT.model),
@@ -171,7 +210,7 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
               )
               if (!next) return
               setFormat(next.value)
-              setModel(next.model)
+              changeModel(next.model)
               setBody(
                 JSON.stringify(
                   requestPluginDryRunExample(next.value, next.model),
@@ -204,7 +243,7 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
             id='request-plugin-dry-run-model'
             value={model}
             placeholder={DEFAULT_FORMAT.model}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={(event) => changeModel(event.target.value)}
           />
         </Field>
         <Field>
@@ -225,16 +264,27 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
           <FieldLabel htmlFor='request-plugin-dry-run-channel'>
             {t('Channel ID')}
           </FieldLabel>
-          <Input
+          <ComboboxInput
             id='request-plugin-dry-run-channel'
-            inputMode='numeric'
+            aria-label={t('Channel ID')}
+            options={channelOptions}
             value={channelId}
-            placeholder={t('Optional, for example: 12')}
-            onChange={(event) => setChannelId(event.target.value)}
+            onValueChange={setChannelId}
+            placeholder={t('Search by name or ID')}
+            emptyText={
+              channels.isPending ? t('Loading...') : t('No matching channels')
+            }
+            allowCustomValue={(input) =>
+              /^[1-9]\d*$/.test(input) && Number.isSafeInteger(Number(input))
+            }
+            clearable
           />
           <FieldDescription>
             {t('Also runs the instances this channel adds.')}
           </FieldDescription>
+          {channels.isError && (
+            <FieldError>{getServerErrorMessage(channels.error)}</FieldError>
+          )}
         </Field>
       </div>
       <Field>
@@ -287,7 +337,44 @@ function DryRunResult(props: {
 }) {
   const { t } = useTranslation()
   const steps = props.result.steps ?? []
+  const body = useMemo(
+    () => JSON.stringify(props.result.body ?? null, null, 2),
+    [props.result.body]
+  )
   const headerSet = Object.entries(props.result.headers?.set ?? {})
+  const upstreamBody = (
+    <div className='space-y-2'>
+      <div className='flex items-center justify-between gap-2'>
+        <code className='min-w-0 text-xs break-all'>
+          POST {props.result.upstream_path}
+        </code>
+        <CopyButton value={body} />
+      </div>
+      <Textarea
+        aria-label={t('Request body')}
+        readOnly
+        value={body}
+        wrap='off'
+        className='h-56 resize-y font-mono text-xs'
+      />
+    </div>
+  )
+  const changes = (
+    <SourceDiff
+      before={props.sentBody}
+      after={body}
+      label={t('Request body changes')}
+      emptyText={t('The request body is unchanged.')}
+    />
+  )
+  // The line diff builds a quadratic comparison table. Always offer the
+  // complete upstream JSON, including when the pair is too large to diff.
+  const canCompare =
+    props.result.upstream_path &&
+    [props.sentBody, body].every(
+      (text) =>
+        text.length <= 256 * 1024 && text.split('\n', 1001).length <= 1000
+    )
   const headerRemove = props.result.headers?.remove ?? []
   let outcome = (
     <p role='status' className='text-sm'>
@@ -386,12 +473,20 @@ function DryRunResult(props: {
       )}
       <div className='space-y-2'>
         <h4 className='text-sm font-medium'>{t('Request body')}</h4>
-        <SourceDiff
-          before={props.sentBody}
-          after={JSON.stringify(props.result.body ?? null, null, 2)}
-          label={t('Request body changes')}
-          emptyText={t('The request body is unchanged.')}
-        />
+        {props.result.upstream_path && !canCompare && upstreamBody}
+        {canCompare && (
+          <Tabs defaultValue='upstream'>
+            <TabsList>
+              <TabsTrigger value='upstream'>{t('Upstream')}</TabsTrigger>
+              <TabsTrigger value='changes'>
+                {t('Request body changes')}
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value='upstream'>{upstreamBody}</TabsContent>
+            <TabsContent value='changes'>{changes}</TabsContent>
+          </Tabs>
+        )}
+        {!props.result.upstream_path && changes}
       </div>
       <div className='space-y-2'>
         <h4 className='text-sm font-medium'>{t('Header changes')}</h4>

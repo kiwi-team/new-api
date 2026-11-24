@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/ali"
 	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -23,6 +25,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func convertChatCompatibilityRequest(t *testing.T, request *dto.GeneralOpenAIRequest, channelType int, mapping map[string]string) []byte {
@@ -324,4 +327,175 @@ func TestCloudflareEmbeddingResponseCompatibility(t *testing.T) {
 			assert.JSONEq(t, tt.body, w.Body.String())
 		})
 	}
+}
+
+// TestChatRequestPreview exercises the same admin handlers the UI uses. A
+// transport attempt would hit the test server and fail the conversion.
+func TestChatRequestPreview(t *testing.T) {
+	db, dialect := openTaskDialectDatabase(t, &model.Channel{})
+	oldDB, oldMain, oldLog := model.DB, common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB = db
+	common.SetDatabaseTypes(dialect, dialect)
+	config := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{Path: t.TempDir()})
+	t.Cleanup(func() { model.DB = oldDB; common.SetDatabaseTypes(oldMain, oldLog); common.SetDiskCacheConfig(config) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("preview sent a request upstream")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(upstream.Close)
+	ch := model.Channel{Name: "debug-gemini", Type: constant.ChannelTypeGemini, Key: "private-key", BaseURL: &upstream.URL, Models: "alias", ModelMapping: common.GetPointer(`{"alias":"gemini-2.5-flash"}`), ParamOverride: common.GetPointer(`{"debug_counter":7}`)}
+	require.NoError(t, db.Create(&ch).Error)
+	router := gin.New()
+	router.Use(func(c *gin.Context) { c.Set("id", 42); c.Next() })
+	require.NoError(t, db.Create(&model.Channel{Name: "sdk-only", Type: constant.ChannelTypeAws, Key: "sdk-secret"}).Error)
+	router.GET("/channels", ListChatPreviewChannels)
+	router.POST("/channels/:id", CreateChatRequestPreview)
+	router.POST("/api/request_plugin/dry_run", DryRunRequestPlugins)
+	router.GET("/records", ListChatRequestPreviews)
+	router.GET("/records/:id", ReadChatRequestPreview)
+	router.GET("/records/:id/body", DownloadChatRequestPreview)
+	submitPath := fmt.Sprintf("/channels/%d", ch.Id)
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		return w
+	}
+	options := call("GET", "/channels", "").Body.String()
+	assert.Contains(t, options, ch.Name)
+	assert.NotContains(t, options, "sdk-only")
+	assert.NotContains(t, options, ch.Key)
+	text := strings.Repeat("a", 40<<10)
+	result := call("POST", submitPath, `{"model":"alias","stream":true,"messages":[{"role":"user","content":"`+text+`"}]}`)
+	var created struct {
+		Success bool
+		Data    chatPreviewRecord
+		Message string
+	}
+	require.NoError(t, common.Unmarshal(result.Body.Bytes(), &created))
+	require.True(t, created.Success, created.Message)
+	assert.Contains(t, created.Data.Path, "/models/gemini-2.5-flash:streamGenerateContent?alt=sse")
+	path := "/records/" + created.Data.ID
+	assert.Equal(t, "no-store", result.Header().Get("Cache-Control"))
+	original := call("GET", path+"/body", "")
+	assert.Equal(t, http.StatusOK, original.Code)
+	assert.Contains(t, original.Header().Get("Content-Disposition"), ".json")
+	assert.Equal(t, text, gjson.GetBytes(original.Body.Bytes(), "contents.0.parts.0.text").String())
+	assert.False(t, gjson.GetBytes(original.Body.Bytes(), "messages").Exists())
+	assert.NotContains(t, original.Body.String(), ch.Key)
+	assert.Equal(t, original.Body.Len(), created.Data.Bytes)
+	list := call("GET", "/records", "")
+	assert.Contains(t, list.Body.String(), created.Data.ID)
+	assert.NotContains(t, list.Body.String(), text)
+	summary := call("GET", path, "")
+	assert.True(t, gjson.GetBytes(summary.Body.Bytes(), "data.abbreviated").Bool())
+	assert.Less(t, summary.Body.Len(), len(text))
+	field := call("GET", path+"?pointer=/contents/0/role", "")
+	assert.Equal(t, `"user"`, gjson.GetBytes(field.Body.Bytes(), "data.text").String())
+	assert.Equal(t, "JSON field not found", gjson.GetBytes(call("GET", path+"?pointer=/absent", "").Body.Bytes(), "message").String())
+	assert.True(t, gjson.GetBytes(original.Body.Bytes(), "debug_counter").Exists())
+	t.Run("chat completions dry run uses the Gemini body even without plugins", func(t *testing.T) {
+		const draft = `{"model":"alias","stream":true,"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hello"}]}`
+		dryRun := func(extra string) gjson.Result {
+			t.Helper()
+			payload := fmt.Sprintf(`{"format":"openai","path":"/v1/chat/completions","model":"alias","channel_id":%d,"body":%s%s}`, ch.Id, draft, extra)
+			recorder := call("POST", "/api/request_plugin/dry_run", payload)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			response := gjson.ParseBytes(recorder.Body.Bytes())
+			require.True(t, response.Get("success").Bool(), response.Get("message").String())
+			return response.Get("data")
+		}
+		data := dryRun("")
+		assert.Equal(t, created.Data.Path, data.Get("upstream_path").Str)
+		assert.Equal(t, "Hello", data.Get("body.contents.0.parts.0.text").Str)
+		assert.False(t, data.Get("body.messages").Exists())
+		assert.Equal(t, int64(7), data.Get("body.debug_counter").Int())
+		assert.Empty(t, data.Get("steps").Array())
+
+		plugin, err := jsplugin.DefaultRegistry.Register(`export const meta = {apiVersion:1,key:"dry-gemini",name:"Gemini check",version:"1.0.0",author:{name:"Test"}};
+export function ingress(ctx, req) {
+  return {action:"continue", effects:[{type:"json.patch",ops:[{op:"replace",path:"/messages/1/content",value:"From ingress"}]}]};
+}
+export function outbound(ctx, req) {
+  if (ctx.format !== "gemini" || req.body.contents[0].parts[0].text !== "From ingress") throw new Error("expected converted Gemini content");
+  return {action:"continue", effects:[{type:"header.patch",set:{"X-Dry":"checked"}}]};
+}
+export function egress(ctx, req) {
+  if (req.body.debug_counter !== 7) throw new Error("missing channel override");
+  return {action:"reject",code:"test.gemini",message:"Stopped after conversion"};
+}`, jsplugin.Options{})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+		stopped := dryRun(`,"instance":{"id":"test_dry","name":"Try","plugin":"dry-gemini"},"reply":"sample"`)
+		assert.Equal(t, "test.gemini", stopped.Get("rejected.code").Str, stopped.Raw)
+		assert.Equal(t, "From ingress", stopped.Get("body.contents.0.parts.0.text").Str)
+		assert.Equal(t, "checked", stopped.Get("headers.set.X-Dry").Str)
+		assert.Len(t, stopped.Get("steps").Array(), 3)
+		assert.False(t, stopped.Get("upstream_path").Exists())
+		assert.Equal(t, "null", stopped.Get("reply").Raw)
+	})
+	assert.False(t, gjson.GetBytes(call("POST", submitPath, `{"model":"alias"}`).Body.Bytes(), "success").Bool())
+	remoteImage := fmt.Sprintf(`{"model":"alias","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"%s/image.png"}}]}]}`, upstream.URL)
+	result = call("POST", submitPath, remoteImage)
+	assert.False(t, gjson.GetBytes(result.Body.Bytes(), "success").Bool())
+	other, _ := gin.CreateTestContext(httptest.NewRecorder())
+	other.Request = httptest.NewRequest("GET", path+"/body", nil)
+	other.Params = gin.Params{{Key: "id", Value: created.Data.ID}}
+	other.Set("id", 43)
+	DownloadChatRequestPreview(other)
+	assert.Equal(t, http.StatusNotFound, other.Writer.Status())
+
+	ch.Type = constant.ChannelTypeAnthropic
+	ch.ModelMapping = common.GetPointer(`{"alias":"claude-sonnet-4-5"}`)
+	ch.ParamOverride = common.GetPointer(`{"temperature":0}`)
+	ch.Setting = common.GetPointer(`{"model_behaviors":{"alias":{"force_upstream_stream_for_non_stream":true}}}`)
+	require.NoError(t, db.Save(&ch).Error)
+	result = call("POST", submitPath, `{"model":"alias","max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}`)
+	require.NoError(t, common.Unmarshal(result.Body.Bytes(), &created))
+	require.True(t, created.Success, created.Message)
+	assert.Equal(t, "/v1/messages", created.Data.Path)
+	raw := call("GET", "/records/"+created.Data.ID+"/body", "").Body.Bytes()
+	assert.Equal(t, "claude-sonnet-4-5", gjson.GetBytes(raw, "model").String())
+	assert.Equal(t, "0", gjson.GetBytes(raw, "temperature").Raw)
+	assert.Equal(t, "8", gjson.GetBytes(raw, "max_tokens").Raw)
+	assert.True(t, gjson.GetBytes(raw, "stream").Bool())
+
+	ch.Setting = common.GetPointer(`{"pass_through_body_enabled":true}`)
+	require.NoError(t, db.Save(&ch).Error)
+	const passthrough = "{ \"model\": \"alias\", \"messages\":[{\"role\":\"user\",\"content\":\"passthrough\"}], \"n\":1 }"
+	result = call("POST", submitPath, passthrough)
+	require.NoError(t, common.Unmarshal(result.Body.Bytes(), &created))
+	require.True(t, created.Success, created.Message)
+	assert.Equal(t, passthrough, call("GET", "/records/"+created.Data.ID+"/body", "").Body.String())
+	dryPass := call("POST", "/api/request_plugin/dry_run", fmt.Sprintf(`{"format":"openai","model":"alias","channel_id":%d,"body":%s}`, ch.Id, passthrough))
+	require.Equal(t, http.StatusOK, dryPass.Code, dryPass.Body.String())
+	assert.JSONEq(t, passthrough, gjson.GetBytes(dryPass.Body.Bytes(), "data.body").Raw)
+	assert.Equal(t, "/v1/messages", gjson.GetBytes(dryPass.Body.Bytes(), "data.upstream_path").Str)
+
+	ch.Type = constant.ChannelTypeOpenAI
+	ch.Setting, ch.ModelMapping, ch.ParamOverride = nil, nil, nil
+	require.NoError(t, db.Save(&ch).Error)
+	settings := model_setting.GetGlobalSettings()
+	oldPolicy := settings.ChatCompletionsToResponsesPolicy
+	t.Cleanup(func() { settings.ChatCompletionsToResponsesPolicy = oldPolicy })
+	settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{
+		Enabled: true, ChannelIDs: []int{ch.Id}, ModelPatterns: []string{"^alias$"},
+	}
+	result = call("POST", submitPath, passthrough)
+	require.NoError(t, common.Unmarshal(result.Body.Bytes(), &created))
+	require.True(t, created.Success, created.Message)
+	assert.Equal(t, "/v1/responses", created.Data.Path)
+	raw = call("GET", "/records/"+created.Data.ID+"/body", "").Body.Bytes()
+	assert.True(t, gjson.GetBytes(raw, "input").Exists())
+	assert.False(t, gjson.GetBytes(raw, "messages").Exists())
+
+	require.NoError(t, db.Model(&ch).Update("settings", "malformed").Error)
+	result = call("POST", submitPath, passthrough)
+	assert.False(t, gjson.GetBytes(result.Body.Bytes(), "success").Bool())
+	stored, err := model.GetChannelById(ch.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "malformed", stored.OtherSettings)
 }

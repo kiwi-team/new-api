@@ -36,6 +36,10 @@ import (
 )
 
 func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
+	return textHelper(c, info, nil)
+}
+
+func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatRequestPreview) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
 
 	textReq, ok := info.Request.(*dto.GeneralOpenAIRequest)
@@ -60,7 +64,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		return newConvertRequestFailedError(c, info, err)
 	}
 
-	saveRequestResponse := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveRequestResponse := preview == nil && os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
 	requestStr := ""
 	responseStr := ""
 	if saveRequestResponse {
@@ -117,8 +121,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		!info.ChannelSetting.PassThroughBodyEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
 		applySystemPromptIfNeeded(c, info, request)
-		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request)
-		if newApiErr != nil {
+		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request, preview)
+		if newApiErr != nil || preview != nil {
 			return newApiErr
 		}
 
@@ -145,7 +149,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		if newAPIError = requestplugin.PassThrough(c, info, storage); newAPIError != nil {
 			return newAPIError
 		}
-		if common.DebugEnabled {
+		if preview == nil && common.DebugEnabled {
 			if debugBytes, bErr := storage.Bytes(); bErr == nil {
 				logger.LogDebug(c, "requestBody: %s", debugBytes)
 			}
@@ -209,7 +213,9 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return service.FileRoutingError("invalid_file_input", "invalid effective Gemini generation parameters", 400)
 			}
 		}
-		logger.LogDebug(c, "text request body: %s", service.RedactGeminiFileRequest(c, string(jsonData)))
+		if preview == nil && common.DebugEnabled {
+			logger.LogDebug(c, "text request body: %s", service.RedactGeminiFileRequest(c, string(jsonData)))
+		}
 
 		body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 		if err != nil {
@@ -251,6 +257,9 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 		requestStr = string(data)
+	}
+	if preview != nil {
+		return preview.capture(adaptor, info, requestBody)
 	}
 	if filePlan != nil {
 		filePlan.Submitted = true

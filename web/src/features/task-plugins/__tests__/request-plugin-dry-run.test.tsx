@@ -69,7 +69,22 @@ function renderDryRun(result: RequestPluginDryRunResult) {
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true, data: result } })
-  vi.spyOn(api, 'get').mockRejectedValue(new Error('no plugin icon'))
+  vi.spyOn(api, 'get').mockImplementation(async (url, config) => {
+    if (url === '/api/channel/channel-name-list') {
+      expect(config?.params).toEqual({ include_models: true })
+      return {
+        data: {
+          success: true,
+          data: [
+            { id: 12, name: 'Primary', models: 'gpt-4.1-mini' },
+            { id: 73, name: 'East', models: 'gemini-4-argon,gemini-flash' },
+            { id: 84, name: 'West', models: 'gemini-4-argon-preview' },
+          ],
+        },
+      }
+    }
+    throw new Error('no plugin icon')
+  })
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -113,7 +128,7 @@ test('a dry run sends the sample request and shows the refusal with each step', 
   const body = screen.getByRole('textbox', { name: 'Request body' })
   expect((body as HTMLTextAreaElement).value).toContain('alice@example.com')
   await user.type(screen.getByRole('combobox', { name: 'Group' }), 'vip')
-  fireEvent.change(screen.getByRole('textbox', { name: 'Channel ID' }), {
+  fireEvent.change(screen.getByRole('combobox', { name: 'Channel ID' }), {
     target: { value: '12' },
   })
 
@@ -147,6 +162,51 @@ test('a dry run sends the sample request and shows the refusal with each step', 
   expect(step).toHaveTextContent('3 ms')
 })
 
+test('model and keyword filters narrow the channel list and the chosen ID is used for the dry run', async () => {
+  const { post, user } = renderDryRun({
+    rejected: null,
+    failed: null,
+    steps: [],
+    body: {},
+  })
+  const model = screen.getByRole('textbox', { name: 'Model' })
+  fireEvent.change(model, { target: { value: 'GEMINI-4-ARG' } })
+  const channel = screen.getByRole('combobox', { name: 'Channel ID' })
+  await user.click(channel)
+  expect(
+    await screen.findByRole('option', { name: 'East (#73)' })
+  ).toBeVisible()
+  expect(screen.getByRole('option', { name: 'West (#84)' })).toBeVisible()
+  expect(
+    screen.queryByRole('option', { name: /Primary/ })
+  ).not.toBeInTheDocument()
+  await user.type(channel, 'FLASH')
+  expect(screen.queryByRole('option', { name: /West/ })).not.toBeInTheDocument()
+  await user.keyboard('{ArrowDown}{Enter}')
+  fireEvent.change(model, { target: { value: 'gemini-4-argon' } })
+  expect(channel).toHaveValue('East (#73)')
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+  expect(post).toHaveBeenCalledWith(
+    '/api/request_plugin/dry_run',
+    expect.objectContaining({ channel_id: 73 }),
+    expect.anything()
+  )
+  fireEvent.change(model, { target: { value: 'gpt' } })
+  expect(channel).toHaveValue('')
+  await user.click(channel)
+  expect(
+    await screen.findByRole('option', { name: 'Primary (#12)' })
+  ).toBeVisible()
+  await user.type(channel, 'absent')
+  expect(screen.getByText('No matching channels')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+  expect(post).toHaveBeenLastCalledWith(
+    '/api/request_plugin/dry_run',
+    expect.objectContaining({ channel_id: undefined }),
+    expect.anything()
+  )
+})
+
 test('a passing dry run shows the body changes, header changes and reasoning effort', async () => {
   const { user } = renderDryRun({
     rejected: null,
@@ -171,6 +231,49 @@ test('a passing dry run shows the body changes, header changes and reasoning eff
   expect(screen.getByText('Set X-Policy: redacted')).toBeVisible()
   expect(screen.getByText('Remove X-Debug')).toBeVisible()
   expect(screen.getByText('Reasoning effort: high')).toBeVisible()
+})
+
+test('a channel dry run displays the final upstream path and Gemini JSON', async () => {
+  const body = { contents: [{ role: 'user', parts: [{ text: 'Hello' }] }] }
+  const path = '/v1beta/models/gemini-4-argon:generateContent'
+  const { user } = renderDryRun({
+    upstream_path: path,
+    body,
+    steps: [],
+    rejected: null,
+    failed: null,
+  })
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+  const result = await screen.findByRole('region', { name: 'Result' })
+  expect(within(result).getByText(`POST ${path}`)).toBeVisible()
+  expect(
+    within(result).getByRole('textbox', { name: 'Request body' })
+  ).toHaveValue(JSON.stringify(body, null, 2))
+  await user.click(
+    within(result).getByRole('tab', { name: 'Request body changes' })
+  )
+  expect(
+    within(result).getByRole('tabpanel', { name: 'Request body changes' })
+  ).toHaveTextContent('+ "contents":')
+})
+
+test('a large channel request keeps the complete upstream body available without a line diff', async () => {
+  const body = { contents: [{ parts: [{ text: 'a'.repeat(256 * 1024) }] }] }
+  const { user } = renderDryRun({
+    upstream_path: '/v1beta/models/gemini-4-argon:generateContent',
+    body,
+    steps: [],
+    rejected: null,
+    failed: null,
+  })
+  await user.click(screen.getByRole('button', { name: 'Run' }))
+  const result = await screen.findByRole('region', { name: 'Result' })
+  expect(
+    within(result).getByRole('textbox', { name: 'Request body' })
+  ).toHaveValue(JSON.stringify(body, null, 2))
+  expect(
+    within(result).queryByRole('tab', { name: 'Request body changes' })
+  ).not.toBeInTheDocument()
 })
 
 test('a dry run shows what users would see about the request in their logs', async () => {

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayhelper "github.com/QuantumNous/new-api/relay/helper"
@@ -22,6 +23,9 @@ func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.
 		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
 	}
 
+	if info.RelayFormat == types.RelayFormatOpenAILive && info.ApiType != constant.APITypeOpenAI && info.ApiType != constant.APITypeAdvancedCustom {
+		return types.NewError(fmt.Errorf("channel does not support Live sessions"), types.ErrorCodeGetChannelFailed)
+	}
 	adaptor := GetAdaptor(info.ApiType)
 	if adaptor == nil {
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
@@ -52,6 +56,10 @@ func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.
 			})
 		})
 		defer unregister()
+	}
+
+	if info.RelayFormat == types.RelayFormatOpenAILive {
+		return relayLiveSession(c, info)
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, nil, info)

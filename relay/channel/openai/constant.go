@@ -56,6 +56,7 @@ var ModelList = []string{
 	"gpt-audio", "gpt-audio-2025-08-28",
 	"gpt-audio-mini", "gpt-audio-mini-2025-10-06", "gpt-audio-mini-2025-12-15",
 	"gpt-audio-1.5",
+	"gpt-live-1",
 	"gpt-realtime", "gpt-realtime-2025-08-28",
 	"gpt-realtime-mini", "gpt-realtime-mini-2025-10-06", "gpt-realtime-mini-2025-12-15",
 	"gpt-realtime-1.5",

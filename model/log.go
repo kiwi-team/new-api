@@ -45,8 +45,8 @@ type Log struct {
 	// UpstreamRequestId 记录上游返回的 request id，便于按上游工单追踪。
 	UpstreamRequestId string   `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other             string   `json:"other"`
-	Request           string   `json:"request"` // Infer MySQL longtext and PostgreSQL/SQLite text for full file requests.
-	Response          string   `json:"response" gorm:"type:text"`
+	Request           string   `json:"request"` // Infer MySQL longtext and PostgreSQL/SQLite text for full payloads.
+	Response          string   `json:"response"`
 	ClientUserId      string   `json:"client_user_id" gorm:"index:idx_client_user_id,default:''"`
 	ClientScenairo    string   `json:"client_scenairo" gorm:"index;size:200;default:''"`
 	SessionId         string   `json:"session_id" gorm:"index:idx_logs_session_id;size:128;default:''"`

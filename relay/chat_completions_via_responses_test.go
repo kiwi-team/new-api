@@ -237,7 +237,7 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 		Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
 	}
 
-	usage, apiErr := textRequestViaResponses(c, info, adaptor, request)
+	usage, apiErr := textRequestViaResponses(c, info, adaptor, request, nil)
 
 	require.Nil(t, apiErr)
 	require.NotNil(t, usage)

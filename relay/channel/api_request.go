@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/regexp"
@@ -633,7 +635,24 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
-	resp, err := common2.DoTimedHTTP(c.Request.Context(), &relayClient, req, "inference", true)
+	var resp *http.Response
+	if filePlan := service.GetGeminiFilePlan(c); filePlan != nil && c.GetBool(common2.KeyChannelRaceAttempt) {
+		// A dial failure before obtaining any connection is safe to fail over.
+		// A transport without trace support leaves the outcome unknown.
+		filePlan.Submitted = true
+		var gettingConn, gotConn atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GetConn: func(string) { gettingConn.Store(true) },
+			GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+		defer func() {
+			if err != nil && gettingConn.Load() && !gotConn.Load() {
+				filePlan.Submitted = false
+			}
+		}()
+	}
+	resp, err = common2.DoTimedHTTP(c.Request.Context(), &relayClient, req, "inference", true)
 	if err != nil {
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.

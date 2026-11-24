@@ -11,12 +11,18 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 )
 
-func isQwenAudio31Model(model string) bool {
-	return model == "qwen-audio-3.1-realtime-plus" || model == "qwen-audio-3.1-realtime-flash"
+func isQwenAudioRealtimeModel(model string) bool {
+	switch model {
+	case "qwen-audio-3.0-realtime-plus", "qwen-audio-3.0-realtime-flash",
+		"qwen-audio-3.1-realtime-plus", "qwen-audio-3.1-realtime-flash":
+		return true
+	default:
+		return false
+	}
 }
 
 func isBeijingQwenRealtimeModel(model string) bool {
-	return model == "qwen3.8-omni-flash-realtime" || isQwenAudio31Model(model)
+	return model == "qwen3.8-omni-flash-realtime" || isQwenAudioRealtimeModel(model)
 }
 
 // Validate the configuration without rebuilding the event: native tools, VAD,
@@ -211,7 +217,7 @@ func (t *qwenRealtimeUsageTracker) consume(info *relaycommon.RelayInfo, event *Q
 			})
 		}
 	}
-	if isQwenAudio31Model(info.UpstreamModelName) {
+	if isQwenAudioRealtimeModel(info.UpstreamModelName) {
 		hasAudio := raw.OutputTokenDetails.AudioTokens > 0
 		hasIndependentText := false
 		for _, item := range response.Output {

@@ -562,7 +562,7 @@ func TestBufferedResponsesErrorsPreserveStatusMapping(t *testing.T) {
 	c.Set("status_code_mapping", `{"502":"503"}`)
 	adaptor := &openai.Adaptor{}
 	adaptor.Init(info)
-	_, apiErr := relayResponsesRequest(c, info, adaptor, &dto.OpenAIResponsesRequest{Model: "m1", Input: []byte(`"hello"`), Stream: common.GetPointer(true)}, false)
+	_, apiErr := relayResponsesRequest(c, info, adaptor, &dto.OpenAIResponsesRequest{Model: "m1", Input: []byte(`"hello"`), Stream: common.GetPointer(true)}, false, nil)
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
 	assert.False(t, c.Writer.Written())

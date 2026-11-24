@@ -70,6 +70,8 @@ type raceCoordinator struct {
 	winner         int
 	completedCount int
 	terminal       bool
+	lastStarted    int
+	stopLaunching  bool
 	winnerCh       chan raceWinner
 }
 
@@ -95,6 +97,9 @@ func (c *raceCoordinator) markAttemptDone(totalCandidates int) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.completedCount++
+	if c.stopLaunching {
+		totalCandidates = c.lastStarted + 1
+	}
 	if c.winner != 0 || c.terminal || c.completedCount < totalCandidates {
 		return false
 	}
@@ -108,7 +113,6 @@ type raceResponseWriter struct {
 	header      http.Header
 	status      int
 	size        int
-	wroteHeader bool
 	buffer      bytes.Buffer
 	committed   bool
 	discarded   bool
@@ -137,11 +141,15 @@ func (w *raceResponseWriter) Header() http.Header { return w.header }
 func (w *raceResponseWriter) WriteHeader(code int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.committed || w.wroteHeader {
+	if code <= 0 || w.committed || w.discarded || w.status >= http.StatusBadRequest {
 		return
 	}
+	if code >= http.StatusBadRequest {
+		// Discard any SSE comments buffered before this attempt failed.
+		w.buffer.Reset()
+		w.size = 0
+	}
 	w.status = code
-	w.wroteHeader = true
 }
 
 func (w *raceResponseWriter) WriteHeaderNow() {
@@ -201,14 +209,28 @@ func (w *raceResponseWriter) hasMeaningfulData() bool {
 	if !isStream && !strings.Contains(contentType, "text/event-stream") {
 		return len(bytes.TrimSpace(data)) > 0
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "data:") && strings.TrimSpace(strings.TrimPrefix(line, "data:")) != "" {
+	// An SSE event containing an inline image can be much larger than 64 KiB.
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if ok && len(bytes.TrimSpace(payload)) != 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// After an uncertain submission, only attempts already hedged by the timer
+// may still win. Never replay a possibly executed file inference on failure.
+func (w *raceResponseWriter) stopSubmittedFileReplay() {
+	if plan := service.GetGeminiFilePlan(w.ctx); plan != nil && plan.Submitted {
+		c := w.coordinator
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.stopLaunching = true
+		if w.attempt.index == c.lastStarted {
+			w.ctx.Set(raceTerminalKey, true)
+		}
+	}
 }
 
 func (w *raceResponseWriter) Flush() {
@@ -219,9 +241,13 @@ func (w *raceResponseWriter) Flush() {
 	}
 }
 
-func (w *raceResponseWriter) Status() int              { w.mu.Lock(); defer w.mu.Unlock(); return w.status }
-func (w *raceResponseWriter) Size() int                { w.mu.Lock(); defer w.mu.Unlock(); return w.size }
-func (w *raceResponseWriter) Written() bool            { w.mu.Lock(); defer w.mu.Unlock(); return w.size > 0 }
+func (w *raceResponseWriter) Status() int { w.mu.Lock(); defer w.mu.Unlock(); return w.status }
+func (w *raceResponseWriter) Size() int   { w.mu.Lock(); defer w.mu.Unlock(); return w.size }
+func (w *raceResponseWriter) Written() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.committed || w.discarded || (w.status >= http.StatusBadRequest && w.size > 0)
+}
 func (w *raceResponseWriter) CloseNotify() <-chan bool { return make(chan bool) }
 func (w *raceResponseWriter) Pusher() http.Pusher      { return nil }
 func (w *raceResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -242,7 +268,6 @@ func (w *raceResponseWriter) recordInternalFailure(message string) {
 	}
 	service.RecordRequestError(w.ctx, types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeBadResponse, http.StatusInternalServerError))
 	w.status = http.StatusInternalServerError
-	w.wroteHeader = true
 	w.buffer.Reset()
 	_, _ = fmt.Fprintf(&w.buffer, `{"error":{"message":%q}}`, service.ClientErrorMessage(w.ctx, message))
 }
@@ -303,6 +328,7 @@ func relayRace(c *gin.Context, relayFormat types.RelayFormat, plan hostdto.Chann
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
+	filePlan := service.TakeGeminiFilePlan(c)
 	base := c.Copy()
 	c.Set(common.KeyBodyStorage, nil)
 	requestId := c.GetString(common.RequestIdKey)
@@ -310,14 +336,23 @@ func relayRace(c *gin.Context, relayFormat types.RelayFormat, plan hostdto.Chann
 	logState := &raceLogState{}
 	doneCh := make(chan raceAttemptDone, len(candidates))
 	var attempts sync.WaitGroup
-	current := 0
 	var terminalFailureWriter *raceResponseWriter
 
+	channelRaceAttempts.Add(1)
+	defer func() {
+		go func() {
+			defer channelRaceAttempts.Done()
+			attempts.Wait()
+			filePlan.Close(base)
+			_ = storage.Close()
+		}()
+	}()
 	launch := func(index int, channelId int) {
-		attempts.Add(1)
-		channelRaceAttempts.Add(1)
 		done := make(chan struct{})
 		child := base.Copy()
+		if filePlan != nil {
+			filePlan.BindRaceAttempt(child)
+		}
 		child.Set(common.KeyChannelRacePlan, nil)
 		child.Set(common.KeyChannelRaceAttempt, true)
 		child.Set(common.KeyChannelRaceResult, "loser")
@@ -336,11 +371,12 @@ func relayRace(c *gin.Context, relayFormat types.RelayFormat, plan hostdto.Chann
 		attempt := raceWinner{index: index, channelId: channelId, done: done}
 		writer := newRaceResponseWriter(c.Writer, coordinator, logState, requestId, attempt, child)
 		child.Writer = writer
+		attempts.Add(1)
 		go func() {
 			defer attempts.Done()
-			defer channelRaceAttempts.Done()
 			defer close(done)
 			defer func() {
+				writer.stopSubmittedFileReplay()
 				if recovered := recover(); recovered != nil {
 					writer.recordInternalFailure(fmt.Sprintf("race attempt panic: %v", recovered))
 				}
@@ -363,26 +399,19 @@ func relayRace(c *gin.Context, relayFormat types.RelayFormat, plan hostdto.Chann
 	launchNext := func() bool {
 		coordinator.mu.Lock()
 		defer coordinator.mu.Unlock()
-		if coordinator.winner != 0 || coordinator.terminal || current >= len(candidates)-1 {
+		if coordinator.winner != 0 || coordinator.terminal || coordinator.stopLaunching || coordinator.lastStarted >= len(candidates)-1 {
 			return false
 		}
-		current++
-		launch(current, candidates[current])
+		coordinator.lastStarted++
+		launch(coordinator.lastStarted, candidates[coordinator.lastStarted])
 		return true
-	}
-
-	cleanup := func() {
-		go func() {
-			attempts.Wait()
-			_ = storage.Close()
-		}()
 	}
 
 	timeout := time.Duration(plan.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = time.Duration(hostdto.DefaultRaceTimeoutSeconds) * time.Second
 	}
-	launch(current, candidates[current])
+	launch(0, candidates[0])
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
@@ -391,18 +420,13 @@ func relayRace(c *gin.Context, relayFormat types.RelayFormat, plan hostdto.Chann
 		case winner := <-coordinator.winnerCh:
 			c.Set(common.KeyChannelRaceWinnerChannelId, winner.channelId)
 			<-winner.done
-			cleanup()
 			return
 		case completed := <-doneCh:
-			if completed.index == len(candidates)-1 {
+			if terminalFailureWriter == nil || completed.index > terminalFailureWriter.attempt.index {
 				terminalFailureWriter = completed.writer
 			}
 			if coordinator.markAttemptDone(len(candidates)) {
-				failureWriter := terminalFailureWriter
-				if failureWriter == nil {
-					failureWriter = completed.writer
-				}
-				status, header, body := failureWriter.errorSnapshot()
+				status, header, body := terminalFailureWriter.errorSnapshot()
 				if status < http.StatusBadRequest {
 					status = http.StatusBadGateway
 					body = []byte(`{"error":{"message":"all race channels failed before returning data"}}`)
@@ -410,10 +434,9 @@ func relayRace(c *gin.Context, relayFormat types.RelayFormat, plan hostdto.Chann
 				copyHeaders(c.Writer.Header(), header)
 				c.Writer.WriteHeader(status)
 				_, _ = c.Writer.Write(body)
-				cleanup()
 				return
 			}
-			if completed.index != current || current == len(candidates)-1 {
+			if completed.index != coordinator.lastStarted || completed.index == len(candidates)-1 {
 				continue
 			}
 			if !timer.Stop() {

@@ -123,6 +123,9 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
 	}
 
+	if info.RelayFormat == types.RelayFormatOpenAILive {
+		return hosttypes.PriceData{}, fmt.Errorf("Live model %s requires a session duration billing expression", billingModelName)
+	}
 	// 优先检查阶梯价格（tiered price takes priority over ModelPrice and ModelRatio）
 	tieredPriceTiers, useTiered := ratio_setting.GetTieredPrice(info.OriginModelName)
 	if useTiered && len(tieredPriceTiers) > 0 {
@@ -447,7 +450,8 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 	usedVars := billingexpr.UsedVarsByHash(exprStr, exprHash)
 	imageRequest, isImage := info.Request.(*dto.ImageRequest)
 	seedreamUsage := isImage && (info.OriginModelName == relaycommon.Seedream55Model || info.ChannelMeta != nil && info.UpstreamModelName == relaycommon.Seedream55Model) && usedVars["u"]
-	if usedVars["u"] && !seedreamUsage {
+	live := info.RelayFormat == types.RelayFormatOpenAILive
+	if usedVars["u"] && !seedreamUsage && !live {
 		return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelayTaskUsagePriceUnsupported, map[string]any{"Model": billingModelName}))
 	}
 	fixedPricing := billingexpr.UsesFixedPricingByHash(exprStr, exprHash)
@@ -472,7 +476,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 			}
 		}
 	}
-	if info.RelayFormat == types.RelayFormatOpenAIRealtime && fixedPricing {
+	if (info.RelayFormat == types.RelayFormatOpenAIRealtime || live) && fixedPricing {
 		return hosttypes.PriceData{}, fmt.Errorf("fixed pricing is not supported for Realtime requests")
 	}
 
@@ -492,6 +496,14 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		}
 	}
 	usageBilling := false
+	if live {
+		schema := billing_setting.GetBuiltinTaskUsageSchema("gpt-live-1")
+		if !billing_setting.TaskExprCompatible(exprStr, schema) {
+			return hosttypes.PriceData{}, fmt.Errorf("Live model %s requires a billing expression compatible with session seconds", billingModelName)
+		}
+		requestInput.Usage = map[string]any{"seconds": relaycommon.LiveReserveInterval.Seconds()}
+		usageBilling = true
+	}
 	if seedreamUsage {
 		if billingexpr.UsesFixedPricingByHash(exprStr, exprHash) {
 			return hosttypes.PriceData{}, fmt.Errorf("fixed pricing cannot be combined with image usage pricing")

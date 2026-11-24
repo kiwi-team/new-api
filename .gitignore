@@ -25,6 +25,11 @@ quota_warning_1.txt
 error_warning.txt
 pprof/
 py/
+!/py/
+/py/*
+!/py/realtime/
+/py/realtime/*
+!/py/realtime/test_gpt_live_1.py
 .eslintcache
 .gocache
 .gomodcache/

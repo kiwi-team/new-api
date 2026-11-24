@@ -16,10 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
 import type React from 'react'
+import { I18nextProvider } from 'react-i18next'
 import {
   afterEach,
   beforeAll,
@@ -55,6 +56,47 @@ describe('log cost display', () => {
   afterEach(() => {
     useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
     localStorage.clear()
+  })
+
+  test.each([0.8, 1.125, 0.99999])(
+    'shows the recorded settlement ratio %s alongside the charged amount',
+    (ratio) => {
+      renderCost({
+        quota: 5000,
+        other: { group_ratio: 2, settlement_ratio: ratio },
+      })
+
+      expect(screen.getByText(`Settlement Ratio ${ratio}×`)).toBeVisible()
+      expect(screen.getByText('$0.01')).toBeVisible()
+    }
+  )
+
+  test.each([undefined, 1, 0, -1])(
+    'omits the settlement label when the stored ratio is %s',
+    (ratio) => {
+      renderCost({
+        quota: 5000,
+        other: { group_ratio: 0.8, settlement_ratio: ratio },
+      })
+
+      expect(screen.queryByText(/Settlement Ratio/)).not.toBeInTheDocument()
+    }
+  )
+
+  test('updates the recorded multiplier when the viewer switches languages', async () => {
+    const viewerI18n = i18next.cloneInstance({ forkResourceStore: true })
+    viewerI18n.addResourceBundle('fr', 'translation', {
+      'Settlement Ratio': 'Coefficient de règlement',
+    })
+    render(
+      <I18nextProvider i18n={viewerI18n}>
+        <LogCostDisplay quota={5000} other={{ settlement_ratio: 0.85 }} />
+      </I18nextProvider>
+    )
+    expect(screen.getByText('Settlement Ratio 0.85×')).toBeVisible()
+
+    await act(() => viewerI18n.changeLanguage('fr').then(() => undefined))
+    expect(screen.getByText('Coefficient de règlement 0,85×')).toBeVisible()
   })
 
   test.each([
@@ -115,7 +157,9 @@ describe('log cost display', () => {
 
     expect(screen.getByText('$0.025')).toBeVisible()
     expect(screen.getByRole('img', { name: 'Subscription' })).toBeVisible()
-    expect(screen.queryByRole('img', { name: 'Wallet' })).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('img', { name: 'Wallet' })
+    ).not.toBeInTheDocument()
   })
 
   test('keeps legacy cost visible without inventing a funding source', () => {

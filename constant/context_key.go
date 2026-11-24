@@ -8,6 +8,7 @@ const (
 	ContextKeyPromptTokens         ContextKey = "prompt_tokens"
 	ContextKeyEstimatedTokens      ContextKey = "estimated_tokens"
 
+	ContextKeyRequestPreview   ContextKey = "request_preview"
 	ContextKeyOriginalModel    ContextKey = "original_model"
 	ContextKeyRequestStartTime ContextKey = "request_start_time"
 	// ContextKeyUseChannelTime 累积每个被尝试渠道的耗时（毫秒），与 use_channel 一一对应（含成功的最后一个渠道）
@@ -122,7 +123,9 @@ const (
 	ContextKeyResponseStreamStatus   ContextKey = "response_stream_status"
 	// ContextKeyConsumeLog holds the *model.RecordConsumeLogParams of the
 	// request's last consume log, which request plugin report hooks read.
-	ContextKeyConsumeLog ContextKey = "consume_log"
+	ContextKeyConsumeLog       ContextKey = "consume_log"
+	ContextKeyLiveSessionStart ContextKey = "live_session_start"
+	ContextKeyLiveSocket       ContextKey = "live_socket"
 
 	// ContextKeyAuditLogged marks that the current request has already recorded
 	// a manage/operation audit log inside the handler. When set, the admin-audit

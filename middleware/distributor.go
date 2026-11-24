@@ -124,7 +124,7 @@ func Distribute() func(c *gin.Context) {
 		}
 		filePlan, fileErr := service.PlanGeminiFiles(c, modelName)
 		if filePlan != nil {
-			defer filePlan.Close(c)
+			defer func() { service.GetGeminiFilePlan(c).Close(c) }()
 		}
 		if fileErr != nil {
 			abortWithOpenAiMessage(c, fileErr.StatusCode, fileErr.Error(), fileErr.GetErrorCode())
@@ -234,7 +234,7 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
-		if filePlan != nil {
+		if filePlan != nil && !filePlan.SupportsChannelRace() {
 			raceGroups = nil
 		}
 		if len(raceGroups) > 0 {

@@ -662,7 +662,7 @@ func (r *GeminiChatResponse) UnmarshalJSON(data []byte) error {
 	if aux.UsageMetadata != nil {
 		r.UsageMetadata = *aux.UsageMetadata
 	} else {
-		r.UsageMetadata = GeminiUsageMetadata{}
+		r.UsageMetadata = GeminiUsageMetadata{thoughtsPresence: geminiThoughtsOmitted}
 	}
 	return nil
 }
@@ -688,6 +688,58 @@ type GeminiUsageMetadata struct {
 	ToolUsePromptTokensDetails []GeminiPromptTokensDetails `json:"toolUsePromptTokensDetails"`
 	CandidatesTokensDetails    []GeminiPromptTokensDetails `json:"candidatesTokensDetails"`
 	BillingUsage               *BillingUsage               `json:"billing_usage,omitempty"`
+	thoughtsPresence           geminiThoughtsPresence
+}
+
+type geminiThoughtsPresence uint8
+
+const (
+	geminiThoughtsUnspecified geminiThoughtsPresence = iota // constructed in Go
+	geminiThoughtsOmitted
+	geminiThoughtsReported
+)
+
+// ReportsThoughtsTokenCount distinguishes an upstream correction to zero from
+// a partial snapshot. Go-constructed snapshots retain their paired-count convention.
+func (m *GeminiUsageMetadata) ReportsThoughtsTokenCount() bool {
+	if m == nil {
+		return false
+	}
+	if m.ThoughtsTokenCount != 0 {
+		return m.ThoughtsTokenCount > 0
+	}
+	return m.thoughtsPresence == geminiThoughtsReported ||
+		(m.thoughtsPresence == geminiThoughtsUnspecified && m.CandidatesTokenCount > 0)
+}
+
+type geminiUsageFields GeminiUsageMetadata
+
+func (m *GeminiUsageMetadata) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		geminiUsageFields
+		Thoughts *int `json:"thoughtsTokenCount"`
+	}
+	if err := kitutil.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*m = GeminiUsageMetadata(wire.geminiUsageFields)
+	m.thoughtsPresence = geminiThoughtsOmitted
+	if wire.Thoughts != nil {
+		m.ThoughtsTokenCount = *wire.Thoughts
+		m.thoughtsPresence = geminiThoughtsReported
+	}
+	return nil
+}
+
+func (m GeminiUsageMetadata) MarshalJSON() ([]byte, error) {
+	if m.thoughtsPresence == geminiThoughtsOmitted && m.ThoughtsTokenCount == 0 {
+		// Keep an omitted field absent when forwarding partial billing snapshots.
+		return kitutil.Marshal(struct {
+			geminiUsageFields
+			Thoughts *int `json:"thoughtsTokenCount,omitempty"`
+		}{geminiUsageFields: geminiUsageFields(m)})
+	}
+	return kitutil.Marshal(geminiUsageFields(m))
 }
 
 type GeminiPromptTokensDetails struct {

@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 )
 
 type responsesWSRequestContextKey struct{}
@@ -36,13 +37,13 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 	distribute := middleware.Distribute()
 	engine.ForwardedByClientIP = false
 	_ = engine.SetTrustedProxies(nil)
-	engine.POST("/v1/responses", func(c *gin.Context) {
+	handlers := []gin.HandlerFunc{func(c *gin.Context) {
 		state := c.Request.Context().Value(responsesWSRequestContextKey{}).(*responsesWSRequestState)
 		c.Set(common.RequestIdKey, state.requestID)
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		c.Next()
 	}, middleware.RequestErrorLog(), middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
-		if _, ok := relay.ResponsesWSRouteBody(c.Request); !ok {
+		if _, ok := relay.ResponsesWSRouteBody(c.Request); !ok && c.Request.URL.Path != "/v1/live/sessions" {
 			c.Next()
 			return
 		}
@@ -61,7 +62,9 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 			}
 			c.Status(status)
 		}
-	})
+	}}
+	engine.POST("/v1/responses", handlers...)
+	engine.GET("/v1/live/sessions", handlers...)
 	return engine
 })
 
@@ -89,6 +92,7 @@ func (w *responsesWSResponseWriter) Write(data []byte) (int, error) {
 func newResponsesWSRequestRunner(c *gin.Context) relay.ResponsesWSRequestRunner {
 	// Capture credentials before channel selection or header overrides. Resolve
 	// the peer once with the public router's trusted-proxy configuration.
+	live := c.Request.URL.Path == "/v1/live/sessions"
 	headers := c.Request.Header.Clone()
 	for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol", "Content-Length", "Content-Encoding"} {
 		headers.Del(name)
@@ -103,8 +107,13 @@ func newResponsesWSRequestRunner(c *gin.Context) relay.ResponsesWSRequestRunner 
 			request.Body = io.NopCloser(bytes.NewReader(routeBody))
 			request.ContentLength = int64(len(routeBody))
 		}
-		request.Method = http.MethodPost
-		request.URL.Path = "/v1/responses"
+		if live {
+			request.Method = http.MethodGet
+			request.URL.Path = "/v1/live/sessions"
+		} else {
+			request.Method = http.MethodPost
+			request.URL.Path = "/v1/responses"
+		}
 		request.URL.RawPath = ""
 		request.Header = headers.Clone()
 		request.Header.Set("Content-Type", "application/json")
@@ -140,5 +149,54 @@ func ResponsesWebSocket(c *gin.Context) {
 		logger.LogError(c, common.LogText("responses websocket relay error: %s", common.LocalLogPreview(apiError.Error())))
 		apiError = service.ClientError(c, apiError)
 		helper.WssError(c, ws, apiError.ToOpenAIError(common.UpstreamAddresses(c)...))
+	}
+}
+
+// LiveWebSocket authenticates at the handshake, then admits the model from
+// session.start through the same distributor, rate limiter and relay retry loop.
+func LiveWebSocket(c *gin.Context) {
+	wsUpgrader := websocket.Upgrader{}
+	ws, err := wsUpgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		return
+	}
+	defer ws.Close()
+	limit := constant.MaxRequestBodyMB
+	if limit <= 0 {
+		limit = 128
+	}
+	ws.SetReadLimit(int64(limit) << 20)
+	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
+	kind, message, err := ws.ReadMessage()
+	if err != nil {
+		return
+	}
+	_ = ws.SetReadDeadline(time.Time{})
+	start, err := relay.ParseLiveSessionStart(kind, message)
+	if err != nil {
+		apiErr := types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest)
+		helper.WssError(c, ws, service.ClientError(c, apiErr).ToOpenAIError())
+		return
+	}
+	session, err := common.Marshal(start.Session)
+	if err != nil {
+		helper.WssError(c, ws, types.OpenAIError{Type: "invalid_request_error", Message: err.Error()})
+		return
+	}
+	req := c.Request.Clone(c.Request.Context())
+	req.URL.RawQuery = ""
+	req.URL.ForceQuery = false
+	req.RequestURI = req.URL.RequestURI()
+	req.Body = io.NopCloser(bytes.NewReader(session))
+	req.ContentLength = int64(len(session))
+	runner := newResponsesWSRequestRunner(c)
+	apiErr := runner(req, c.GetString(common.RequestIdKey), func(inner *gin.Context) *types.NewAPIError {
+		common.SetContextKey(inner, constant.ContextKeyLiveSocket, ws)
+		common.SetContextKey(inner, constant.ContextKeyLiveSessionStart, start)
+		Relay(inner, types.RelayFormatOpenAILive)
+		return nil
+	})
+	if apiErr != nil {
+		helper.WssError(c, ws, apiErr.ToOpenAIError(common.UpstreamAddresses(c)...))
 	}
 }

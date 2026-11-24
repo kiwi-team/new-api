@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -40,6 +41,7 @@ type GeminiFilePlan struct {
 	RequiresStorage  bool
 	Submitted        bool
 	DeveloperAPIOnly bool
+	hasCachedContent bool
 	client           *http.Client
 	probeBytes       int64
 	objects          map[string]geminiUploadedObject
@@ -71,6 +73,28 @@ func (p *GeminiFilePlan) HasRemoteFiles() bool {
 	return slices.ContainsFunc(p.Files, func(file *GeminiPlannedFile) bool {
 		return file.Source.IsURL()
 	})
+}
+
+// Inline native requests carry all attachment data to each eligible channel.
+// Provider cache handles and remote file references can be credential-bound.
+func (p *GeminiFilePlan) SupportsChannelRace() bool {
+	return p.Native && !p.RequiresStorage && !p.hasCachedContent && !p.HasRemoteFiles()
+}
+
+// BindRaceAttempt shares the validated inline media. Only the original plan
+// owns the processing slot and cleanup; each channel tracks its own submission.
+func (p *GeminiFilePlan) BindRaceAttempt(c *gin.Context) {
+	c.Set(geminiFilePlanKey, &GeminiFilePlan{Config: p.Config, Native: p.Native, Files: p.Files})
+}
+
+// TakeGeminiFilePlan transfers cleanup from the distributor to the race,
+// whose background attempts can outlive the client's response.
+func TakeGeminiFilePlan(c *gin.Context) *GeminiFilePlan {
+	p := GetGeminiFilePlan(c)
+	if p != nil {
+		c.Set(geminiFilePlanKey, nil)
+	}
+	return p
 }
 
 func FileRoutingError(code, message string, status int) *types.NewAPIError {
@@ -322,7 +346,8 @@ func PlanGeminiFiles(c *gin.Context, modelName string) (*GeminiFilePlan, *types.
 			tags = append(tags, category)
 		}
 	}
-	if plan.RequiresStorage && (root.Get("cachedContent").Exists() || root.Get("cached_content").Exists() || slices.ContainsFunc(plan.Files, func(file *GeminiPlannedFile) bool { return file.Special })) {
+	plan.hasCachedContent = root.Get("cachedContent").Exists() || root.Get("cached_content").Exists()
+	if plan.RequiresStorage && (plan.hasCachedContent || slices.ContainsFunc(plan.Files, func(file *GeminiPlannedFile) bool { return file.Special })) {
 		return plan, FileRoutingError("unsupported_file_reference", "cachedContent, Files API and YouTube references cannot be moved to a different file channel", 400)
 	}
 	if old, ok := c.Get("multi_model_tags"); ok {
@@ -387,6 +412,9 @@ func (p *GeminiFilePlan) probe(ctx context.Context, file *GeminiPlannedFile) *ty
 			}
 			file.resolved = &relayconvert.GeminiMedia{MIMEType: file.MIMEType, URI: file.Source.GetRawData()}
 			return nil
+		}
+		if ctx.Value(constant.ContextKeyRequestPreview) == true {
+			return FileRoutingError("file_transfer_failed", "Request preview cannot download remote attachments", 400)
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()

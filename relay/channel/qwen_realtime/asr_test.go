@@ -119,7 +119,11 @@ const qwenTextDone = `{"event_id":"event-text","type":"response.done","response"
 const qwenResidualSpeechDone = `{"event_id":"event-residual","type":"response.done","response":{"id":"residual","status":"completed","modalities":["text","audio"],"output":[{"type":"message","content":[{"type":"audio","transcript":"hello"}]}],"usage":{"total_tokens":131,"input_tokens":92,"output_tokens":39,"input_tokens_details":{"text_tokens":30,"audio_tokens":62},"output_tokens_details":{"text_tokens":9,"audio_tokens":29}}}}`
 
 func TestQwenRealtimeModelsAndBeijingConfiguration(t *testing.T) {
-	for _, model := range []string{"qwen3.8-omni-flash-realtime", "qwen-audio-3.1-realtime-plus", "qwen-audio-3.1-realtime-flash"} {
+	for _, model := range []string{
+		"qwen3.8-omni-flash-realtime",
+		"qwen-audio-3.1-realtime-plus", "qwen-audio-3.1-realtime-flash",
+		"qwen-audio-3.0-realtime-plus", "qwen-audio-3.0-realtime-flash",
+	} {
 		t.Run(model, func(t *testing.T) {
 			assert.Contains(t, (&Adaptor{}).GetModelList(), model)
 			assert.Contains(t, ali.ModelList, model)
@@ -168,6 +172,8 @@ func TestQwenRealtimeMixedTurnsAndBuiltinPrices(t *testing.T) {
 		{"qwen3.8-omni-flash-realtime", 1526, 1696, 400},
 		{"qwen-audio-3.1-realtime-plus", 15162, 16056, 200},
 		{"qwen-audio-3.1-realtime-flash", 1463, 1632, 200},
+		{"qwen-audio-3.0-realtime-plus", 15162, 16056, 200},
+		{"qwen-audio-3.0-realtime-flash", 1463, 1632, 200},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: tc.model}}

@@ -189,7 +189,7 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 		requestStr = string(data)
 	}
-	if filePlan != nil {
+	if filePlan != nil && !c.GetBool(common.KeyChannelRaceAttempt) {
 		filePlan.Submitted = true
 	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)

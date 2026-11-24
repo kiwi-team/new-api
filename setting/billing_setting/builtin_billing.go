@@ -57,6 +57,13 @@ var builtinBillingExpr = map[string]string{
 	"qwen3.8-omni-flash-realtime":   `tier("beijing", p * 0.212 + ai * 0.848 + c * 0.636 + ao * 1.696)`,
 	"qwen-audio-3.1-realtime-plus":  `tier("beijing", p * 0.688 + ai * 5.501 + c * 5.501 + ao * 20.628)`,
 	"qwen-audio-3.1-realtime-flash": `tier("beijing", p * 0.212 + ai * 0.848 + c * 0.636 + ao * 1.696)`,
+	// Primary WebSocket sessions are active voice time at USD 0.05/minute.
+	// https://developers.openai.com/api/docs/models/gpt-live-1
+	"gpt-live-1": `tier("live", u("seconds") * 0.05 / 60)`,
+	// https://www.alibabacloud.com/help/en/model-studio/model-pricing
+	// Qwen Audio 3.0 Realtime, Beijing USD per million tokens, checked 2026-11-23.
+	"qwen-audio-3.0-realtime-plus":  `tier("beijing", p * 0.688 + ai * 5.501 + c * 5.501 + ao * 20.628)`,
+	"qwen-audio-3.0-realtime-flash": `tier("beijing", p * 0.212 + ai * 0.848 + c * 0.636 + ao * 1.696)`,
 	// https://docs.volcengine.com/docs/doubao-voice/billing-instructions?lang=zh
 	// CNY per million tokens, checked 2026-11-05; fixed conversion USD 1 =
 	// CNY 6.8. Cached text and audio both cost CNY 5; ai excludes cached audio.
@@ -124,6 +131,9 @@ var builtinBillingExpr = map[string]string{
 // GetBuiltinTaskUsageSchema describes native task meters for the existing
 // pricing editor and expression validation. It does not select a task protocol.
 func GetBuiltinTaskUsageSchema(modelName string) map[string]jsplugin.UsageFieldSchema {
+	if modelName == "gpt-live-1" {
+		return map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Live session unit price", "zh": "实时语音会话单价"}}}
+	}
 	if modelName == relaycommon.Seedream55Model {
 		return map[string]jsplugin.UsageFieldSchema{
 			"input_images":        {Type: "number", Unit: "count", Description: jsplugin.LocalizedText{"en": "Input image unit price", "zh": "输入图片单价"}},

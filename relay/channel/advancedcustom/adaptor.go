@@ -299,7 +299,7 @@ func (a *Adaptor) DoRequestWith(transport channel.Adaptor, c *gin.Context, info 
 	if UsesFormRequest(c, info) {
 		return channel.DoFormRequest(transport, c, info, requestBody)
 	}
-	if info.RelayMode == relayconstant.RelayModeRealtime {
+	if info.RelayMode == relayconstant.RelayModeRealtime || info.RelayMode == relayconstant.RelayModeLive {
 		return channel.DoWssRequest(transport, c, info, requestBody)
 	}
 	return channel.DoApiRequest(transport, c, info, requestBody)
@@ -450,7 +450,7 @@ func buildRouteURL(route dto.AdvancedCustomRoute, converter string, info *relayc
 	if shouldUseGeminiStreamURL(converter, info) {
 		useGeminiStreamGenerateContentURL(parsedURL)
 	}
-	if info != nil && info.RelayMode == relayconstant.RelayModeRealtime {
+	if info != nil && (info.RelayMode == relayconstant.RelayModeRealtime || info.RelayMode == relayconstant.RelayModeLive) {
 		switch parsedURL.Scheme {
 		case "https":
 			parsedURL.Scheme = "wss"

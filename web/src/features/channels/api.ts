@@ -931,3 +931,11 @@ export async function getChannelNameList(): Promise<ChannelNameEntry[]> {
   if (!res.data?.success) return []
   return Array.isArray(res.data.data) ? res.data.data : []
 }
+
+export async function getChannelNamesWithModels() {
+  const response = await api.get<{
+    success: boolean
+    data: (ChannelNameEntry & { models?: string })[]
+  }>('/api/channel/channel-name-list', { params: { include_models: true } })
+  return requireServerSuccess(response.data).data
+}
