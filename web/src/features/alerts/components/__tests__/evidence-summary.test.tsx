@@ -22,27 +22,6 @@ import { expect, it } from 'vitest'
 import { buildRule, ruleDefaults } from '../../lib/rule-form'
 import { EvidenceSummary } from '../evidence-summary'
 
-it('shows the original legacy notice as text without inventing a numeric measurement', () => {
-  const config = buildRule({
-    ...ruleDefaults(undefined, 1),
-    name: 'Imported notice',
-    metric: 'legacy_notice',
-    legacySignal: 'user_notifications',
-  })
-  const content = 'Budget remaining: $10\n<img src=x onerror=alert(1)>'
-  render(
-    <EvidenceSummary
-      config={config}
-      evidence={JSON.stringify({ title: 'Budget', content })}
-    />
-  )
-  expect(screen.getByRole('note')).toHaveTextContent('Budget remaining: $10')
-  expect(screen.getByRole('note')).toHaveTextContent(
-    '<img src=x onerror=alert(1)>'
-  )
-  expect(screen.queryByRole('img')).not.toBeInTheDocument()
-})
-
 it('shows the current traffic and frozen baseline with a percentage instead of basis points', () => {
   const config = buildRule({
     ...ruleDefaults(undefined, 1),

@@ -54,12 +54,13 @@ func TestAlertTarget(c *gin.Context) {
 		alertError(c, gorm.ErrRecordNotFound)
 		return
 	}
-	if !common.AlertingEnabled || !row.Enabled || service.AlertTargetVault == nil {
+	if !common.AlertNotificationsEnabled() || !row.Enabled || service.AlertTargetVault == nil {
 		alertError(c, alerting.ErrTargetRejected)
 		return
 	}
 	now := time.Now().UnixMilli()
 	var event model.AlertEvent
+	var job model.AlertJob
 	err := model.DB.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&model.AlertTarget{}).Where("id = ? AND revision = ? AND last_test_at < ?", row.ID, row.Revision, now-60000).Updates(map[string]any{"last_test_at": now, "last_test_status": "queued"})
 		if result.Error != nil {
@@ -79,7 +80,7 @@ func TestAlertTarget(c *gin.Context) {
 		if err := tx.Create(&event).Error; err != nil {
 			return err
 		}
-		job := model.AlertJob{DedupKey: model.AlertIdentity("target-test-job", event.DedupKey), EventID: event.ID, Kind: "notify", TargetName: row.Name, TargetType: row.Type, TargetHint: row.AddressHint, TargetID: row.ID, TargetRevision: row.Revision, Priority: 3, Status: "pending", AvailableAt: now, ExpiresAt: now + 3600000, CreatedAt: now, UpdatedAt: now}
+		job = model.AlertJob{DedupKey: model.AlertIdentity("target-test-job", event.DedupKey), EventID: event.ID, Kind: "notify", TargetName: row.Name, TargetType: row.Type, TargetHint: row.AddressHint, TargetID: row.ID, TargetRevision: row.Revision, Priority: 3, Status: "pending", AvailableAt: now, ExpiresAt: now + 3600000, CreatedAt: now, UpdatedAt: now}
 		if err := tx.Create(&job).Error; err != nil {
 			return err
 		}
@@ -89,6 +90,8 @@ func TestAlertTarget(c *gin.Context) {
 		alertError(c, err)
 		return
 	}
+	// The SQL transaction accepted this job. The leader restores a failed queue hint.
+	_ = alerting.QueueJob(c.Request.Context(), job)
 	alertOK(c, event)
 }
 
@@ -118,7 +121,7 @@ func GetAlertIncident(c *gin.Context) {
 	}
 	canManage := false
 	if rule, err := alerting.VisibleRule(c.Request.Context(), alertActor(c), row.RuleID, false); err == nil {
-		canManage = alerting.CanManage(alertActor(c), rule)
+		canManage = alerting.CanHandleIncident(alertActor(c), rule)
 	}
 	alertOK(c, gin.H{"incident": row, "events": events, "holds": holds, "can_manage": canManage})
 }
@@ -142,7 +145,10 @@ func RetryAlertJob(c *gin.Context) {
 	var retryRule model.AlertRule
 	if event.RuleID > 0 {
 		var err error
-		retryRule, err = alerting.VisibleRule(c.Request.Context(), actor, event.RuleID, true)
+		retryRule, err = alerting.VisibleRule(c.Request.Context(), actor, event.RuleID, false)
+		if err == nil && !alerting.CanHandleIncident(actor, retryRule) {
+			err = alerting.ErrForbidden
+		}
 		if err != nil {
 			alertError(c, err)
 			return
@@ -153,6 +159,10 @@ func RetryAlertJob(c *gin.Context) {
 	}
 	if job.Kind != "notify" && job.Kind != "action" || job.Status != "failed" && job.Status != "blocked" {
 		alertError(c, alerting.ErrInvalid)
+		return
+	}
+	if !common.AlertNotificationsEnabled() || job.Kind == "action" && !common.AlertActionsAllowed() {
+		alertError(c, alerting.ErrTargetRejected)
 		return
 	}
 	var input struct {
@@ -228,6 +238,7 @@ func RetryAlertJob(c *gin.Context) {
 			if err := tx.Create(&replay).Error; err != nil {
 				return err
 			}
+			job = replay
 			return tx.Create(&model.AlertAudit{ActorID: actor.ID, OwnerUserID: event.OwnerUserID, Operation: "job.retarget", ObjectID: replay.ID, Revision: target.Revision, CreatedAt: now}).Error
 		}
 		result := tx.Model(&model.AlertJob{}).Where("id = ? AND status = ? AND updated_at = ?", id, job.Status, job.UpdatedAt).Updates(map[string]any{"status": "pending", "available_at": now, "expires_at": now + 86400000, "updated_at": now, "locked_by": "", "locked_until": 0})
@@ -243,6 +254,9 @@ func RetryAlertJob(c *gin.Context) {
 		alertError(c, err)
 		return
 	}
+	job.Status, job.AvailableAt, job.ExpiresAt, job.UpdatedAt = "pending", now, now+86400000, now
+	// The SQL transaction accepted this job. The leader restores a failed queue hint.
+	_ = alerting.QueueJob(c.Request.Context(), job)
 	alertOK(c, nil)
 }
 

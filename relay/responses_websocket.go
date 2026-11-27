@@ -345,19 +345,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
 		}
-		if err := appmodel.CheckChannelModelAvailability(c.Request.Context(), s.lockedChannelID, modelName); err != nil {
-			return types.NewErrorWithStatusCode(errors.New("channel model is unavailable"), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
-		}
-		var currentChannel appmodel.Channel
-		if err := appmodel.DB.WithContext(c.Request.Context()).First(&currentChannel, s.lockedChannelID).Error; err != nil {
-			return types.NewErrorWithStatusCode(errors.New("channel configuration is unavailable"), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
-		}
-		key, _, version := appmodel.ResolveChannelModelIdentity(&currentChannel, modelName)
+		key, version := c.GetString("alert_routing_model"), c.GetString("alert_channel_config")
 		if s.alertConfigVersion != "" && s.alertConfigVersion != version {
 			return types.NewErrorWithStatusCode(errors.New("channel configuration changed; reconnect before starting a new response"), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 		}
 		s.alertConfigVersion = version
-		alertContext, span := common.BeginAlertSpan(requestContext, common.AlertHealthEvent{Layer: "channel_attempt", RequestID: c.GetString(common.RequestIdKey), UserID: c.GetInt("id"), TokenID: c.GetInt("token_id"), ChannelID: s.lockedChannelID, ChannelName: currentChannel.Name, Model: key, ConfigVersion: version, Protocol: "openai_responses", Stream: true, OutputCovered: true})
+		alertContext, span := common.BeginAlertSpan(requestContext, common.AlertHealthEvent{Layer: "channel_attempt", RequestID: c.GetString(common.RequestIdKey), UserID: c.GetInt("id"), TokenID: c.GetInt("token_id"), ChannelID: s.lockedChannelID, ChannelName: c.GetString("channel_name"), Model: key, ConfigVersion: version, Protocol: "openai_responses", Stream: true, OutputCovered: true})
 		attemptSpan = span
 		c.Request = c.Request.WithContext(alertContext)
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
@@ -727,8 +720,11 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
 func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model string) *types.NewAPIError {
 	// The channel type is not rechecked: a locked channel keeps its type, and
 	// the FilterResponsesWebSocket rules were applied when it was selected.
-	channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
-	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || !channel.GetSetting().ResponsesWebSocketEnabled {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	channel := new(appmodel.Channel)
+	err := appmodel.DB.WithContext(ctx).First(channel, s.lockedChannelID).Error
+	if err != nil || channel.Status != common.ChannelStatusEnabled || !channel.GetSetting().ResponsesWebSocketEnabled {
 		return types.NewErrorWithStatusCode(errors.New("Responses WebSocket is disabled for this channel"), types.ErrorCode(appdto.FilterResponsesWebSocket), http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
 	keyEnabled := channel.Key == s.lockedKey
@@ -788,6 +784,15 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 	common.SetContextKey(c, appconstant.ContextKeyChannelParamOverride, channel.GetParamOverride())
 	common.SetContextKey(c, appconstant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, appconstant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
+	// The same authoritative row governs the connection credential, route
+	// identity and model isolation for this inference.
+	key, _, version := appmodel.ResolveChannelModelIdentity(channel, model)
+	if err := appmodel.CheckResolvedAlertChannelControls(ctx, channel.Id, key); err != nil {
+		return types.NewErrorWithStatusCode(errors.New("channel model is unavailable"), types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
+	c.Set("alert_routing_model", key)
+	c.Set("alert_channel_config", version)
+	common.SetContextKey(c, appconstant.ContextKeyChannelName, channel.Name)
 	policy := service.RequestPolicy(c)
 	policy.BeginAttempt(channel, s.lockedGroup)
 	policy.AddEvent(service.PolicyEvent{ChannelID: channel.Id, Decision: service.PolicyDecision{Action: "select", Reason: "pinned_channel", Source: "channel_constraint"}})

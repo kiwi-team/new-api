@@ -301,8 +301,9 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		attemptStart := time.Now()
 		clientStream := relayInfo.ClientIsStream || (relayInfo.IsStream && !relayInfo.BufferStreamResponse)
 		alertMetadata := common.AlertHealthEvent{Layer: "channel_attempt", RequestID: c.GetString(common.RequestIdKey), UserID: c.GetInt("id"), TokenID: c.GetInt("token_id"), ChannelID: channel.Id, ChannelName: channel.Name, Model: relayInfo.OriginModelName, Protocol: string(relayFormat), Stream: clientStream, OutputCovered: clientStream && (relayFormat == types.RelayFormatOpenAI || relayFormat == types.RelayFormatClaude || relayFormat == types.RelayFormatGemini || relayFormat == types.RelayFormatOpenAIResponses)}
-		if full, err := model.CacheGetChannel(channel.Id); err == nil && full != nil {
-			alertMetadata.Model, _, alertMetadata.ConfigVersion = model.ResolveChannelModelIdentity(full, relayInfo.OriginModelName)
+		if key := c.GetString("alert_routing_model"); key != "" {
+			alertMetadata.Model = key
+			alertMetadata.ConfigVersion = c.GetString("alert_channel_config")
 		}
 		if relayFormat == types.RelayFormatOpenAIRealtime {
 			alertMetadata.SampleClass = "transport"
@@ -920,8 +921,14 @@ func executeTaskSubmissionWith(
 			relayInfo.TimingContext = timingContext
 		}
 		metadata := common.AlertHealthEvent{Layer: "channel_attempt", RequestID: c.GetString(common.RequestIdKey), UserID: c.GetInt("id"), TokenID: c.GetInt("token_id"), ChannelID: channel.Id, ChannelName: channel.Name, Model: relayInfo.OriginModelName, Protocol: "task"}
-		metadata.Model, _, metadata.ConfigVersion = model.ResolveChannelModelIdentity(channel, metadata.Model)
-		common.AlertSpanFromContext(timingContext).Bind(metadata)
+		if common.AlertCollectionEnabled() {
+			if key := c.GetString("alert_routing_model"); key != "" {
+				metadata.Model, metadata.ConfigVersion = key, c.GetString("alert_channel_config")
+			} else {
+				metadata.Model, _, metadata.ConfigVersion = model.ResolveChannelModelIdentity(channel, metadata.Model)
+			}
+			common.AlertSpanFromContext(timingContext).Bind(metadata)
+		}
 		alertContext, span := common.BeginAlertSpan(timingContext, metadata)
 		defer span.End(context.Background(), "failure")
 		c.Request = c.Request.WithContext(alertContext)
@@ -1207,6 +1214,11 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	// The client of a relayed event stream already has the vendor's events,
 	// including any error event; nothing can follow them.
 	if c.Writer.Written() {
+		return
+	}
+	if taskErr.UpstreamBody != nil {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Data(taskErr.StatusCode, service.JSONOrTextContentType(taskErr.UpstreamBody), taskErr.UpstreamBody)
 		return
 	}
 	if middleware.RespondTaskPluginError(c, taskErr) {

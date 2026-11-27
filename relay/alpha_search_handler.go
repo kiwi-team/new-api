@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -102,8 +103,11 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 		return newAPIError
 	}
 
-	if contentType := httpResp.Header.Get("Content-Type"); contentType != "" {
-		c.Writer.Header().Set("Content-Type", contentType)
+	mediaType, _, _ := mime.ParseMediaType(httpResp.Header.Get("Content-Type"))
+	if mediaType == "text/event-stream" {
+		helper.SetEventStreamHeaders(c)
+	} else {
+		c.Header("Content-Type", "application/json")
 	}
 	c.Writer.WriteHeader(httpResp.StatusCode)
 	if _, err := io.Copy(c.Writer, httpResp.Body); err != nil {

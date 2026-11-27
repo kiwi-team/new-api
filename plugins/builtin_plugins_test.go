@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var expectedKeys = []string{"alibaba", "doubao", "fal", "google", "hailuo", "jimeng", "kling", "omnihuman", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
+var expectedResponsesKeys = []string{"alibaba", "doubao", "fal", "google", "hailuo", "higgsfield", "jimeng", "kling", "omnihuman", "sora", "sunoapi", "vertex-ai", "vidu", "xai"}
 
 // The built-in request processing plugins and the stage hooks each exports.
 var requestPluginHooks = map[string][]string{
@@ -164,11 +164,11 @@ func TestBuiltInTaskPluginResponsesAndUsageContracts(t *testing.T) {
 	}
 	// Every other directory holds a request processing plugin, which has no
 	// task part.
-	allKeys := slices.Concat(expectedKeys, slices.Collect(maps.Keys(requestPluginHooks)))
+	allKeys := slices.Concat(expectedResponsesKeys, []string{"heygen", "openai-next"}, slices.Collect(maps.Keys(requestPluginHooks)))
 	slices.Sort(allKeys)
 	assert.Equal(t, allKeys, actualKeys)
 
-	for _, key := range expectedKeys {
+	for _, key := range expectedResponsesKeys {
 		t.Run(key, func(t *testing.T) {
 			_, found := generation.Get(key)
 			require.True(t, found, "factory plugin was excluded from the active generation")
@@ -250,7 +250,7 @@ func TestBuiltInResponsesDecodersEchoChannelMappedAlias(t *testing.T) {
 			"audio_url": "https://cdn.example/audio.mp3", "image_urls": []string{"https://cdn.example/person.png"},
 		}},
 	}
-	for _, key := range expectedKeys {
+	for _, key := range expectedResponsesKeys {
 		t.Run(key, func(t *testing.T) {
 			source, sourceErr := Source(key)
 			require.NoError(t, sourceErr)

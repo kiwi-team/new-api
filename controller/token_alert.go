@@ -58,7 +58,7 @@ func runTokenKeyAlertOnce() {
 	}
 
 	for _, token := range tokens {
-		err := model.WithLegacyAlertLease(context.Background(), "token_spend", strconv.Itoa(token.Id), func(ctx context.Context) error { return processTokenKeyAlert(ctx, token.Id) })
+		err := model.WithQuotaAlertLease(context.Background(), "token_spend", strconv.Itoa(token.Id), func(ctx context.Context) error { return processTokenKeyAlert(ctx, token.Id) })
 		if err != nil && err != model.ErrAlertConflict {
 			common.SysError(common.LogText("legacy key alert evaluation failed"))
 		}
@@ -66,12 +66,8 @@ func runTokenKeyAlertOnce() {
 }
 
 func processTokenKeyAlert(ctx context.Context, tokenID int) error {
-	unified, err := model.LegacyAlertUsesUnified(ctx, "token_spend", strconv.Itoa(tokenID))
-	if err != nil || unified {
-		return err
-	}
 	var t model.Token
-	if err = model.DB.WithContext(ctx).First(&t, tokenID).Error; err != nil {
+	if err := model.DB.WithContext(ctx).First(&t, tokenID).Error; err != nil {
 		return err
 	}
 	now := time.Now().Unix()
@@ -97,8 +93,6 @@ func processTokenKeyAlert(ctx context.Context, tokenID int) error {
 		return nil
 	}
 
-	// Read settings inside the bounded migration lease; a stalled cache/database
-	// read must not leave an old sender running after a cutover.
 	var user model.User
 	if err := model.DB.WithContext(ctx).Select("id", "setting").First(&user, t.UserId).Error; err != nil {
 		return err

@@ -46,13 +46,43 @@ export function PreviewResults(props: { preview: Preview }) {
           {
             id: 'value',
             header: t('Value'),
+            cell: (row) => (
+              <>
+                <span>
+                  {formatAlertMetricValue(
+                    props.preview.config.condition.metric,
+                    row.measurement.value,
+                    locale,
+                    row.measurement
+                  )}
+                </span>
+                {row.measurement.traffic?.current_complete && (
+                  <p className='text-muted-foreground text-xs'>
+                    {t('Started calls')} · {row.measurement.traffic.count}
+                    {props.preview.config.condition.metric ===
+                      'request_volume_change' &&
+                      row.measurement.status === 'complete' && (
+                        <>
+                          {' '}
+                          · {t('Baseline calls per window')} ·{' '}
+                          {new Intl.NumberFormat(locale, {
+                            maximumFractionDigits: 4,
+                          }).format(
+                            Number(row.measurement.traffic.baseline_scaled) /
+                              10000
+                          )}
+                        </>
+                      )}
+                  </p>
+                )}
+              </>
+            ),
+          },
+          {
+            id: 'matched',
+            header: t('Threshold matched'),
             cell: (row) =>
-              formatAlertMetricValue(
-                props.preview.config.condition.metric,
-                row.measurement.value,
-                locale,
-                row.measurement
-              ),
+              row.matched == null ? '—' : t(row.matched ? 'Yes' : 'No'),
           },
           {
             id: 'coverage',

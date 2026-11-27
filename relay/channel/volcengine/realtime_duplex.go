@@ -346,7 +346,7 @@ func handleSeeduplex(c *gin.Context, info *relaycommon.RelayInfo) (*types.NewAPI
 	info.TargetWs.SetReadLimit(seeduplexFrameLimit)
 	session := &seeduplexRelay{c: c, info: info, tracker: service.NewRealtimeAlertTracker(common.AlertHealthEvent{
 		RequestID: c.GetString(common.RequestIdKey), UserID: info.UserId, TokenID: info.TokenId,
-		ChannelID: info.ChannelId, ChannelName: c.GetString("channel_name"), Model: info.OriginModelName,
+		ChannelID: info.ChannelId, ChannelName: c.GetString("channel_name"), ConfigVersion: c.GetString("alert_channel_config"), Model: info.OriginModelName,
 	})}
 	defer session.tracker.Close(c.Request.Context())
 	type relayResult struct {

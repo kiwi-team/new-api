@@ -27,6 +27,7 @@ import { MultiSelect } from '@/components/multi-select'
 import { Button } from '@/components/ui/button'
 import {
   Field,
+  FieldDescription,
   FieldError,
   FieldGroup,
   FieldLabel,
@@ -59,6 +60,7 @@ import {
   canUseRuleTarget,
   isPercentageMetric,
   isPlatformScope,
+  usesMinuteMetrics,
   metricAllowed,
   metricDefaults,
   ruleDefaults,
@@ -178,22 +180,59 @@ export function RuleEditor(props: Props) {
       ...chosenTargets,
     ].map((target) => [target.id, target])
   )
-  const inflight = values.metric === 'inflight_overdue_count'
   const percentage = isPercentageMetric(values.metric)
   const volumeChange = values.metric === 'request_volume_change'
   const traffic = ['request_started_count', 'request_volume_change'].includes(
     values.metric
+  )
+  const triggerOptions = [
+    {
+      value: 'incident',
+      label: 'Incident lifecycle',
+      description: t(
+        'Use for recurring problems such as a high channel error rate. An alert opens when the condition is met, resolves on recovery, and can open again if the problem returns.'
+      ),
+    },
+    {
+      value: 'once',
+      label: 'Once',
+      description: t(
+        'Use for a one-time threshold, such as a low balance. Each monitored target triggers only the first time it meets the condition, even if it recovers and crosses the threshold again.'
+      ),
+    },
+    {
+      value: 'once_per_period',
+      label: 'Once per calendar period',
+      description: t(
+        'Choose a calendar hour, day, or month. Each target triggers on its first match in that period, using the rule’s timezone. For example, alert when daily spending first reaches $100 and start over the next day.'
+      ),
+    },
+    {
+      value: 'milestone',
+      label: 'Cumulative milestones',
+      description: t(
+        'Use for cumulative net spending. With a $100 step, new milestones are $100, $200, $300, and so on. Milestones crossed in one check produce one alert. Refunds do not reset past milestones.'
+      ),
+    },
+    {
+      value: 'schedule_report',
+      label: 'Scheduled report',
+      description: t(
+        'Use for account or API key usage summaries on a schedule, regardless of thresholds. For example, send yesterday’s usage every day at 09:00.'
+      ),
+    },
+  ]
+  const selectedTrigger = triggerOptions.find(
+    (option) => option.value === values.trigger
   )
   const percentageMaximum =
     volumeChange && values.changeDirection === 'increase' ? 1000000 : 100
   const usesAggregation = ['duration_ms', 'ttft_ms'].includes(values.metric)
   const thresholdError = form.formState.errors.threshold
   const recoveryThresholdError = form.formState.errors.recoveryThreshold
-  const legacy = !!values.legacySignal
-  const metrics = [
-    ...props.catalog.metrics,
-    ...(values.legacySignal ? ['legacy_notice'] : []),
-  ].filter((metric) => metricAllowed(metric, values.scope))
+  const metrics = props.catalog.metrics.filter((metric) =>
+    metricAllowed(metric, values.scope)
+  )
   const ordinaryEntityOptions = isChannel
     ? (channels.data ?? []).map((channel) => ({
         value: String(channel.id),
@@ -312,7 +351,6 @@ export function RuleEditor(props: Props) {
         'spend_net',
         'balance_remaining',
         'budget_remaining_ratio',
-        'inflight_overdue_count',
         'request_count',
         'request_started_count',
         'request_volume_change',
@@ -355,6 +393,7 @@ export function RuleEditor(props: Props) {
     if (!metricAllowed(values.metric, scope)) {
       let metric = 'duration_ms'
       if (scope === 'model') metric = 'request_started_count'
+      if (scope === 'system') metric = 'task_failure_count'
       if (['uid_budget', 'project_budget'].includes(scope)) {
         metric = 'budget_remaining_ratio'
       }
@@ -373,7 +412,6 @@ export function RuleEditor(props: Props) {
       | 'window'
       | 'severity'
       | 'aggregation'
-      | 'deadline'
       | 'trigger'
       | 'groupMode'
       | 'action'
@@ -382,7 +420,8 @@ export function RuleEditor(props: Props) {
       | 'protocol'
       | 'stream',
     label: string,
-    options: { value: string; label: string }[]
+    options: { value: string; label: string }[],
+    describedBy?: string
   ) => (
     <div className='space-y-1'>
       <div className='flex items-center gap-1.5'>
@@ -393,13 +432,14 @@ export function RuleEditor(props: Props) {
           metric={values.metric}
           direction={values.changeDirection}
           mode={values.trigger}
+          window={values.window}
         />
       </div>
       <NativeSelect
         id={`alert-${name}`}
+        aria-describedby={describedBy}
         className='w-full'
         value={values[name]}
-        disabled={legacy && name !== 'severity'}
         onChange={(event) => {
           if (name === 'metric') {
             setMetric(event.target.value)
@@ -457,6 +497,7 @@ export function RuleEditor(props: Props) {
           metric={values.metric}
           direction={values.changeDirection}
           mode={values.trigger}
+          window={values.window}
         />
       </div>
       <Input
@@ -466,9 +507,12 @@ export function RuleEditor(props: Props) {
         }
         id={`alert-${name}`}
         type='number'
-        readOnly={legacy}
-        aria-disabled={legacy}
         min={0}
+        step={
+          name === 'minutes' && !usesMinuteMetrics(values.metric, values.window)
+            ? 'any'
+            : 1
+        }
         {...form.register(name, { valueAsNumber: true })}
       />
       {form.formState.errors[name] && (
@@ -499,7 +543,6 @@ export function RuleEditor(props: Props) {
       <Switch
         id={`alert-${name}`}
         checked={values[name]}
-        disabled={legacy && name !== 'enabled'}
         onCheckedChange={(checked) => {
           form.setValue(name, checked)
           if (name === 'enforced' && !checked && !platform) {
@@ -681,9 +724,7 @@ export function RuleEditor(props: Props) {
             <Button variant='outline' onClick={props.onClose} disabled={busy}>
               {t('Cancel')}
             </Button>
-            {!inflight &&
-              !legacy &&
-              !isBudget &&
+            {!isBudget &&
               values.metric !== 'balance_remaining' &&
               values.window !== 'cumulative' &&
               values.scope !== 'system' && (
@@ -759,11 +800,6 @@ export function RuleEditor(props: Props) {
               </NativeSelect>
             </div>
           )}
-          {legacy && (
-            <p className='text-muted-foreground text-sm'>
-              {t('Legacy trigger retained')}
-            </p>
-          )}
           <div className='grid gap-4 sm:grid-cols-2'>
             <div className='space-y-1'>
               <Label htmlFor='alert-name'>{t('Name')}</Label>
@@ -777,7 +813,6 @@ export function RuleEditor(props: Props) {
               <Label htmlFor='alert-scope'>{t('Monitored object')}</Label>
               <NativeSelect
                 id='alert-scope'
-                disabled={legacy}
                 className='w-full'
                 value={values.scope}
                 onChange={(event) =>
@@ -802,7 +837,6 @@ export function RuleEditor(props: Props) {
                       id='alert-owner'
                       label={t('Owner user')}
                       value={field.value}
-                      disabled={legacy}
                       invalid={fieldState.invalid}
                       onBlur={field.onBlur}
                       onValueChange={(owner) => {
@@ -888,6 +922,7 @@ export function RuleEditor(props: Props) {
                       metric={values.metric}
                       direction={values.changeDirection}
                       mode={values.trigger}
+                      window={values.window}
                     />
                   </div>
                   {percentage ? (
@@ -899,8 +934,6 @@ export function RuleEditor(props: Props) {
                         max={percentageMaximum}
                         step={0.01}
                         inputMode='decimal'
-                        readOnly={legacy}
-                        aria-disabled={legacy}
                         aria-invalid={!!thresholdError}
                         aria-describedby={
                           thresholdError ? 'alert-threshold-error' : undefined
@@ -914,8 +947,6 @@ export function RuleEditor(props: Props) {
                   ) : (
                     <Input
                       id='alert-threshold'
-                      readOnly={legacy}
-                      aria-disabled={legacy}
                       aria-invalid={!!thresholdError}
                       inputMode='decimal'
                       {...form.register('threshold')}
@@ -987,68 +1018,64 @@ export function RuleEditor(props: Props) {
                 {number('hold', 'Hold duration (seconds)')}
                 {volumeChange &&
                   number('recoveryHold', 'Recovery hold (seconds)')}
-                {!inflight && (
-                  <Field
-                    className='gap-1'
-                    data-invalid={!!recoveryThresholdError}
-                  >
-                    <div className='flex items-center gap-1.5'>
-                      <FieldLabel htmlFor='alert-recovery-threshold'>
-                        {t(recoveryThresholdLabel)}
-                      </FieldLabel>
-                      <RuleFieldHelp
-                        field='recoveryThreshold'
-                        label={recoveryThresholdLabel}
-                        metric={values.metric}
-                        direction={values.changeDirection}
-                        mode={values.trigger}
-                      />
-                    </div>
-                    {percentage ? (
-                      <InputGroup>
-                        <InputGroupInput
-                          id='alert-recovery-threshold'
-                          type='number'
-                          min={0}
-                          max={percentageMaximum}
-                          step={0.01}
-                          inputMode='decimal'
-                          readOnly={legacy}
-                          aria-disabled={legacy}
-                          aria-invalid={!!recoveryThresholdError}
-                          aria-describedby={
-                            recoveryThresholdError
-                              ? 'alert-recovery-threshold-error'
-                              : undefined
-                          }
-                          {...form.register('recoveryThreshold')}
-                        />
-                        <InputGroupAddon align='inline-end' aria-hidden='true'>
-                          %
-                        </InputGroupAddon>
-                      </InputGroup>
-                    ) : (
-                      <Input
+
+                <Field
+                  className='gap-1'
+                  data-invalid={!!recoveryThresholdError}
+                >
+                  <div className='flex items-center gap-1.5'>
+                    <FieldLabel htmlFor='alert-recovery-threshold'>
+                      {t(recoveryThresholdLabel)}
+                    </FieldLabel>
+                    <RuleFieldHelp
+                      field='recoveryThreshold'
+                      label={recoveryThresholdLabel}
+                      metric={values.metric}
+                      direction={values.changeDirection}
+                      mode={values.trigger}
+                      window={values.window}
+                    />
+                  </div>
+                  {percentage ? (
+                    <InputGroup>
+                      <InputGroupInput
                         id='alert-recovery-threshold'
-                        readOnly={legacy}
-                        aria-disabled={legacy}
-                        aria-invalid={!!recoveryThresholdError}
+                        type='number'
+                        min={0}
+                        max={percentageMaximum}
+                        step={0.01}
                         inputMode='decimal'
+                        aria-invalid={!!recoveryThresholdError}
+                        aria-describedby={
+                          recoveryThresholdError
+                            ? 'alert-recovery-threshold-error'
+                            : undefined
+                        }
                         {...form.register('recoveryThreshold')}
                       />
-                    )}
-                    {percentage && recoveryThresholdError && (
-                      <FieldError id='alert-recovery-threshold-error'>
-                        {recoveryThresholdError.type === 'custom' &&
-                        recoveryThresholdError.message
-                          ? t(recoveryThresholdError.message)
-                          : t(
-                              'Enter a percentage from 0 to 100 with up to two decimal places.'
-                            )}
-                      </FieldError>
-                    )}
-                  </Field>
-                )}
+                      <InputGroupAddon align='inline-end' aria-hidden='true'>
+                        %
+                      </InputGroupAddon>
+                    </InputGroup>
+                  ) : (
+                    <Input
+                      id='alert-recovery-threshold'
+                      aria-invalid={!!recoveryThresholdError}
+                      inputMode='decimal'
+                      {...form.register('recoveryThreshold')}
+                    />
+                  )}
+                  {percentage && recoveryThresholdError && (
+                    <FieldError id='alert-recovery-threshold-error'>
+                      {recoveryThresholdError.type === 'custom' &&
+                      recoveryThresholdError.message
+                        ? t(recoveryThresholdError.message)
+                        : t(
+                            'Enter a percentage from 0 to 100 with up to two decimal places.'
+                          )}
+                    </FieldError>
+                  )}
+                </Field>
               </FieldGroup>
             </FieldSet>
             <FieldSet className='min-w-0 gap-4 rounded-lg border p-4 sm:col-span-2'>
@@ -1070,24 +1097,18 @@ export function RuleEditor(props: Props) {
                     )}
                   </p>
                 )}
-                {inflight
-                  ? select('deadline', 'Deadline', [
-                      { value: 'first_output', label: 'No first output' },
-                      { value: 'output_idle', label: 'Output stalled' },
-                      { value: 'total', label: 'Total duration' },
-                    ])
-                  : select('window', 'Window', [
-                      { value: 'rolling', label: 'Rolling window' },
-                      ...(!traffic
-                        ? [
-                            { value: 'hour', label: 'Calendar hour' },
-                            { value: 'day', label: 'Calendar day' },
-                            { value: 'month', label: 'Calendar month' },
-                            { value: 'cumulative', label: 'Since activation' },
-                          ]
-                        : []),
-                    ])}
-                {inflight || values.metric === 'task_overdue'
+                {select('window', 'Window', [
+                  { value: 'rolling', label: 'Rolling window' },
+                  ...(!traffic
+                    ? [
+                        { value: 'hour', label: 'Calendar hour' },
+                        { value: 'day', label: 'Calendar day' },
+                        { value: 'month', label: 'Calendar month' },
+                        { value: 'cumulative', label: 'Since activation' },
+                      ]
+                    : []),
+                ])}
+                {values.metric === 'task_overdue'
                   ? number('deadlineSeconds', 'Deadline (seconds)')
                   : values.window === 'rolling' &&
                     number('minutes', 'Window (minutes)')}
@@ -1100,8 +1121,7 @@ export function RuleEditor(props: Props) {
                       label: value,
                     }))
                   )}
-                {!inflight &&
-                  !traffic &&
+                {!traffic &&
                   values.metric !== 'request_count' &&
                   number('samples', 'Minimum valid samples')}
                 {select('protocol', 'Protocol', [
@@ -1120,28 +1140,43 @@ export function RuleEditor(props: Props) {
                   { value: 'true', label: 'Streaming' },
                   { value: 'false', label: 'Non-streaming' },
                 ])}
-                {!inflight && (
-                  <div className='space-y-1'>
-                    <Label htmlFor='alert-timezone'>{t('Timezone')}</Label>
-                    <Input
-                      id='alert-timezone'
-                      readOnly={legacy}
-                      aria-disabled={legacy}
-                      {...form.register('timezone')}
-                    />
-                  </div>
-                )}
+
+                <div className='space-y-1'>
+                  <Label htmlFor='alert-timezone'>{t('Timezone')}</Label>
+                  <Input id='alert-timezone' {...form.register('timezone')} />
+                </div>
               </FieldGroup>
             </FieldSet>
-            {!inflight &&
-              !traffic &&
-              select('trigger', 'Trigger', [
-                { value: 'incident', label: 'Incident lifecycle' },
-                { value: 'once', label: 'Once' },
-                { value: 'once_per_period', label: 'Once per calendar period' },
-                { value: 'milestone', label: 'Cumulative milestones' },
-                { value: 'schedule_report', label: 'Scheduled report' },
-              ])}
+            {!traffic && (
+              <div className='space-y-2'>
+                {select(
+                  'trigger',
+                  'Trigger',
+                  triggerOptions,
+                  selectedTrigger && 'alert-trigger-description'
+                )}
+                {selectedTrigger && (
+                  <FieldDescription id='alert-trigger-description'>
+                    {selectedTrigger.description}
+                  </FieldDescription>
+                )}
+                <details className='text-sm'>
+                  <summary className='text-primary w-fit cursor-pointer'>
+                    {t('Compare trigger modes')}
+                  </summary>
+                  <dl className='mt-2 space-y-2'>
+                    {triggerOptions.map((option) => (
+                      <div key={option.value}>
+                        <dt className='font-medium'>{t(option.label)}</dt>
+                        <dd className='text-muted-foreground'>
+                          {option.description}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </details>
+              </div>
+            )}
             {values.trigger === 'milestone' && (
               <div className='space-y-1'>
                 <Label htmlFor='alert-step'>{t('Milestone step (USD)')}</Label>
@@ -1188,11 +1223,8 @@ export function RuleEditor(props: Props) {
               !platform &&
               toggle('enforced', 'Platform enforced')}
           </div>
-          {!inflight && !traffic && (
-            <fieldset
-              className='space-y-3 rounded-lg border p-4'
-              disabled={legacy}
-            >
+          {!traffic && (
+            <fieldset className='space-y-3 rounded-lg border p-4'>
               <legend className='px-1 text-sm font-medium'>
                 {t('Automatic actions')}
               </legend>

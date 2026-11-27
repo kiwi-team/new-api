@@ -184,43 +184,107 @@ func ChannelActionImpact(tx *gorm.DB, target MonitoredTarget, spec model.AlertRu
 	return impact, nil
 }
 
-func (e *Engine) ExecuteAction(ctx context.Context, job model.AlertJob, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, event model.AlertEvent) error {
-	if !slices.ContainsFunc(spec.Actions, func(a model.AlertAction) bool { return a.Type == job.Action && a.Target == "matched_entity" }) {
-		return &BlockedAction{Code: "action_not_authorized"}
+// An action generated for a set acts on a single frozen member. A later
+// worker must still establish that the individual key or channel model is
+// currently owned and within the authorized rule scope.
+func actionTargetAllowed(ctx context.Context, action string, target MonitoredTarget, rule model.AlertRule, spec model.AlertRuleSpec) (bool, error) {
+	scope := spec.Scope
+	if target.ID <= 0 {
+		return false, nil
 	}
-	if spec.ManagementMode != "platform_enforced" {
-		var owner model.User
-		if err := model.DB.WithContext(ctx).Select("id", "status").First(&owner, rule.OwnerUserID).Error; err != nil {
-			return err
+	if target.Type == "api_key" {
+		switch action {
+		case "disable_account_keys":
+			if scope.Type != "account" {
+				return false, nil
+			}
+		case "disable_api_key":
+			if scope.Type != "api_key" || !(scope.Selector == "all_owned" && scope.IncludeFuture) && !slices.Contains(scope.EntityIDs, target.ID) {
+				return false, nil
+			}
+		default:
+			return false, nil
 		}
-		if owner.Status != common.UserStatusEnabled {
-			return &BlockedAction{Code: "owner_disabled"}
-		}
+		var token model.Token
+		result := model.DB.WithContext(ctx).Select("id").Where("id=? AND user_id=?", target.ID, rule.OwnerUserID).Limit(1).Find(&token)
+		return result.RowsAffected == 1, result.Error
+	}
+	if target.Type != "channel" && target.Type != "channel_model" {
+		return false, nil
+	}
+	if target.Type != scope.Type || action != "disable_"+target.Type || !slices.Contains(scope.ChannelIDs, target.ID) {
+		return false, nil
+	}
+	spec.Scope.ChannelIDs = []int{target.ID}
+	current, err := ResolveTargets(ctx, rule, spec)
+	return slices.ContainsFunc(current, func(candidate MonitoredTarget) bool {
+		return candidate.Key() == target.Key() && candidate.ConfigVersion == target.ConfigVersion
+	}), err
+}
+
+// Lock the authorized account at the final commit so a concurrent change of
+// role or status cannot slip between authorization and activating the hold.
+func checkActionPrincipal(db *gorm.DB, rule model.AlertRule, platform, committing bool) error {
+	id, code := rule.OwnerUserID, "owner_disabled"
+	q := db.Where("status = ?", common.UserStatusEnabled)
+	if platform {
+		id, code = rule.UpdatedBy, "platform_authorization_revoked"
+		q = q.Where("role = ?", common.RoleRootUser)
+	}
+	if id <= 0 {
+		return &BlockedAction{Code: code}
+	}
+	var err error
+	if committing {
+		err = model.LockAlertOwner(q, id)
 	} else {
-		var principal model.User
-		if err := model.DB.WithContext(ctx).Select("id", "status", "role").First(&principal, rule.UpdatedBy).Error; err != nil {
-			return err
-		}
-		if principal.Role != common.RoleRootUser || principal.Status != common.UserStatusEnabled {
-			return &BlockedAction{Code: "platform_authorization_revoked"}
-		}
+		err = q.Select("id").First(&model.User{}, id).Error
 	}
-	hold := model.AlertDisableHold{DedupKey: model.AlertIdentity(event.ID, job.Action, target.Key()), TargetKey: target.Key(), TargetType: target.Type, RuleID: rule.ID, IncidentID: event.IncidentID, OwnerUserID: rule.OwnerUserID, Platform: spec.ManagementMode == "platform_enforced", ConfigVersion: target.ConfigVersion}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return &BlockedAction{Code: code}
+	}
+	return err
+}
+
+func (e *Engine) ExecuteAction(ctx context.Context, job model.AlertJob, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, event model.AlertEvent) (time.Duration, error) {
+	if !slices.ContainsFunc(spec.Actions, func(a model.AlertAction) bool { return a.Type == job.Action && a.Target == "matched_entity" }) {
+		return 0, &BlockedAction{Code: "action_not_authorized"}
+	}
+	allowed, err := actionTargetAllowed(ctx, job.Action, target, rule, spec)
+	if err != nil {
+		return 0, err
+	}
+	if !allowed {
+		return 0, &BlockedAction{Code: "action_target_invalid"}
+	}
+	platform := spec.ManagementMode == "platform_enforced"
+	if err := checkActionPrincipal(model.DB.WithContext(ctx), rule, platform, false); err != nil {
+		return 0, err
+	}
+	hold := model.AlertDisableHold{DedupKey: model.AlertIdentity(event.ID, job.Action, target.Key()), TargetKey: target.Key(), TargetType: target.Type, RuleID: rule.ID, IncidentID: event.IncidentID, OwnerUserID: rule.OwnerUserID, Platform: platform, ConfigVersion: target.ConfigVersion}
 	hold.TargetName = target.Name
 	if target.Type == "api_key" {
 		hold.TokenID = target.ID
 	} else if target.Type == "channel" || target.Type == "channel_model" {
 		hold.ChannelID, hold.ModelKey = target.ID, target.Model
 	} else {
-		return &BlockedAction{Code: "action_target_invalid"}
+		return 0, &BlockedAction{Code: "action_target_invalid"}
 	}
 	recovery, err := common.Marshal(spec.Recovery)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	hold.Recovery = string(recovery)
 	if spec.Recovery.Mode == "probe" {
+		hold.IndependentProbe = true
 		hold.NextProbeAt = time.Now().Add(time.Minute).UnixMilli()
+	}
+	if !e.canDispatch(ctx, true) {
+		return 0, model.ErrSystemTaskLockLost
+	}
+	wait, err := model.PrepareAlertActionTicket(ctx, job, hold.ChannelID, hold.TokenID)
+	if err != nil || wait > 0 {
+		return wait, err
 	}
 	if hold.ChannelID > 0 {
 		// A single authority covers overlapping channel and model domains. The
@@ -228,15 +292,21 @@ func (e *Engine) ExecuteAction(ctx context.Context, job model.AlertJob, rule mod
 		owner := e.BootID + "-" + job.DedupKey
 		ok, err := model.AcquireResourceLease(ctx, "alerts:routing-controls", owner, time.Now().Add(30*time.Second).Unix())
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if !ok {
-			return errors.New("routing control lease busy")
+			return 0, errors.New("routing control lease busy")
 		}
 		defer model.ReleaseResourceLease(context.Background(), "alerts:routing-controls", owner)
-		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		err = model.CommitAlertHold(bounded, &hold, rule, func(tx *gorm.DB) error {
+	}
+	if err = e.beginDispatch(ctx, job); err != nil {
+		return 0, err
+	}
+	err = model.CommitPreparedAlertHold(ctx, job, &hold, rule, func(tx *gorm.DB) error {
+		if hold.ChannelID > 0 {
 			impact, err := ChannelActionImpact(tx, target, spec)
 			if err != nil {
 				return err
@@ -244,12 +314,11 @@ func (e *Engine) ExecuteAction(ctx context.Context, job model.AlertJob, rule mod
 			if impact.Status != "complete" {
 				return &BlockedAction{Code: impact.Reason}
 			}
-			return nil
-		})
-		return err
+		}
+		return checkActionPrincipal(tx, rule, platform, true)
+	})
+	if err == nil && hold.TokenID > 0 {
+		err = model.InvalidateAlertToken(hold.TokenID)
 	}
-	if err = model.CommitAlertHold(ctx, &hold, rule, nil); err != nil {
-		return err
-	}
-	return model.InvalidateAlertToken(hold.TokenID)
+	return 0, err
 }

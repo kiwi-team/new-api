@@ -222,7 +222,7 @@ func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	if !common.CriticalRateLimitEnable {
 		return defNext
 	}
-	return userRateLimitFactory(
+	return UserRateLimit(
 		common.CriticalRateLimitNum,
 		common.CriticalRateLimitDuration,
 		"UC:"+scope,
@@ -237,10 +237,9 @@ func UploadRateLimit() func(c *gin.Context) {
 	return rateLimitFactory(common.UploadRateLimitNum, common.UploadRateLimitDuration, "UP")
 }
 
-// userRateLimitFactory creates a rate limiter keyed by authenticated user ID
-// instead of client IP, making it resistant to proxy rotation attacks.
-// Must be used AFTER authentication middleware (UserAuth).
-func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c *gin.Context) {
+// UserRateLimit limits requests per authenticated user in a named scope.
+// Register it after the authentication middleware.
+func UserRateLimit(maxRequestNum int, duration int64, mark string) func(c *gin.Context) {
 	// It's safe to call multi times.
 	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
@@ -288,5 +287,5 @@ func SearchRateLimit() func(c *gin.Context) {
 	if !common.SearchRateLimitEnable {
 		return defNext
 	}
-	return userRateLimitFactory(common.SearchRateLimitNum, common.SearchRateLimitDuration, "SR")
+	return UserRateLimit(common.SearchRateLimitNum, common.SearchRateLimitDuration, "SR")
 }

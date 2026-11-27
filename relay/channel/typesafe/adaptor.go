@@ -148,11 +148,7 @@ func (a *Adaptor) DoNativeResponse(c *gin.Context, resp *http.Response) (*dto.Us
 	if err != nil {
 		return nil, responseBody, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/json"
-	}
-	c.Data(resp.StatusCode, contentType, responseBody)
+	c.Data(resp.StatusCode, "application/json", responseBody)
 	return usage, responseBody, nil
 }
 

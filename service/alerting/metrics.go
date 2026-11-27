@@ -32,6 +32,8 @@ func (t MonitoredTarget) Key() string {
 }
 
 type Measurement struct {
+	ValueMin           int64               `json:"value_min,omitempty"`
+	ValueMax           int64               `json:"value_max,omitempty"`
 	Traffic            *TrafficMeasurement `json:"traffic,omitempty"`
 	Requests           []RequestEvidence   `json:"requests,omitempty"`
 	Report             *ReportSummary      `json:"report,omitempty"`
@@ -195,53 +197,19 @@ func WindowBounds(rule model.AlertRule, c model.AlertCondition, now time.Time) (
 		start = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
 	case "month":
 		start = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
+	case "":
+		return rule.EffectiveAt, end, "current", nil
 	case "cumulative":
 		return rule.EffectiveAt, end, "cumulative", nil
 	default:
-		return rule.EffectiveAt, end, "inflight", nil
+		return 0, 0, "", ErrInvalid
 	}
 	return max(start.UnixMilli(), rule.EffectiveAt), end, start.Format(time.RFC3339), nil
-}
-
-func targetFacts(query *gorm.DB, target MonitoredTarget, spec model.AlertRuleSpec) *gorm.DB {
-	switch target.Type {
-	case "account":
-		query = query.Where("user_id = ?", target.ID)
-	case "api_key":
-		query = query.Where("token_id = ?", target.ID)
-		if target.OwnerUserID > 0 {
-			query = query.Where("user_id = ?", target.OwnerUserID)
-		}
-	case "api_key_set":
-		query = query.Where("user_id = ?", target.ID)
-		if !spec.Scope.IncludeFuture || spec.Scope.Selector != "all_owned" {
-			query = query.Where("token_id IN ?", spec.Scope.EntityIDs)
-		}
-	case "channel":
-		query = query.Where("channel_id = ?", target.ID)
-	case "model":
-		query = query.Where("model_hash = ?", model.AlertIdentity("model", target.Model))
-	case "channel_model":
-		query = query.Where("channel_id = ? AND model_hash = ?", target.ID, model.AlertIdentity("model", target.Model))
-	}
-	if spec.Condition.Protocol != "" {
-		query = query.Where("protocol = ?", spec.Condition.Protocol)
-	}
-	if spec.Condition.Stream != nil {
-		query = query.Where("stream = ?", *spec.Condition.Stream)
-	}
-	return query
 }
 
 // Measure has an explicit coverage ceiling: a truncated result is unknown,
 // never a deceptively healthy percentile or permission to isolate a target.
 func Measure(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, now time.Time) (Measurement, error) {
-	if spec.Condition.Metric == "legacy_notice" {
-		if !LegacyNoticeSourceReady(spec.Condition.LegacySignal) {
-			return Measurement{Status: "partial", Reason: "usage_source_disabled"}, nil
-		}
-		return Measurement{Status: "no_data", Reason: "legacy_event_trigger"}, nil
-	}
 	if rule.ID > 0 && (target.Type == "channel_model" || target.Type == "channel" || spec.Scope.IncludeFuture) {
 		var since int64
 		err := model.WithAlertState(ctx, rule, target.Type, target.ID, target.Model, func(_ *gorm.DB, state *model.AlertRuleState) error {
@@ -284,6 +252,16 @@ func Measure(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec
 		m.Status, m.Reason = "error", "quota_unit_changed"
 		return m, nil
 	}
+	if c.Metric == "spend_net" && c.Window.Type == "cumulative" && rule.ID > 0 {
+		value, ok, e := confirmedSpend(ctx, rule, spec, target, now)
+		if e != nil {
+			return m, e
+		}
+		if ok {
+			m.Value, m.Samples = value, 1
+			return m, nil
+		}
+	}
 	if spec.Trigger.Mode == "schedule_report" {
 		return MeasureReport(ctx, rule, spec, target, start, end, now)
 	}
@@ -300,29 +278,6 @@ func Measure(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec
 	if coverage != "complete" {
 		m.Status, m.Reason = coverage, reason
 		return m, nil
-	}
-	if metricNamespace(spec) == "usage" {
-		status, reason, err := UsageCoverage(ctx, now)
-		if err != nil {
-			return m, err
-		}
-		if status != "complete" {
-			m.Status, m.Reason = status, reason
-			return m, nil
-		}
-	}
-	// An uncorrelated operation is missing coverage, not a failed or successful
-	// request. Preserve the evidence and withhold automated conclusions.
-	var unverified int64
-	if err := unsupportedFacts(model.DB.WithContext(ctx), target, spec, start, end, true).Count(&unverified).Error; err != nil {
-		return m, err
-	}
-	if unverified > 0 {
-		m.Status, m.Reason = "partial", "protocol_correlation_unsupported"
-		return m, nil
-	}
-	if c.Metric == "inflight_overdue_count" {
-		return measureInflight(ctx, rule, spec, target, now)
 	}
 	// Evaluate the most recent fully accepted window. New input after this
 	// source watermark cannot silently change its denominator during evaluation.
@@ -347,10 +302,20 @@ func Measure(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec
 		m.Status, m.Reason = status, reason
 		return m, nil
 	}
+	if metricNamespace(spec) == "usage" {
+		status, reason, err := usageCoverageRange(ctx, m.WindowStart, m.WindowEnd)
+		if err != nil {
+			return m, err
+		}
+		if status != "complete" {
+			m.Status, m.Reason = status, reason
+			return m, nil
+		}
+	}
 	if trafficMetric(c.Metric) {
 		return measureTraffic(ctx, rule, spec, target, m, now)
 	}
-	return measureMetricSQL(ctx, rule, spec, target, m, acceptedNow)
+	return measureMinuteMetric(ctx, spec, target, m)
 }
 
 // ReportBounds selects the previous complete civil period. AddDate preserves
@@ -378,101 +343,6 @@ func ReportBounds(window model.AlertWindow, now time.Time) (int64, int64, error)
 	return start.UnixMilli(), end.UnixMilli(), nil
 }
 
-func measureInflight(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, now time.Time) (Measurement, error) {
-	m := Measurement{Status: "complete", WindowStart: rule.EffectiveAt, WindowEnd: now.UnixMilli()}
-	query := targetFacts(model.DB.WithContext(ctx).Model(&model.AlertLifecycle{}), target, spec).Where("finished_at = ? AND started_at >= ? AND sample_class = ?", 0, rule.EffectiveAt, "production")
-	layer := "request"
-	if spec.Condition.LatencyBasis == "channel_attempt" {
-		layer = "channel_attempt"
-	}
-	var rows []model.AlertLifecycle
-	if err := query.Where("layer = ?", layer).Limit(10001).Find(&rows).Error; err != nil {
-		return m, err
-	}
-	if len(rows) > 10000 {
-		m.Status, m.Reason = "partial", "lifecycle_capacity"
-		return m, nil
-	}
-	// One producer commonly owns many active attempts. Resolve its persisted
-	// checkpoint once per batch instead of issuing a query for each request.
-	bootSet := map[string]bool{}
-	bootIDs := make([]string, 0)
-	for _, row := range rows {
-		if !bootSet[row.BootID] {
-			bootSet[row.BootID] = true
-			bootIDs = append(bootIDs, row.BootID)
-		}
-	}
-	if len(bootIDs) > 1000 {
-		m.Status, m.Reason = "partial", "source_capacity"
-		return m, nil
-	}
-	sources := map[string]model.AlertWorkerCheckpoint{}
-	if len(bootIDs) > 0 {
-		var checkpoints []model.AlertWorkerCheckpoint
-		if err := model.DB.WithContext(ctx).Where("id IN ?", bootIDs).Find(&checkpoints).Error; err != nil {
-			return m, err
-		}
-		for _, source := range checkpoints {
-			sources[source.ID] = source
-		}
-	}
-	var crossed []int64
-	for _, row := range rows {
-		source, found := sources[row.BootID]
-		if !found || !source.Healthy || source.ProtocolVersion < model.AlertSourceProtocolVersion || now.UnixMilli()-source.UpdatedAt > 15000 || now.UnixMilli()-source.CapturedAt > 15000 || source.AcceptedThrough < source.OfferedSequence {
-			m.Status, m.Reason = "stale", "source_unavailable"
-			continue
-		}
-		asOf := min(now.UnixMilli(), source.CapturedAt)
-		if row.StartedAt > asOf {
-			continue
-		}
-		if source.UpdatedAt > now.Add(5*time.Second).UnixMilli() || source.CapturedAt > now.Add(5*time.Second).UnixMilli() {
-			m.Status, m.Reason = "stale", "clock_skew"
-			continue
-		}
-		m.SourceAcceptedAt = max(m.SourceAcceptedAt, row.UpdatedAt)
-		base := row.StartedAt
-		switch spec.Condition.DeadlineKind {
-		case "first_output":
-			if !row.OutputCovered {
-				m.Status, m.Reason = "partial", "output_unsupported"
-				continue
-			}
-			if row.FirstOutputAt != 0 {
-				continue
-			}
-		case "output_idle":
-			if !row.OutputCovered {
-				m.Status, m.Reason = "partial", "output_unsupported"
-				continue
-			}
-			if row.FirstOutputAt == 0 {
-				continue
-			}
-			base = row.LastOutputAt
-		}
-		if base > 0 && asOf-base >= spec.Condition.DeadlineMS {
-			m.Value++
-			crossed = append(crossed, base+spec.Condition.DeadlineMS)
-			if len(m.RequestIDs) < 5 {
-				m.RequestIDs = append(m.RequestIDs, row.RequestID)
-				m.Requests = append(m.Requests, RequestEvidence{Kind: "inflight", RequestID: row.RequestID, Layer: row.Layer, ChannelName: row.ChannelName, Model: row.ModelKey, StartedAt: row.StartedAt, LastOutputAt: row.LastOutputAt})
-			}
-		}
-		m.Samples++
-	}
-	slices.Sort(crossed)
-	if n := spec.Condition.ThresholdCount; n > 0 && int64(len(crossed)) >= n {
-		m.ThresholdCrossedAt = crossed[n-1]
-	}
-	return m, nil
-}
-
-// configuredAlertModels expands only successful, concrete routing identities
-// when a declaration is a wildcard. Arbitrary failed client names cannot grow
-// the monitoring directory, and each channel has a hard expansion bound.
 func configuredAlertModels(ctx context.Context, channel model.Channel) ([]string, error) {
 	var models []string
 	wildcard := false
@@ -486,9 +356,11 @@ func configuredAlertModels(ctx context.Context, channel model.Channel) ([]string
 	if wildcard {
 		var observed []string
 		cutoff := time.Now().Add(-35 * 24 * time.Hour).UnixMilli()
-		query := model.AlertMetricRows(model.DB.WithContext(ctx), func(q *gorm.DB) *gorm.DB {
-			return q.Where("namespace = ? AND kind = ? AND outcome = ? AND channel_id = ? AND occurred_at >= ?", "health", "finished", "success", channel.Id, cutoff)
-		}, "model_key", false)
+		db := model.AlertLogDB()
+		if db == nil {
+			return models, nil
+		}
+		query := db.WithContext(ctx).Model(&model.AlertSample{}).Where("channel_id = ? AND outcome = ? AND occurred_at >= ?", channel.Id, "success", cutoff)
 		if err := query.Distinct("model_key").Limit(101).Pluck("model_key", &observed).Error; err != nil {
 			return nil, err
 		}

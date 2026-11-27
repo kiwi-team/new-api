@@ -110,9 +110,7 @@ func main() {
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
 
-	// 数据看板
-	// Install alert receipts and cutover guards before accounting replay or
-	// legacy executors can consume work left by the previous process.
+	// Register the node before the first alert coverage window.
 	service.StartSystemInstanceReporter()
 	service.StartAlerting()
 	quotaCtx, stopQuotaWorkers := context.WithCancel(context.Background())
@@ -126,17 +124,12 @@ func main() {
 		go model.ResetMonthlyUsedQuota()
 	}
 
-	// 飞书机器人消耗告警
 	if os.Getenv("ENABLE_UID_FEISHU_ALERTS") == "true" {
 		go controller.FeishuQuotaAlerts()
 	}
-
-	// Key维度消耗告警/停用
 	if os.Getenv("KEY_QUOTA_WARNING") == "true" {
 		go controller.FeishuQuotaKeyAlerts()
 	}
-
-	// Key维度阈值预警：基于令牌上的 alert_threshold 与用户 UserSetting.WebhookUrl
 	go controller.TokenKeyAlertLoop()
 	// Warm pricing after channel cache initialization so Advanced Custom
 	// endpoint inference can read cached route settings on first request.

@@ -2,6 +2,7 @@ package alerting
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
@@ -14,11 +15,24 @@ type ReplayPoint struct {
 	Matched     bool            `json:"matched"`
 }
 
+// ThresholdMatch uses the same threshold units and comparator as evaluation.
+func (m Measurement) ThresholdMatch(spec model.AlertRuleSpec) *bool {
+	if m.Status != "complete" || spec.Trigger.Mode == "schedule_report" {
+		return nil
+	}
+	threshold, err := RuleThreshold(spec, false)
+	if err != nil {
+		return nil
+	}
+	matched := matches(m.Value, threshold, spec.Condition.Operator)
+	return &matched
+}
+
 // ReplayRule reads recorded facts only. It never creates rule states, jobs or
 // holds. Missing historical coverage stays explicit; replay cannot prove facts
 // from before collection or reconstruct an unrecorded budget balance.
 func ReplayRule(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec, start, end int64, steps int, now time.Time) ([]ReplayPoint, error) {
-	if spec.Condition.Metric == "legacy_notice" || steps < 1 || steps > 24 || start >= end || end > now.UnixMilli() || start < now.Add(-7*24*time.Hour).UnixMilli() || spec.Condition.Window.Type == "cumulative" || spec.Condition.Metric == "inflight_overdue_count" || spec.Condition.Metric == "balance_remaining" || spec.Condition.Metric == "budget_remaining_ratio" || systemMetric(spec.Condition.Metric) {
+	if !slices.Contains(Metrics, spec.Condition.Metric) || steps < 1 || steps > 24 || start >= end || end > now.UnixMilli() || start < now.Add(-7*24*time.Hour).UnixMilli() || spec.Condition.Window.Type == "cumulative" || spec.Condition.Metric == "balance_remaining" || spec.Condition.Metric == "budget_remaining_ratio" || systemMetric(spec.Condition.Metric) {
 		return nil, ErrInvalid
 	}
 	targets, err := ResolveTargets(ctx, rule, spec)
@@ -50,8 +64,13 @@ func ReplayRule(ctx context.Context, rule model.AlertRule, spec model.AlertRuleS
 	}
 	points := make([]ReplayPoint, 0, len(targets)*steps)
 	for _, target := range targets {
+		var lastAt int64
 		for i := range steps {
-			at := start + (end-start)*int64(i+1)/int64(steps)
+			at := time.UnixMilli(start + (end-start)*int64(i+1)/int64(steps)).Truncate(time.Minute).UnixMilli()
+			if at == lastAt || at < start {
+				continue
+			}
+			lastAt = at
 			historical := rule
 			historical.ID = 0
 			historical.EffectiveAt = start - 24*time.Hour.Milliseconds()
@@ -60,12 +79,10 @@ func ReplayRule(ctx context.Context, rule model.AlertRule, spec model.AlertRuleS
 				return nil, err
 			}
 			m := Measurement{Status: "complete", WindowStart: windowStart, WindowEnd: windowEnd, AttributionCovered: true}
-			// SQL's consistent snapshot and exact rank calculation are shared with
-			// live evaluation, rather than approximating p95 from means.
 			if trafficMetric(spec.Condition.Metric) {
 				m, err = measureTraffic(ctx, historical, spec, target, m, now)
 			} else {
-				m, err = measureMetricSQL(context.WithValue(ctx, freshMetricKey{}, true), historical, spec, target, m, time.UnixMilli(at))
+				m, err = measureMinuteMetric(ctx, spec, target, m)
 			}
 			if err != nil {
 				return nil, err
@@ -74,18 +91,17 @@ func ReplayRule(ctx context.Context, rule model.AlertRule, spec model.AlertRuleS
 			if err != nil {
 				return nil, err
 			}
+			if status == "complete" && metricNamespace(spec) == "usage" {
+				status, reason, err = usageCoverageRange(ctx, windowStart, windowEnd)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if status != "complete" {
 				m.Status, m.Reason = status, reason
 			}
 			if sourceStatus != "complete" {
 				m.Status, m.Reason = sourceStatus, sourceReason
-			}
-			var unsupported int64
-			if err := unsupportedFacts(model.DB.WithContext(ctx), target, spec, windowStart, windowEnd, false).Count(&unsupported).Error; err != nil {
-				return nil, err
-			}
-			if unsupported > 0 {
-				m.Status, m.Reason = "partial", "protocol_correlation_unsupported"
 			}
 			points = append(points, ReplayPoint{Target: target, At: at, Measurement: m, Matched: m.Status == "complete" && matches(m.Value, threshold, spec.Condition.Operator)})
 		}

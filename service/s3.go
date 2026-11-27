@@ -1,13 +1,17 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,20 +25,105 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 )
 
+var ErrS3NotConfigured = errors.New("S3 configuration is incomplete")
+
 func getS3Client() (*s3.Client, string, string, error) {
+	common.OptionMapRWMutex.RLock()
 	bucket := common.OptionMap["S3Bucket"]
 	endpoint := common.OptionMap["S3Endpoint"]
 	s3AK := common.OptionMap["S3AK"]
 	s3SK := common.OptionMap["S3SK"]
 	s3Region := common.OptionMap["S3Region"]
+	common.OptionMapRWMutex.RUnlock()
 	if bucket == "" || endpoint == "" || s3AK == "" || s3SK == "" || s3Region == "" {
-		return nil, bucket, endpoint, fmt.Errorf("S3 configuration is incomplete")
+		return nil, bucket, endpoint, ErrS3NotConfigured
 	}
 	s3Client := s3.New(s3.Options{
 		Region:      s3Region,
 		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(s3AK, s3SK, "")),
 	})
 	return s3Client, bucket, endpoint, nil
+}
+
+// CheckTaskVideoStorage verifies that the destination exists in configuration
+// before the gateway submits a billable generation.
+func CheckTaskVideoStorage() error {
+	_, _, _, err := getS3Client()
+	return err
+}
+
+// StoreTaskVideo downloads an expiring MP4 without channel credentials. Repeated
+// polls, including on different gateway nodes, use the same S3 object key.
+func StoreTaskVideo(ctx context.Context, taskID, source string, maxBytes int64) (string, error) {
+	client, bucket, endpoint, err := getS3Client()
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(source)
+	if taskID == "" || err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return "", fmt.Errorf("invalid task video download URL or task ID")
+	}
+	if err := ValidateSSRFProtectedFetchURL(source); err != nil {
+		return "", fmt.Errorf("task video download rejected by fetch policy")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil {
+		return "", fmt.Errorf("invalid task video download request")
+	}
+	protected := GetSSRFProtectedHTTPClient()
+	if protected == nil {
+		return "", fmt.Errorf("task video download client is unavailable")
+	}
+	downloadClient := *protected
+	downloadClient.Jar = nil
+	check := downloadClient.CheckRedirect
+	downloadClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != "https" || next.URL.User != nil || len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		next.Header.Del("Referer")
+		if check != nil {
+			return check(next, via)
+		}
+		return ValidateSSRFProtectedFetchURL(next.URL.String())
+	}
+	resp, err := downloadClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("task video download failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("task video download returned HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxBytes {
+		return "", fmt.Errorf("task video exceeds download limit")
+	}
+	body := bufio.NewReader(http.MaxBytesReader(nil, resp.Body, maxBytes))
+	header, err := body.Peek(512)
+	if err != nil && err != io.EOF {
+		return "", fmt.Errorf("could not read task video")
+	}
+	if !mimetype.Detect(header).Is("video/mp4") {
+		return "", fmt.Errorf("task video download did not contain an MP4")
+	}
+	key := fmt.Sprintf("videos/%x.mp4", sha256.Sum256([]byte(taskID)))
+	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
+		if httpClient := GetHttpClient(); httpClient != nil && !common.TLSInsecureSkipVerify {
+			storageClient := *httpClient
+			storageClient.Jar = nil
+			storageClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			u.ClientOptions = append(u.ClientOptions, func(o *s3.Options) { o.HTTPClient = &storageClient })
+		}
+	})
+	_, err = uploader.Upload(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), Body: body, ContentType: aws.String("video/mp4"),
+	})
+	if err != nil {
+		return "", fmt.Errorf("upload task video to S3: %w", err)
+	}
+	return fmt.Sprintf("https://%s.%s/%s", bucket, endpoint, key), nil
 }
 
 // UploadOnceToS3 uploads a file (base64/data-uri or http url) to S3 exactly once and

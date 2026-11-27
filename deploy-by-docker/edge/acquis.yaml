@@ -1,0 +1,40 @@
+source: file
+filename: /var/log/caddy/access.log
+# Start watching the directory even on first boot, before Caddy creates the log.
+force_inotify: true
+labels:
+  type: caddy
+  relay_domain: ${NEW_API_DOMAIN}
+# Classify individual responses before CrowdSec groups requests from the same IP.
+transform: |
+  let raw = evt.Line.Raw;
+  let status = JsonExtract(raw, 'status');
+  if status matches '^[45][0-9]{2}$' {
+    let domain = lower(evt.Line.Labels.relay_domain);
+    let host = lower(JsonExtract(raw, 'request.host'));
+    let method = JsonExtract(raw, 'request.method');
+    let path = split(JsonExtract(raw, 'request.uri'), '?')[0];
+    let relay = (
+      method == 'POST' && (
+        path in [
+          '/v1/chat/completions', '/v1/responses', '/v1/messages',
+          '/v1/videos', '/v1/images/generations', '/v1/images/edits',
+          '/v1/decisions', '/v1/audio/speech', '/v1/audio/transcriptions', '/v1/systemone'
+        ] ||
+        path matches '^/v1(beta)?/models/[A-Za-z0-9_][A-Za-z0-9._-]*:(generateContent|streamGenerateContent)$'
+      )
+    ) || (
+      method == 'GET' && (
+        path in ['/v1/responses', '/v1/realtime', '/v1/live/sessions'] ||
+        (path matches '^/v1/video/generations/[^/?#]+$' &&
+         not (lower(path) contains '%2f') &&
+         PathUnescape(path) not in ['/v1/video/generations/.', '/v1/video/generations/..'])
+      )
+    );
+    if domain != '' && host in [domain, domain + ':80', domain + ':443'] && relay {
+      ToJsonString({new_api_relay_error: {
+        ts: JsonExtract(raw, 'ts'), ip: JsonExtract(raw, 'request.client_ip'),
+        method: method, path: path, status: status
+      }})
+    } else { raw }
+  } else { raw }

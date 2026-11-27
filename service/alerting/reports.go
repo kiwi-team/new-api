@@ -1,14 +1,13 @@
 package alerting
 
 import (
+	"cmp"
 	"context"
-	"database/sql"
+	"slices"
 	"strconv"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-
 	"gorm.io/gorm"
 )
 
@@ -108,6 +107,48 @@ func (e *Engine) EvaluateReports(ctx context.Context, rule model.AlertRule, spec
 
 // MeasureReport exposes the same immutable summary contract to rule preview.
 func MeasureReport(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, start, end int64, now time.Time, pages ...ReportKeyPage) (Measurement, error) {
+	if v, keys, ok, e := authoritativeUsage(ctx, spec, target, start, end); e != nil {
+		return Measurement{}, e
+	} else if ok {
+		slices.SortFunc(keys, func(a, b ReportUsage) int { return cmp.Compare(a.TokenID, b.TokenID) })
+		page := ReportKeyPage{Limit: 500}
+		if len(pages) > 0 {
+			page = pages[0]
+		}
+		if page.Limit <= 0 || page.Limit > 500 {
+			page.Limit = 500
+		}
+		keys = slices.DeleteFunc(keys, func(k ReportUsage) bool { return k.TokenID <= page.AfterTokenID })
+		report := &ReportSummary{Totals: v, CalculatedAt: now.UnixMilli(), SourceStatus: "complete", SourceWatermark: end, HasMoreKeys: len(keys) > page.Limit}
+		report.Keys = keys[:min(len(keys), page.Limit)]
+		if len(report.Keys) > 0 {
+			report.NextTokenID = report.Keys[len(report.Keys)-1].TokenID
+			ids := make([]int, 0, len(report.Keys))
+			for _, k := range report.Keys {
+				if k.TokenID > 0 {
+					ids = append(ids, k.TokenID)
+				}
+			}
+			if len(ids) > 0 {
+				var tokens []model.Token
+				owner := target.ID
+				if target.Type == "api_key" {
+					owner = target.OwnerUserID
+				}
+				if err := model.DB.WithContext(ctx).Select("id", "name").Where("user_id = ? AND id IN ?", owner, ids).Find(&tokens).Error; err != nil {
+					return Measurement{}, err
+				}
+				names := make(map[int]string, len(tokens))
+				for _, token := range tokens {
+					names[token.Id] = token.Name
+				}
+				for i := range report.Keys {
+					report.Keys[i].TokenName = names[report.Keys[i].TokenID]
+				}
+			}
+		}
+		return Measurement{WindowStart: start, WindowEnd: end, Status: "complete", Samples: v.Requests, Value: v.Quota, Report: report, AttributionCovered: true}, nil
+	}
 	watermark, status, reason, err := SourceWatermark(ctx, now)
 	m := Measurement{Status: status, Reason: reason, WindowStart: start, WindowEnd: end, SourceAcceptedAt: watermark, Report: &ReportSummary{CalculatedAt: now.UnixMilli(), SourceStatus: status, SourceReason: reason, SourceWatermark: watermark}}
 	if err != nil {
@@ -124,7 +165,7 @@ func MeasureReport(ctx context.Context, rule model.AlertRule, spec model.AlertRu
 		}
 	}
 	if m.Status == "complete" {
-		usageStatus, usageReason, usageErr := UsageCoverage(ctx, now)
+		usageStatus, usageReason, usageErr := usageCoverageRange(ctx, start, end)
 		if usageErr != nil {
 			return m, usageErr
 		}
@@ -137,69 +178,21 @@ func MeasureReport(ctx context.Context, rule model.AlertRule, spec model.AlertRu
 		m.Status, m.Reason = "stale", "input_backlog"
 		m.Report.SourceStatus, m.Report.SourceReason = m.Status, m.Reason
 	}
-	options := &sql.TxOptions{ReadOnly: true}
-	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		options.Isolation = sql.LevelRepeatableRead
+	v, ok, err := readMinutes(ctx, spec, target, start, end)
+	if err != nil {
+		return m, err
 	}
-	err = model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		query := usageFacts(tx.WithContext(ctx), spec, target, start, end, "quota, token_id, request_count, input_tokens, output_tokens, cached_tokens, cache_write5m_tokens, cache_write1h_tokens")
-		var rows []ReportUsage
-		columns := `COALESCE(SUM(quota),0) AS quota,COALESCE(SUM(request_count),0) AS requests,COALESCE(SUM(input_tokens),0) AS input_tokens,COALESCE(SUM(output_tokens),0) AS output_tokens,COALESCE(SUM(cached_tokens),0) AS cached_tokens,COALESCE(SUM(cache_write5m_tokens),0) AS cache_write5m_tokens,COALESCE(SUM(cache_write1h_tokens),0) AS cache_write1h_tokens`
-		// SQL checks aggregate overflow during int64 scanning. Totals include every
-		// key even when the bounded detail list needs pagination/export.
-		if err := query.Session(&gorm.Session{}).Select(columns).Scan(&m.Report.Totals).Error; err != nil {
-			return err
-		}
-		limit := 500
-		detail := query.Session(&gorm.Session{}).Select("token_id," + columns).Group("token_id")
-		if len(pages) > 0 {
-			page := pages[0]
-			if page.AfterTokenID < -1 || page.Limit < 1 || page.Limit > 200 {
-				return ErrInvalid
-			}
-			limit = page.Limit
-			detail = detail.Where("token_id > ?", page.AfterTokenID).Order("token_id asc")
-		} else {
-			detail = detail.Order("quota desc, token_id asc")
-		}
-		if err := detail.Limit(limit + 1).Scan(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) > limit {
-			rows = rows[:limit]
-			m.Report.HasMoreKeys = true
-			m.Report.SourceReason = "report_key_capacity"
-		}
-		if len(rows) > 0 {
-			m.Report.NextTokenID = rows[len(rows)-1].TokenID
-		}
-		var ids []int
-		for _, row := range rows {
-			if row.TokenID > 0 {
-				ids = append(ids, row.TokenID)
-			}
-		}
-		var tokens []model.Token
-		if len(ids) > 0 {
-			if err := tx.Select("id", "name").Where("id IN ? AND user_id = ?", ids, rule.OwnerUserID).Find(&tokens).Error; err != nil {
-				return err
-			}
-		}
-		names := make(map[int]string, len(tokens))
-		for _, token := range tokens {
-			names[token.Id] = token.Name
-		}
-		for i := range rows {
-			rows[i].TokenName = names[rows[i].TokenID]
-		}
-		m.Report.Keys = rows
-		m.Value, m.Samples = m.Report.Totals.Quota, m.Report.Totals.Requests
-		return nil
-	}, options)
-	return m, err
+	if !ok {
+		m.Status, m.Reason = "partial", "window_coverage"
+	}
+	m.Report.Totals = ReportUsage{Quota: v.Quota, Requests: v.UsageRequests, InputTokens: v.Input, OutputTokens: v.Output, CachedTokens: v.Cached, CacheWrite5mTokens: v.Write5m, CacheWrite1hTokens: v.Write1h}
+	m.Value, m.Samples = v.Quota, v.UsageRequests
+	return m, nil
 }
 
-func (e *Engine) applyReportPeriod(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, m Measurement, now time.Time) error {
+func (e *Engine) applyReportPeriod(ctx context.Context, rule model.AlertRule, spec model.AlertRuleSpec, target MonitoredTarget, m Measurement, now time.Time) (resultErr error) {
+	ctx, effects := stagedEffects(ctx)
+	defer effects.publish(ctx, &resultErr)
 	return model.WithAlertState(ctx, rule, target.Type, target.ID, target.Model, func(tx *gorm.DB, state *model.AlertRuleState) error {
 		id := model.AlertIdentity("report-period", rule.ID, rule.Generation, target.Key(), m.WindowStart, m.WindowEnd)
 		var period model.AlertReportPeriod

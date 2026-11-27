@@ -18,7 +18,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/service/alerting"
+
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -52,6 +52,7 @@ func (l *channelAlertLimiter) allow(channelID int, now time.Time, cooldown time.
 var (
 	potentialArrearsAlertLimiter = channelAlertLimiter{lastSent: make(map[int]time.Time)}
 	slowErrorAlertLimiter        = channelAlertLimiter{lastSent: make(map[int]time.Time)}
+	scopedProtectionsInFlight    sync.Map
 )
 
 // DecideRelayRetry is the single retry decision for relay attempts. The reason
@@ -131,16 +132,13 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			}
 			gopool.Go(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
 				mode, err := model.AlertChannelProtectionMode(ctx, channelError.ChannelId)
+				cancel()
 				if err != nil {
 					return
 				}
 				if mode == "scoped" {
-					if modelName == "" {
-						return
-					}
-					hold, err := model.CommitScopedLegacyProtection(ctx, channelError.ChannelId, modelName)
+					hold, err := commitScopedChannelProtection(channelError.ChannelId, modelName)
 					if err != nil {
 						common.SysError(common.LogText("scoped channel protection failed"))
 						return
@@ -163,6 +161,26 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	if notifySlowError {
 		notifySlowChannelError(c, channelError, err, attemptUseTimeMs)
 	}
+}
+
+// Only the first concurrent error for this channel and model waits for the
+// admission fence. This runs in the relay error worker, outside the request.
+func commitScopedChannelProtection(channelID int, modelName string) (*model.AlertDisableHold, error) {
+	if modelName == "" {
+		return nil, nil
+	}
+	subject := struct {
+		channel int
+		model   string
+	}{channelID, modelName}
+	if _, running := scopedProtectionsInFlight.LoadOrStore(subject, struct{}{}); running {
+		return nil, nil
+	}
+	defer scopedProtectionsInFlight.Delete(subject)
+
+	ctx, cancel := context.WithTimeout(context.Background(), model.AlertAdmissionLease+5*time.Second)
+	defer cancel()
+	return model.CommitScopedLegacyProtection(ctx, channelID, modelName)
 }
 
 // RecordRelayErrorLog writes the error log of a failed relay request when
@@ -231,9 +249,7 @@ func notifyPotentialChannelArrears(channelError types.ChannelError, err *types.N
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	content := fmt.Sprintf("【渠道】%s（%d） 可能欠费了,请及时处理，错误信息：%s", channelError.ChannelName, channelError.ChannelId, err.MaskSensitiveErrorWithStatusCode())
-	notifyErr := alerting.DispatchLegacyNotice(ctx, "channel_arrears", "site", model.AlertIdentity(channelError.ChannelId, time.Now().Unix()/int64(cooldown/time.Second)), channelError.ChannelName, alerting.LegacyNotice{ChannelID: channelError.ChannelId, Title: i18n.Translate("", "alert.legacy_channel_balance"), Content: content}, func(ctx context.Context) error {
-		return SendFeishuNotifyContext(ctx, webhookURL, common.OptionMap["feishu_qianfei_secret"], dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}})
-	}, alerting.LegacyNoticeCooldown{Key: strconv.Itoa(channelError.ChannelId), Duration: cooldown})
+	notifyErr := SendFeishuNotifyContext(ctx, webhookURL, common.OptionMap["feishu_qianfei_secret"], dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}})
 
 	if notifyErr != nil {
 		common.SysError("failed to send potential channel arrears feishu notify: " + notifyErr.Error())
@@ -276,9 +292,7 @@ func notifySlowChannelError(c *gin.Context, channelError types.ChannelError, err
 
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		if notifyErr := alerting.DispatchLegacyNotice(ctx, "slow_error", "site", model.AlertIdentity(channelError.ChannelId, time.Now().Unix()/int64(slowErrorAlertCooldown/time.Second)), channelError.ChannelName, alerting.LegacyNotice{ChannelID: channelError.ChannelId, Title: i18n.Translate("", "alert.legacy_slow_error"), Content: content}, func(ctx context.Context) error {
-			return SendFeishuNotifyContext(ctx, webhookURL, secret, dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}})
-		}, alerting.LegacyNoticeCooldown{Key: strconv.Itoa(channelError.ChannelId), Duration: slowErrorAlertCooldown}); notifyErr != nil {
+		if notifyErr := SendFeishuNotifyContext(ctx, webhookURL, secret, dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}}); notifyErr != nil {
 			common.SysError("failed to send slow error feishu notify: " + notifyErr.Error())
 		}
 	})

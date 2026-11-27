@@ -61,11 +61,7 @@ export function RuleDetailDialog(props: {
         <div className='space-y-4 text-sm'>
           <p>
             {alertLabel(query.data.config.condition.metric, t)} /{' '}
-            {alertLabel(
-              query.data.config.condition.window.type ||
-                query.data.config.condition.deadline_kind,
-              t
-            )}
+            {alertLabel(query.data.config.condition.window.type, t)}
           </p>
           <StaticDataTable
             data={query.data.targets ?? []}

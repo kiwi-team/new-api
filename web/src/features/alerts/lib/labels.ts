@@ -22,30 +22,16 @@ import type { TFunction } from 'i18next'
 // keys so all seven interface languages can translate them consistently.
 export function alertLabel(value: string, t: TFunction): string {
   switch (value) {
-    case 'token_spend':
-      return t('API Keys')
-    case 'user_spend':
-      return t('Account')
-    case 'user_report':
+    case 'late_input':
+      return t('Late observations')
+    case 'history_cleanup':
+      return t('History removed by cleanup')
+    case 'partial_coverage':
+      return t('Incomplete data coverage')
+    case 'pending_gap':
+      return t('Coverage gap pending persistence')
     case 'schedule_report':
       return t('Usage report')
-    case 'legacy_notice':
-    case 'legacy_event_trigger':
-      return t('Legacy trigger retained')
-    case 'uid_day':
-      return t('UID daily spending')
-    case 'uid_budget_notice':
-      return t('UID and project budgets')
-    case 'channel_arrears':
-      return t('Channel balance warning')
-    case 'slow_error':
-      return t('Slow channel error')
-    case 'user_notifications':
-      return t('Account and channel notifications')
-    case 'key_hour':
-      return t('Natural hour')
-    case 'key_day':
-      return t('Natural day')
     case 'actions_disabled':
       return t('Automatic actions disabled')
     case 'shadow_mode':
@@ -63,14 +49,12 @@ export function alertLabel(value: string, t: TFunction): string {
     case 'quota_unit_changed':
       return t('Quota unit changed')
     case 'registry_unavailable':
-    case 'checkpoint_unavailable':
       return t('Source unavailable')
     case 'data_incomplete':
       return t('Usage input incomplete')
     case 'rate_limited':
       return t('Rate limited')
     case 'source_capacity':
-    case 'lifecycle_capacity':
     case 'report_key_capacity':
     case 'failure_sequence_capacity':
       return t('Capacity limit reached')
@@ -101,12 +85,6 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Output observation is unsupported')
     case 'probe_unavailable':
       return t('Probe unavailable')
-    case 'sql_first':
-      return t('Database input')
-    case 'sql_fallback':
-      return t('Database fallback')
-    case 'redis_stream':
-      return t('Redis input')
     case 'engine_health':
       return t('Alert service status')
     case 'report':
@@ -119,12 +97,32 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Attachment routing needs review')
     case 'manual':
       return t('Manual')
-    case 'migrations':
-      return t('Legacy migrations')
-    case 'observing':
-      return t('Observing')
-    case 'ambiguous':
-      return t('Baseline needs review')
+    case 'off':
+      return t('Disabled')
+    case 'observe':
+      return t('Observe only')
+    case 'actions':
+      return t('Notifications and automatic actions')
+    case 'isolated_log_storage_required':
+      return t('A separate log database is required for alerts')
+    case 'log_storage_unavailable':
+      return t('Log storage unavailable')
+    case 'rule_snapshot_unavailable':
+      return t('Alert rules unavailable')
+    case 'waiting':
+      return t('Waiting')
+    case 'planning':
+      return t('Pending')
+    case 'done':
+      return t('Completed')
+    case 'expiry':
+      return t('Expiration')
+    case 'capacity':
+      return t('Capacity-based cleanup')
+    case 'superseded':
+      return t('Stopped')
+    case 'history':
+      return t('Alert history')
     case 'uid_budget':
       return t('UID budget')
     case 'project_budget':
@@ -175,8 +173,6 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Slow request count')
     case 'slow_request_rate':
       return t('Slow request rate')
-    case 'inflight_overdue_count':
-      return t('Overdue operations in flight')
     case 'task_failure_count':
       return t('Failed background tasks')
     case 'task_overdue':
@@ -222,10 +218,6 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Calendar month')
     case 'cumulative':
       return t('Since activation')
-    case 'first_output':
-      return t('No first output')
-    case 'output_idle':
-      return t('Output stalled')
     case 'total':
       return t('Total duration')
     case 'mean':
@@ -246,6 +238,8 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Unknown')
     case 'pending':
       return t('Pending')
+    case 'admission_wait':
+      return t('Waiting for the routing eligibility cache to expire')
     case 'firing':
       return t('Firing')
     case 'resolved':
@@ -323,10 +317,10 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Slow completed requests')
     case 'normal':
       return t('Normal')
-    case 'inflight':
-      return t('Requests without a terminal observation')
     case 'clock_changed':
       return t('Clock changed; correct the time and restart this collector')
+    case 'clock_warming_up':
+      return t('Clock adjusted. Waiting for a complete minute of stable time.')
     case 'clock_skew':
       return t('Clock skew detected')
     case 'evaluation_budget':

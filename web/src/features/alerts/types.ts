@@ -59,7 +59,6 @@ export type RuleSpec = {
       minimum_count?: number
     }
     change_direction?: 'increase' | 'decrease'
-    legacy_signal?: string
     balance_pool?: string
     subscription_id?: number
     task_type?: string
@@ -79,7 +78,6 @@ export type RuleSpec = {
     min_samples: number
     hold_seconds: number
     recovery_seconds: number
-    deadline_kind: string
     deadline_ms: number
     window: {
       type: string
@@ -270,6 +268,7 @@ export type Preview = {
   targets: {
     target: { type: string; id: number; name: string; model: string }
     measurement: Measurement
+    matched?: boolean | null
     impact?: ActionImpact
   }[]
 }
@@ -282,28 +281,30 @@ export type EventDetail = {
   can_manage: boolean
   event: AlertEvent
   jobs: AlertJob[]
+  deliveries?: {
+    id: string
+    occurred_at: number
+    target_id: number
+    count: number
+    status: string
+    error_code: string
+  }[]
   config: RuleSpec
 }
 export type EngineHealth = {
-  enabled: boolean
-  actions_enabled: boolean
-  encryption_configured: boolean
-  failed_rules: number
-  receive_mode: string
   uncovered_nodes: string[]
-  job_backlog: string
+  enabled: boolean
+  mode: string
+  revision: number
+  dropped: number
+  reason: string
   sources: {
-    id: string
     node_id: string
-    kind: string
-    protocol_version: number
-    usage_healthy: boolean
-    updated_at: number
-    healthy: boolean
-    offered_sequence: number
-    accepted_count: number
-    accepted_through: number
-    last_error: string
-    captured_at: number
+    boot_id: string
+    mode: string
+    reason?: string
+    revision: number
+    confirmed_at: number
+    last_collected_at: number
   }[]
 }

@@ -555,6 +555,114 @@
         "parameters": [],
         "requestBody": {
           "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "model": { "type": "string" },
+                  "prompt": { "type": "string" },
+                  "seconds": { "type": "string", "description": "生成时长（秒）" },
+                  "size": { "type": "string", "description": "视频宽度和高度，例如 1920x1080" },
+                  "image": { "type": "string", "description": "单张首帧图片。Magi-2 使用公网 HTTPS URL，也可以使用 input_reference 指定首帧" },
+                  "input_reference": { "type": "string", "description": "首帧图片。Magi-2 使用公网 HTTPS URL" },
+                  "references": {
+                    "type": "array",
+                    "description": "按角色指定素材，首帧和尾帧分别使用 first_frame 和 last_frame。HeyGen 支持一张图片和一个视频，可单独或同时提供；每项用 type 指定 image 或 video。",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "type": { "type": "string" },
+                        "role": { "type": "string" },
+                        "url": { "type": "string" },
+                        "asset_id": { "type": "string", "description": "HeyGen 已上传的素材 ID，可替代 url" },
+                        "data": { "type": "string", "description": "HeyGen Base64 素材，与 media_type 配合使用" },
+                        "media_type": { "type": "string", "description": "Base64 素材的 MIME 类型" }
+                      }
+                    }
+                  },
+                  "metadata": { "type": "object", "additionalProperties": true, "description": "模型扩展参数" }
+                }
+              },
+              "examples": {
+                "heygenAvatar6": {
+                  "summary": "HeyGen Avatar 6 语音驱动数字人",
+                  "description": "model 可选 heygen-avatar-6 或 heygen-avatar-6-turbo。prompt 描述动作，音频决定时长。metadata.audio 可以直接填写 HTTPS 音频 URL，也支持 HeyGen 素材对象。参考图片和视频放在顶层 references 数组。metadata 还支持 resolution、motion_prompt、motion_expressiveness、output_width、output_height、callback_url、callback_id。resolution 为 1080p（默认）或 2k，决定每秒价格。size 仅设置输出尺寸。网关按可测得的音频时长预扣，无法测量时按 3600 秒预扣，完成后按上游实际视频时长结算。返回的 id 用于 GET /v1/video/generations/{id}。配置 S3 后，转存成功时 data.url 为 S3 对象地址。未配置 S3 或转存暂时失败时，使用相同鉴权访问返回的 /content 地址下载视频。",
+                  "value": {
+                    "model": "heygen-avatar-6",
+                    "prompt": "面向镜头，自然微笑",
+                    "references": [{ "type": "image", "url": "https://cdn.example.com/portrait.jpg" }],
+                    "metadata": {
+                      "audio": "https://cdn.example.com/speech.mp3",
+                      "resolution": "2k",
+                      "motion_expressiveness": "less"
+                    }
+                  }
+                },
+                "heygenAvatar6TurboReferences": {
+                  "summary": "HeyGen Avatar 6 Turbo 使用图片和视频参考",
+                  "value": {
+                    "model": "heygen-avatar-6-turbo",
+                    "references": [
+                      { "type": "image", "url": "https://cdn.example.com/portrait.jpg" },
+                      { "type": "video", "asset_id": "YOUR_HEYGEN_VIDEO_ASSET_ID" }
+                    ],
+                    "metadata": {
+                      "audio": { "type": "asset_id", "asset_id": "YOUR_HEYGEN_AUDIO_ASSET_ID" }
+                    }
+                  }
+                },
+                "magi2MediaReferences": {
+                  "summary": "Magi-2 多素材参考视频（OpenAI Next 和 Higgsfield）",
+                  "description": "普通参考素材按请求顺序传递。OpenAI Next 任务成功后，通过 GET /v1/video/generations/{id} 获取 data.url 中的 S3 视频地址。",
+                  "value": {
+                    "model": "magi-2",
+                    "prompt": "沿参考图中的海岸线推镜，使用参考视频的节奏和参考音频中的海浪声。",
+                    "seconds": "8",
+                    "references": [
+                      { "type": "image", "role": "reference_image", "url": "https://cdn.example.com/coast.jpg" },
+                      { "type": "video", "role": "reference_video", "url": "https://cdn.example.com/camera.mp4" },
+                      { "type": "audio", "role": "reference_audio", "url": "https://cdn.example.com/waves.mp3" }
+                    ]
+                  }
+                },
+                "magi2FirstFrameImage": {
+                  "summary": "Magi-2 图生视频（image 单首帧）",
+                  "description": "Higgsfield 使用原生首帧参数。OpenAI Next 将图片作为第一张参考图，并在提示词中指定用它开场，成片首帧可能与原图有差异。",
+                  "value": {
+                    "model": "magi-2",
+                    "prompt": "一幅都市奇幻艺术的场景。一个充满动感的涂鸦艺术角色。一个由喷漆所画成的少年，正从一面混凝土墙上活过来。他一边用极快的语速演唱一首英文rap，一边摆着一个经典的、充满活力的说唱歌手姿势。场景设定在夜晚一个充满都市感的铁路桥下。灯光来自一盏孤零零的街灯，营造出电影般的氛围，充满高能量和惊人的细节。视频的音频部分完全由rap构成，没有其他对话或杂音。",
+                    "image": "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20250925/wpimhv/rap.png",
+                    "seconds": "8",
+                    "size": "1920x1080"
+                  }
+                },
+                "magi2FirstFrame": {
+                  "summary": "Magi-2 图生视频（input_reference 单首帧）",
+                  "value": {
+                    "model": "magi-2",
+                    "prompt": "镜头缓慢推进，花瓣在微风中轻轻晃动。",
+                    "seconds": "5",
+                    "size": "1920x1080",
+                    "input_reference": "https://cdn.example.com/flower-first.jpg"
+                  }
+                },
+                "magi2FirstAndLastFrames": {
+                  "summary": "Magi-2 图生视频（首帧和尾帧）",
+                  "description": "按 role 标记两张图片，数组可按任意顺序提交。Higgsfield 使用原生首尾帧参数。OpenAI Next 按首帧、尾帧顺序传递参考图，并在提示词中指定开场和收尾，成片首尾帧可能与原图有差异。",
+                  "value": {
+                    "model": "magi-2",
+                    "prompt": "固定镜头，花朵从含苞逐渐过渡到盛开。",
+                    "seconds": "5",
+                    "size": "1920x1080",
+                    "references": [
+                      { "type": "image", "role": "first_frame", "url": "https://cdn.example.com/flower-first.jpg" },
+                      { "type": "image", "role": "last_frame", "url": "https://cdn.example.com/flower-last.jpg" }
+                    ],
+                    "metadata": { "seed": 42 }
+                  }
+                }
+              }
+            },
             "multipart/form-data": {
               "schema": {
                 "type": "object",
@@ -574,6 +682,11 @@
                     "example": "8",
                     "type": "string"
                   },
+                  "references": {
+                    "description": "HeyGen 参考素材。可发送 JSON 数组字符串，也可用名为 references 的文件部分上传图片或视频。",
+                    "type": "string"
+                  },
+                  "metadata": { "type": "string", "description": "JSON 对象字符串。HeyGen 必须提供 metadata.audio。" },
                   "input_reference": {
                     "format": "binary",
                     "type": "string",
@@ -1225,7 +1338,7 @@
       "get": {
         "summary": "获取视频生成任务状态",
         "deprecated": false,
-        "description": "查询视频生成任务的状态和结果。\n\n任务状态：\n- `queued`: 排队中\n- `in_progress`: 生成中\n- `completed`: 已完成\n- `failed`: 失败\n",
+        "description": "查询视频生成任务的状态和结果。OpenAI Next 的 data.status 为 queued、processing、succeeded 或 failed。排队和生成时返回已知进度 progress。成功后 data.url 为 S3 视频地址，失败原因见 data.error.message。",
         "operationId": "getVideoGeneration",
         "tags": [
           "视频生成"
@@ -1244,11 +1357,38 @@
         ],
         "responses": {
           "200": {
-            "description": "成功获取任务状态",
+            "description": "查询成功，data 中包含任务状态和可用的结果字段",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VideoTaskResponse"
+                  "type": "object",
+                  "required": ["code", "message", "data"],
+                  "properties": {
+                    "code": { "type": "string", "example": "success" },
+                    "message": { "type": "string", "example": "" },
+                    "data": {
+                      "type": "object",
+                      "required": ["task_id", "status"],
+                      "properties": {
+                        "task_id": { "type": "string" },
+                        "status": { "type": "string", "example": "processing" },
+                        "progress": { "type": "string", "example": "30%" },
+                        "url": { "type": "string", "nullable": true },
+                        "format": { "type": "string", "example": "mp4" },
+                        "error": { "$ref": "#/components/schemas/VideoTaskError" }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "openAINextProcessing": {
+                    "summary": "OpenAI Next 生成中",
+                    "value": { "code": "success", "message": "", "data": { "task_id": "task_123", "status": "processing", "progress": "30%" } }
+                  },
+                  "openAINextSucceeded": {
+                    "summary": "OpenAI Next 已完成",
+                    "value": { "code": "success", "message": "", "data": { "task_id": "task_123", "status": "succeeded", "url": "https://example-bucket.s3.amazonaws.com/videos/example.mp4", "format": "mp4" } }
+                  }
                 }
               }
             },

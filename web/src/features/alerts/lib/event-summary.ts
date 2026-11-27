@@ -59,7 +59,7 @@ export function formatAlertMoney(
   return `${sign}${magnitude / unit}${decimals ? `.${decimals}` : ''} USD`
 }
 
-// Format only the engine's trailing measurement, preserving names and legacy
+// Format only the engine's trailing measurement, preserving names and other
 // notice text. Stored summaries keep their original values and audit identity.
 export function formatAlertEventSummary(
   summary: string,

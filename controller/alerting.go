@@ -54,8 +54,7 @@ func alertError(c *gin.Context, err error) {
 	c.JSON(status, data)
 }
 
-// Batch imports use the same public errors as individual requests. Never expose
-// raw database or destination errors, which can contain notification secrets.
+// Database and destination errors can contain credentials. Return a public message.
 func alertErrorResponse(err error) (int, map[string]any) {
 	status, message := http.StatusInternalServerError, "Alert operation failed"
 	var blocked *alerting.BlockedAction
@@ -74,6 +73,8 @@ func alertErrorResponse(err error) (int, map[string]any) {
 		status, message = http.StatusForbidden, "Alert access denied"
 	case errors.As(err, &cooldown):
 		status, message = http.StatusTooManyRequests, cooldown.Error()
+	case errors.Is(err, model.ErrAlertHistoryUnavailable):
+		status, message = http.StatusServiceUnavailable, "Log storage unavailable"
 	case errors.Is(err, model.ErrAlertConflict):
 		status, message = http.StatusConflict, "Alert configuration changed. Please reload."
 	case errors.As(err, &targetValidation):
@@ -86,21 +87,8 @@ func alertErrorResponse(err error) (int, map[string]any) {
 		status, message = http.StatusServiceUnavailable, "Notification encryption key is unavailable"
 	case errors.As(err, &blocked):
 		status, message = http.StatusConflict, "Alert operation is blocked"
-		switch blocked.Code {
-		case "migration_not_ready":
-			message = "Migration requires notification mode, enabled statistics and an active destination."
-		case "migration_destination_missing":
-			message = "Configure a legacy notification destination before importing."
-		case "data_incomplete":
+		if blocked.Code == "data_incomplete" {
 			message = "Usage input incomplete"
-		case "migration_jobs_pending":
-			message = "Pending deliveries must drain before rollback."
-		case "migration_rule_changed":
-			message = "The migrated rule is incompatible with the legacy executor."
-		case "legacy_report_pending":
-			message = "Deliver the pending legacy daily report before cutover."
-		case "migration_window_uncovered":
-			message = "Wait for complete collection of the current natural day before cutover."
 		}
 	}
 	// Match the shared console error contract so the frontend can translate
@@ -228,7 +216,7 @@ func alertRelatedRules(c *gin.Context) ([]int64, bool, error) {
 		if err != nil {
 			continue
 		}
-		channelScoped := spec.Scope.Type == "channel" || spec.Scope.Type == "channel_model" || spec.Scope.Type == "system" && spec.Condition.Metric == "legacy_notice" && (spec.Condition.LegacySignal == "channel_arrears" || spec.Condition.LegacySignal == "slow_error")
+		channelScoped := spec.Scope.Type == "channel" || spec.Scope.Type == "channel_model"
 		if channel > 0 && channelScoped && (slices.Contains(spec.Scope.ChannelIDs, channel) || slices.Contains(spec.Scope.EntityIDs, channel)) {
 			ids = append(ids, rule.ID)
 		}
@@ -305,12 +293,12 @@ func AlertCatalog(c *gin.Context) {
 	for _, subscription := range subscriptions {
 		subscriptionOptions = append(subscriptionOptions, map[string]any{"id": subscription.Id, "name": planNames[subscription.PlanId], "start_time": subscription.StartTime, "end_time": subscription.EndTime})
 	}
-	alertOK(c, gin.H{"subscriptions": subscriptionOptions, "scopes": scopes, "metrics": slices.DeleteFunc(slices.Clone(alerting.Metrics), func(metric string) bool { return metric == "legacy_notice" }), "target_types": []string{"email", "feishu", "wecom", "webhook_v1", "webhook_v2", "bark", "gotify"}, "aggregations": []string{"mean", "p95", "p99"}, "deadline_kinds": []string{"first_output", "output_idle", "total"}, "enabled": common.AlertingEnabled, "actions_enabled": common.AlertingActionsEnabled, "encryption_configured": service.AlertTargetVault != nil, "read_all": actor.ReadAll || actor.Root(), "manage_platform": actor.Root(), "read_engine_health": authz.Can(actor.ID, actor.Role, authz.AlertEngineRead), "api_keys": keys, "budget_options": budgetOptions, "shadow_mode": common.AlertingShadowMode})
+	alertOK(c, gin.H{"subscriptions": subscriptionOptions, "scopes": scopes, "metrics": alerting.Metrics, "target_types": []string{"email", "feishu", "wecom", "webhook_v1", "webhook_v2", "bark", "gotify"}, "aggregations": []string{"mean", "p95", "p99"}, "enabled": common.AlertCollectionEnabled(), "actions_enabled": common.AlertActionsAllowed(), "encryption_configured": service.AlertTargetVault != nil, "read_all": actor.ReadAll || actor.Root(), "manage_platform": actor.Root(), "read_engine_health": authz.Can(actor.ID, actor.Role, authz.AlertEngineRead), "api_keys": keys, "budget_options": budgetOptions, "shadow_mode": !common.AlertNotificationsEnabled()})
 }
 
 // alertRuleList applies configuration filters before pagination. Config is TEXT
 // on every supported database; scanning only IDs/configs in bounded batches
-// avoids dialect-specific JSON operators and tolerates a corrupt legacy rule.
+// avoids dialect-specific JSON operators and tolerates a corrupt rule.
 func alertRuleList(c *gin.Context, query *gorm.DB) ([]model.AlertRule, int64, int, error) {
 	page, limit := 0, alertPageSize(c, 200)
 	if raw, paged := c.GetQuery("page"); paged {
@@ -565,6 +553,8 @@ func PreviewAlertRule(c *gin.Context) {
 	if input.Config != nil {
 		input.AlertRuleSpec = *input.Config
 	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
 	actor := alertActor(c)
 	owner := actor.ID
 	if input.OwnerUserID != nil {
@@ -573,12 +563,12 @@ func PreviewAlertRule(c *gin.Context) {
 	if alerting.PlatformScope(input.Scope.Type) {
 		owner = 0
 	}
-	if err := alerting.Validate(c.Request.Context(), actor, owner, &input.AlertRuleSpec); err != nil {
+	if err := alerting.Validate(ctx, actor, owner, &input.AlertRuleSpec); err != nil {
 		alertError(c, err)
 		return
 	}
 	if input.RuleID > 0 {
-		if _, err := alerting.VisibleRule(c.Request.Context(), actor, input.RuleID, true); err != nil {
+		if _, err := alerting.VisibleRule(ctx, actor, input.RuleID, true); err != nil {
 			alertError(c, err)
 			return
 		}
@@ -590,7 +580,7 @@ func PreviewAlertRule(c *gin.Context) {
 	if input.Condition.Window.Type == "rolling" || input.Trigger.Mode == "schedule_report" {
 		row.EffectiveAt = 0
 	}
-	targets, err := alerting.ResolveTargets(c.Request.Context(), row, input.AlertRuleSpec)
+	targets, err := alerting.ResolveTargets(ctx, row, input.AlertRuleSpec)
 	if err != nil {
 		alertError(c, err)
 		return
@@ -606,8 +596,6 @@ func PreviewAlertRule(c *gin.Context) {
 		if steps == 0 {
 			steps = 12
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
-		defer cancel()
 		points, err := alerting.ReplayRule(ctx, row, input.AlertRuleSpec, start, end, steps, now)
 		if err != nil {
 			alertError(c, err)
@@ -618,14 +606,14 @@ func PreviewAlertRule(c *gin.Context) {
 	}
 	data := make([]map[string]any, 0, len(targets))
 	for _, target := range targets {
-		m, err := alerting.Measure(c.Request.Context(), row, input.AlertRuleSpec, target, now)
+		m, err := alerting.Measure(ctx, row, input.AlertRuleSpec, target, now)
 		if err != nil {
 			alertError(c, err)
 			return
 		}
-		data = append(data, map[string]any{"target": target, "measurement": m})
+		data = append(data, map[string]any{"target": target, "measurement": m, "matched": m.ThresholdMatch(input.AlertRuleSpec)})
 		if len(input.Actions) > 0 && (target.Type == "channel" || target.Type == "channel_model") {
-			impact, err := alerting.ChannelActionImpact(model.DB.WithContext(c.Request.Context()), target, input.AlertRuleSpec)
+			impact, err := alerting.ChannelActionImpact(model.DB.WithContext(ctx), target, input.AlertRuleSpec)
 			if err != nil {
 				alertError(c, err)
 				return
@@ -634,7 +622,7 @@ func PreviewAlertRule(c *gin.Context) {
 		}
 	}
 	if input.RuleID > 0 {
-		if _, err := alerting.VisibleRule(c.Request.Context(), actor, input.RuleID, true); err != nil {
+		if _, err := alerting.VisibleRule(ctx, actor, input.RuleID, true); err != nil {
 			alertError(c, err)
 			return
 		}
@@ -883,10 +871,31 @@ func GetAlertEvent(c *gin.Context) {
 	canManage := alertActor(c).Root() || row.RuleID == 0 && alertActor(c).ID == row.OwnerUserID
 	if row.RuleID > 0 {
 		if rule, err := alerting.VisibleRule(c.Request.Context(), alertActor(c), row.RuleID, false); err == nil {
-			canManage = alerting.CanManage(alertActor(c), rule)
+			canManage = alerting.CanHandleIncident(alertActor(c), rule)
 		}
 	}
-	alertOK(c, gin.H{"event": row, "jobs": jobs, "config": config, "can_manage": canManage})
+	var deliveries []struct {
+		ID         string `json:"id"`
+		OccurredAt int64  `json:"occurred_at"`
+		TargetID   int64  `json:"target_id"`
+		Count      int    `json:"count"`
+		Status     string `json:"status"`
+		ErrorCode  string `json:"error_code"`
+	}
+	if history := model.AlertLogDB(); history != nil {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		if policy, err := model.LoadAlertPolicy(ctx); err == nil {
+			cutoff := time.Now().Add(-time.Duration(policy.RetentionHours) * time.Hour).UnixMilli()
+			var evidence model.AlertEventEvidence
+			q := history.WithContext(ctx).Model(&model.AlertEventEvidence{}).Select("evidence").Where("event_id = ? AND occurred_at >= ?", id, cutoff).Order("occurred_at DESC, id DESC").Limit(1).Find(&evidence)
+			if q.Error == nil && q.RowsAffected == 1 {
+				row.Evidence = evidence.Evidence
+			}
+			_ = history.WithContext(ctx).Model(&model.AlertDeliverySummary{}).Select("id, occurred_at, target_id, count, status, error_code").Where("event_id = ? AND occurred_at >= ?", id, cutoff).Order("occurred_at DESC, id DESC").Limit(100).Scan(&deliveries).Error
+		}
+	}
+	alertOK(c, gin.H{"event": row, "jobs": jobs, "deliveries": deliveries, "config": config, "can_manage": canManage})
 }
 
 func ListAlertIncidents(c *gin.Context) {
@@ -934,7 +943,7 @@ func HandleAlertIncident(c *gin.Context) {
 	}
 	actor := alertActor(c)
 	rule, err := alerting.VisibleRule(c.Request.Context(), actor, row.RuleID, true)
-	if err != nil || !alerting.CanManage(actor, rule) {
+	if err != nil || !alerting.CanHandleIncident(actor, rule) {
 		alertError(c, gorm.ErrRecordNotFound)
 		return
 	}

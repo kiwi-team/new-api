@@ -66,7 +66,6 @@ const feishuTargets: AlertTarget[] = [
   },
 ]
 function fixture(
-  legacy = false,
   options: {
     managePlatform?: boolean
     owner?: number
@@ -89,16 +88,6 @@ function fixture(
       entities: ['11'],
       targets: ['7'],
     })
-  if (legacy) {
-    config.management_mode = 'platform_enforced'
-    config.scope.type = 'account'
-    config.scope.group_mode = 'aggregate'
-    config.condition.metric = 'legacy_notice'
-    config.condition.legacy_signal = 'user_notifications'
-    config.condition.window.duration_seconds = 60
-    config.trigger.mode = 'once'
-    config.acknowledgement.required = false
-  }
   const rule: AlertRule = {
     id: 5,
     owner_user_id: options.owner ?? 1,
@@ -254,7 +243,7 @@ it('previews a renamed rule with its saved safety and delivery policies intact',
     reportBackfillPeriods: 2,
     reportPartialAfterSeconds: 3600,
   })
-  const { client } = fixture(false, {
+  const { client } = fixture({
     config,
     owner: 0,
     managePlatform: true,
@@ -313,9 +302,15 @@ function mockOwnerDirectory(
         },
       }
     }
-    const page = Number((config?.params as { p?: number } | undefined)?.p ?? url.searchParams.get('p') ?? 1)
+    const page = Number(
+      (config?.params as { p?: number } | undefined)?.p ??
+        url.searchParams.get('p') ??
+        1
+    )
     const pageSize = Number(
-      (config?.params as { page_size?: number } | undefined)?.page_size ?? url.searchParams.get('page_size') ?? 50
+      (config?.params as { page_size?: number } | undefined)?.page_size ??
+        url.searchParams.get('page_size') ??
+        50
     )
     const keyword = (url.searchParams.get('keyword') ?? '').toLowerCase()
     const matches = keyword
@@ -345,7 +340,7 @@ it.each(['aLi', '24'])(
   async (keyword) => {
     const user = userEvent.setup()
     const get = mockOwnerDirectory()
-    const { client } = fixture(false, { managePlatform: true })
+    const { client } = fixture({ managePlatform: true })
     const owner = screen.getByRole('combobox', { name: 'Owner user' })
     await waitFor(() => expect(owner).toHaveTextContent('Current operator'))
     await user.click(owner)
@@ -403,7 +398,9 @@ it('continues loading owner pages past 200 users', async () => {
       return { data: { success: true, data: users[0] } }
     }
     const page = Number((config?.params as { p?: number } | undefined)?.p ?? 1)
-    const size = Number((config?.params as { page_size?: number } | undefined)?.page_size ?? 50)
+    const size = Number(
+      (config?.params as { page_size?: number } | undefined)?.page_size ?? 50
+    )
     return {
       data: {
         success: true,
@@ -416,7 +413,7 @@ it('continues loading owner pages past 200 users', async () => {
       },
     }
   })
-  const { client } = fixture(false, { managePlatform: true })
+  const { client } = fixture({ managePlatform: true })
   await user.click(screen.getByRole('combobox', { name: 'Owner user' }))
   for (const page of [2, 3, 4, 5]) {
     const more = await screen.findByRole('button', { name: 'Load more users' })
@@ -449,7 +446,7 @@ it('lets Root create a rule for another owner with notification and escalation t
     owner_user_id: 2,
     name: index === 0 ? 'Finance alerts' : `Remote target ${index}`,
   }))
-  const { client, onSaved } = fixture(false, {
+  const { client, onSaved } = fixture({
     create: true,
     managePlatform: true,
     remoteTargets,
@@ -568,7 +565,7 @@ it('restores selected targets outside the first page and retries a failed target
       name: `Stored escalation ${id}`,
     })
   }
-  const { client } = fixture(false, {
+  const { client } = fixture({
     config,
     managePlatform: true,
     remoteTargets,
@@ -601,7 +598,7 @@ it('restores selected targets outside the first page and retries a failed target
 
 it('keeps the owner selector and cross-account target requests unavailable to ordinary users', async () => {
   const request = vi.spyOn(api, 'request')
-  const { client } = fixture(false, { create: true })
+  const { client } = fixture({ create: true })
   expect(
     screen.queryByRole('combobox', { name: 'Owner user' })
   ).not.toBeInTheDocument()
@@ -630,7 +627,7 @@ it('keeps the selected owner name visible while the user detail request is pendi
   get.mockImplementation((path, config) =>
     path === '/api/user/245' ? detail : normalGet(path, config)
   )
-  const { client } = fixture(false, { managePlatform: true })
+  const { client } = fixture({ managePlatform: true })
   const owner = screen.getByRole('combobox', { name: 'Owner user' })
   await user.click(owner)
   await user.type(
@@ -654,28 +651,24 @@ it('keeps the selected owner name visible while the user detail request is pendi
   client.clear()
 })
 
-it.each([false, true])(
-  'loads the existing owner name outside the first page and preserves legacy read-only state (%s)',
-  async (legacy) => {
-    const get = mockOwnerDirectory()
-    const { client } = fixture(legacy, {
-      managePlatform: true,
-      owner: 245,
-    })
-    const owner = screen.getByRole('combobox', { name: 'Owner user' })
-    await waitFor(() => expect(owner).toHaveTextContent('Remote Alice'))
-    expect(get).toHaveBeenCalledWith('/api/user/245')
-    expect(owner).toHaveTextContent('245')
-    if (legacy) expect(owner).toBeDisabled()
-    else expect(owner).toBeEnabled()
-    client.clear()
-  }
-)
+it('loads the existing owner name outside the first page', async () => {
+  const get = mockOwnerDirectory()
+  const { client } = fixture({
+    managePlatform: true,
+    owner: 245,
+  })
+  const owner = screen.getByRole('combobox', { name: 'Owner user' })
+  await waitFor(() => expect(owner).toHaveTextContent('Remote Alice'))
+  expect(get).toHaveBeenCalledWith('/api/user/245')
+  expect(owner).toHaveTextContent('245')
+  expect(owner).toBeEnabled()
+  client.clear()
+})
 
 it('retries a failed owner search and shows an empty result without accepting arbitrary IDs', async () => {
   const user = userEvent.setup()
   const get = mockOwnerDirectory()
-  const { client } = fixture(false, { managePlatform: true })
+  const { client } = fixture({ managePlatform: true })
   await user.click(screen.getByRole('combobox', { name: 'Owner user' }))
   await screen.findByRole('option', { name: /Current operator/ })
   get.mockRejectedValueOnce(new Error('user search unavailable'))
@@ -782,7 +775,7 @@ it('edits saved channel success rates as percentages and submits integer basis p
   })
   config.condition.threshold_bps = 8000
   config.condition.recovery_threshold_bps = 9900
-  const { client } = fixture(false, {
+  const { client } = fixture({
     config,
     owner: 0,
     managePlatform: true,
@@ -826,7 +819,7 @@ it('edits saved channel success rates as percentages and submits integer basis p
 
 it('updates percentage units and hides unused aggregation when the metric changes', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     catalog: {
       metrics: [
         'duration_ms',
@@ -860,7 +853,7 @@ it('updates percentage units and hides unused aggregation when the metric change
 
 it('blocks out-of-range percentages with field errors and allows a corrected preview', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     managePlatform: true,
     catalog: { metrics: ['duration_ms', 'success_rate'] },
   })
@@ -895,7 +888,7 @@ it('blocks out-of-range percentages with field errors and allows a corrected pre
 
 it('explains overlapping success and recovery thresholds before previewing and accepts recovery at 100%', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     managePlatform: true,
     catalog: { metrics: ['duration_ms', 'success_rate'] },
   })
@@ -950,7 +943,7 @@ it('requires a destination for a notification-only channel rule and previews aft
     entities: ['49'],
     targets: [],
   })
-  const { client } = fixture(false, {
+  const { client } = fixture({
     config,
     owner: 0,
     managePlatform: true,
@@ -1009,7 +1002,7 @@ it.each([
       targets: ['6'],
       escalationTargets: ['6'],
     })
-    const { client } = fixture(false, {
+    const { client } = fixture({
       config,
       managePlatform: true,
       catalog: { scopes: ['api_key', scope] },
@@ -1034,7 +1027,7 @@ it.each([
 
 it('creates a channel rule with platform targets consistently in replay, preview and save', async () => {
   const user = userEvent.setup()
-  const { client, onSaved } = fixture(false, {
+  const { client, onSaved } = fixture({
     create: true,
     managePlatform: true,
     catalog: {
@@ -1104,7 +1097,7 @@ it('blocks disabled destinations in a platform rule before replay or preview', a
     targets: ['6'],
     escalationTargets: ['6'],
   })
-  const { client } = fixture(false, {
+  const { client } = fixture({
     config,
     owner: 0,
     managePlatform: true,
@@ -1145,7 +1138,7 @@ it('blocks disabled destinations in a platform rule before replay or preview', a
 it('restores the owner selector when Root switches back to a custom rule and previews the chosen owner', async () => {
   const user = userEvent.setup()
   mockOwnerDirectory()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     create: true,
     managePlatform: true,
     catalog: {
@@ -1209,7 +1202,7 @@ it('restores the owner selector when Root switches back to a custom rule and pre
 
 it('restores personal defaults when an ordinary user leaves a spending template for a custom rule', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, { create: true })
+  const { client } = fixture({ create: true })
   const template = screen.getByLabelText('Rule template')
   await user.selectOptions(template, 'API key spending milestones')
   expect(screen.getByLabelText('Metric')).toHaveValue('spend_net')
@@ -1226,7 +1219,7 @@ it.each(['template', 'channel-link'])(
   'offers all users’ targets when creating from %s',
   async (entry) => {
     const user = userEvent.setup()
-    const { client } = fixture(false, {
+    const { client } = fixture({
       create: true,
       initialChannelID: entry === 'channel-link' ? 49 : undefined,
       managePlatform: true,
@@ -1262,7 +1255,7 @@ it('preserves platform recipients for root-enforced personal rules and clears th
     targets: ['16'],
     escalationTargets: ['16'],
   })
-  const { client } = fixture(false, {
+  const { client } = fixture({
     config,
     managePlatform: true,
     targets: feishuTargets,
@@ -1344,28 +1337,19 @@ it('keeps save disabled when preview fails and does not show a successful previe
 
 it.each([
   {
-    name: 'compatible user notifications',
-    scope: 'account' as const,
-    trigger: 'once',
-    legacy: true,
-  },
-  {
     name: 'account daily report',
     scope: 'account' as const,
     trigger: 'schedule_report',
-    legacy: false,
   },
   {
     name: 'account spending',
     scope: 'account' as const,
     trigger: 'milestone',
-    legacy: false,
   },
   {
     name: 'API key spending',
     scope: 'api_key' as const,
     trigger: 'milestone',
-    legacy: false,
   },
 ])(
   'edits, previews and saves $name with null collections from the API',
@@ -1410,12 +1394,11 @@ it.each([
       ...ruleDefaults(undefined, 1),
       name: input.name,
       scope: input.scope,
-      metric: input.legacy ? 'legacy_notice' : 'spend_net',
-      legacySignal: input.legacy ? 'user_notifications' : undefined,
+      metric: 'spend_net',
       trigger: input.trigger,
       window: input.trigger === 'schedule_report' ? 'day' : 'cumulative',
       operator: 'gte',
-      threshold: input.legacy ? '1' : '0',
+      threshold: '0',
       recoveryThreshold: '0',
       hold: 0,
       entities: input.scope === 'api_key' ? ['11'] : [],
@@ -1426,11 +1409,10 @@ it.each([
     if (input.scope === 'account') delete config.scope.entity_ids
     config.scope.model_selector.models = null
     config.acknowledgement.escalation_target_ids = null
-    const { client, onSaved } = fixture(input.legacy, { config })
+    const { client, onSaved } = fixture({ config })
     expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue(
       input.name
     )
-    if (input.legacy) expect(screen.getByLabelText('Metric')).toBeDisabled()
     await user.clear(screen.getByRole('textbox', { name: 'Name' }))
     await user.type(
       screen.getByRole('textbox', { name: 'Name' }),
@@ -1465,60 +1447,9 @@ it.each([
   }
 )
 
-it('keeps migrated triggers read-only and permits a name edit to be previewed', async () => {
-  const request = vi
-    .spyOn(api, 'request')
-    .mockImplementation(async (config) => ({
-      data: {
-        success: true,
-        data: {
-          config: (config.data as { config: unknown }).config,
-          targets: [],
-          verification_context: {
-            rule_id: 5,
-            owner_user_id: 1,
-            expected_revision: 3,
-            config_hash: 'hash',
-            operation: 'save',
-          },
-        },
-      },
-    }))
-  fixture(true)
-  expect(screen.getByLabelText('Metric')).toBeDisabled()
-  expect(screen.getByLabelText('Monitored object')).toBeDisabled()
-  expect(screen.getByLabelText('Hold duration (seconds)')).toHaveAttribute(
-    'readonly'
-  )
-  expect(
-    screen.queryByRole('button', { name: 'Replay last hour' })
-  ).not.toBeInTheDocument()
-  expect(screen.getByRole('switch', { name: 'Enabled' })).toBeEnabled()
-  await userEvent.clear(screen.getByLabelText('Name'))
-  await userEvent.type(screen.getByLabelText('Name'), 'Renamed legacy notice')
-  await userEvent.click(screen.getByRole('button', { name: 'Preview' }))
-  await waitFor(() =>
-    expect(request).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          config: expect.objectContaining({
-            name: 'Renamed legacy notice',
-            condition: expect.objectContaining({
-              legacy_signal: 'user_notifications',
-            }),
-          }),
-        }),
-      })
-    )
-  )
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
-  )
-})
-
 it('configures a model traffic baseline, accepts growth over 100%, and validates history before preview', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     managePlatform: true,
     owner: 0,
     targets: feishuTargets,
@@ -1640,7 +1571,7 @@ it('shows percentages in preview and replay and withholds values while a baselin
             operation: 'save',
           },
           targets: [
-            { target, measurement },
+            { target, measurement, matched: true },
             { target: { ...target, id: 1 }, measurement: warming },
           ],
         }}
@@ -1655,7 +1586,8 @@ it('shows percentages in preview and replay and withholds values while a baselin
     </>
   )
   expect(screen.getAllByRole('cell', { name: '60%' })).toHaveLength(2)
-  expect(screen.getAllByRole('cell', { name: '—' })).toHaveLength(2)
+  expect(screen.getAllByRole('cell', { name: '—' })).toHaveLength(4)
+  expect(screen.getAllByRole('cell', { name: 'Yes' })).toHaveLength(2)
   expect(screen.queryByRole('cell', { name: '6000' })).not.toBeInTheDocument()
 })
 
@@ -1694,7 +1626,7 @@ it.each([
               config_hash: 'fixture',
               operation: 'save',
             },
-            targets: [{ target, measurement }],
+            targets: [{ target, measurement, matched: false }],
           }}
         />
         <ReplayResults
@@ -1707,9 +1639,34 @@ it.each([
   }
 )
 
+it('compares all trigger modes before selection and describes the selected mode', async () => {
+  const user = userEvent.setup()
+  const { client } = fixture()
+  const trigger = screen.getByRole('combobox', { name: 'Trigger' })
+  expect(trigger).toHaveAccessibleDescription(/can open again/)
+
+  const compare = screen.getByText('Compare trigger modes')
+  await user.click(compare)
+  const descriptions = screen.getAllByRole('definition')
+  expect(descriptions).toHaveLength(5)
+  expect(descriptions.map((item) => item.textContent)).toEqual([
+    expect.stringMatching(/high channel error rate/),
+    expect.stringMatching(/only the first time/),
+    expect.stringMatching(/calendar hour, day, or month/),
+    expect.stringMatching(/cumulative net spending/),
+    expect.stringMatching(/regardless of thresholds/),
+  ])
+  expect(trigger).toHaveValue('incident')
+
+  await user.click(compare)
+  await user.selectOptions(trigger, 'once_per_period')
+  expect(trigger).toHaveAccessibleDescription(/start over the next day/)
+  client.clear()
+})
+
 it('opens timing help without submitting the form and supports Escape and keyboard reopening', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     managePlatform: true,
     owner: 0,
     targets: feishuTargets,
@@ -1742,7 +1699,7 @@ it('opens timing help without submitting the form and supports Escape and keyboa
   })
   expect(trigger).toHaveAttribute('aria-expanded', 'true')
   expect(
-    within(help).getByText(/a single burst may leave the window too soon/)
+    within(help).getByText(/same minute.*Workers check every 15 seconds/)
   ).toBeVisible()
   expect(hold).toHaveValue(15)
   await user.keyboard('{Escape}')
@@ -1768,6 +1725,9 @@ it('opens timing help without submitting the form and supports Escape and keyboa
     )
   ).toBeVisible()
   expect(
+    within(recovery).getByText(/Missing coverage restarts the recovery timer/)
+  ).toBeVisible()
+  expect(
     screen.getByRole('spinbutton', { name: 'Recovery hold (seconds)' })
   ).toHaveValue(20)
   expect(
@@ -1780,7 +1740,7 @@ it('opens timing help without submitting the form and supports Escape and keyboa
 
 it('explains recovery against the frozen baseline for each direction and historical normalization', async () => {
   const user = userEvent.setup()
-  const { client } = fixture(false, {
+  const { client } = fixture({
     managePlatform: true,
     owner: 0,
     targets: feishuTargets,
@@ -1828,6 +1788,7 @@ it('explains recovery against the frozen baseline for each direction and histori
   const history = await screen.findByRole('dialog', {
     name: 'Baseline history (minutes)',
   })
+  expect(within(history).getByText(/90 seconds uses 2 minutes/)).toBeVisible()
   expect(
     within(history).getByText(
       /120 historical calls become a baseline of 20 calls per 5 minutes/
@@ -1839,5 +1800,12 @@ it('explains recovery against the frozen baseline for each direction and histori
       screen.queryByRole('dialog', { name: 'Baseline history (minutes)' })
     ).not.toBeInTheDocument()
   )
+  await user.click(
+    screen.getByRole('button', { name: 'Learn more: Window (minutes)' })
+  )
+  const windowHelp = await screen.findByRole('dialog', {
+    name: 'Window (minutes)',
+  })
+  expect(within(windowHelp).getByText(/the last sealed minute/)).toBeVisible()
   client.clear()
 })

@@ -1,0 +1,11 @@
+type: leaky
+name: local/new-api-relay-errors
+description: Report repeated API errors from the same client
+filter: evt.Meta.log_type == 'new_api_relay_error'
+groupby: evt.Meta.source_ip
+capacity: 5
+leakspeed: 10s
+blackhole: 1m
+labels:
+  service: new-api
+  remediation: false

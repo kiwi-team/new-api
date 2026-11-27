@@ -2,166 +2,174 @@ package alerting
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"gorm.io/gorm"
 )
 
-// ProducerCheckpointsForInstances binds collection to the registry’s exact boot identities.
-func ProducerCheckpointsForInstances(ctx context.Context, instances []model.SystemInstance) ([]model.AlertWorkerCheckpoint, error) {
-	boots := make([]string, 0, len(instances))
-	for _, instance := range instances {
-		var info struct {
+// Bound each history query by event time, independently of the number of replicas.
+// Each active producer can seal at most one row per minute and dimension.
+const (
+	maxAlertProducers = 100
+	historyReadSpanMS = int64(4 * time.Hour / time.Millisecond)
+)
+
+func activeAlertBoots(ctx context.Context, at time.Time) ([]string, error) {
+	var nodes []model.SystemInstance
+	err := model.DB.WithContext(ctx).Select("info", "started_at").Where("last_seen_at >= ?", at.Unix()-model.SystemInstanceStaleAfterSeconds).Limit(maxAlertProducers + 1).Find(&nodes).Error
+	if err != nil || len(nodes) == 0 || len(nodes) > maxAlertProducers {
+		return nil, err
+	}
+	boots := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		// A new boot may have replaced a node-name row between closing the
+		// minute and flushing it. Its predecessor cannot safely be excluded.
+		if node.StartedAt >= at.Add(time.Minute).Unix() {
+			return nil, nil
+		}
+		var v struct {
 			Runtime struct {
 				BootID string `json:"alerting_boot_id"`
 			} `json:"runtime"`
 		}
-		if common.UnmarshalJsonStr(instance.Info, &info) == nil && info.Runtime.BootID != "" && len(info.Runtime.BootID) <= 64 {
-			boots = append(boots, info.Runtime.BootID)
+		if common.UnmarshalJsonStr(node.Info, &v) != nil || v.Runtime.BootID == "" || len(v.Runtime.BootID) > 64 || strings.Contains(v.Runtime.BootID, ",") {
+			return nil, nil
 		}
+		boots = append(boots, v.Runtime.BootID)
 	}
-	if len(boots) == 0 {
-		return []model.AlertWorkerCheckpoint{}, nil
-	}
-	var sources []model.AlertWorkerCheckpoint
-	// Match the reporter's boot identity, never the largest wall-clock timestamp.
-	// An old process with a fast clock must not conceal a newly restarted node.
-	err := model.DB.WithContext(ctx).Where("kind = ? AND id IN ?", "producer", boots).Limit(1001).Find(&sources).Error
-	return sources, err
+	slices.Sort(boots)
+	return boots, nil
 }
 
-// SourceWatermark uses the instance registry as the expected producer set.
-// A heartbeat is insufficient while offered stream events are still pending.
+const minuteAcceptanceDelay = 35 * time.Second
+
+// AcceptedMinuteEnd is the exclusive end of the newest sealed evaluation window.
+func AcceptedMinuteEnd(now time.Time) time.Time {
+	return now.Add(-minuteAcceptanceDelay).Truncate(time.Minute)
+}
+
 func SourceWatermark(ctx context.Context, now time.Time) (int64, string, string, error) {
-	var instances []model.SystemInstance
-	if err := model.DB.WithContext(ctx).Where("last_seen_at >= ?", now.Add(-90*time.Second).Unix()).Limit(101).Find(&instances).Error; err != nil {
-		return 0, "unknown", "registry_unavailable", err
-	}
-	if len(instances) == 0 {
-		return 0, "no_data", "producer_registry_empty", nil
-	}
-	if len(instances) > 100 {
-		return 0, "partial", "source_capacity", nil
-	}
-	rows, err := ProducerCheckpointsForInstances(ctx, instances)
-	if err != nil {
-		return 0, "unknown", "checkpoint_unavailable", err
-	}
-	if len(rows) > 1000 {
-		return 0, "partial", "source_capacity", nil
-	}
-	sources := make(map[string]model.AlertWorkerCheckpoint, len(rows))
-	for _, source := range rows {
-		if _, found := sources[source.NodeID]; !found {
-			sources[source.NodeID] = source
-		}
-	}
-	watermark := now.UnixMilli()
-	for _, instance := range instances {
-		source, found := sources[instance.NodeName]
-		if !found || source.UpdatedAt < instance.StartedAt*1000 {
-			return 0, "partial", "producer_not_covered", nil
-		}
-		if source.ProtocolVersion < model.AlertSourceProtocolVersion || source.CapturedAt == 0 {
-			return 0, "partial", "producer_not_covered", nil
-		}
-		if !source.Healthy || now.UnixMilli()-source.UpdatedAt > 15000 || now.UnixMilli()-source.CapturedAt > 15000 {
-			if source.LastError == "clock_changed" {
-				return 0, "stale", "clock_skew", nil
-			}
-			return 0, "stale", "producer_unavailable", nil
-		}
-		if source.UpdatedAt > now.Add(5*time.Second).UnixMilli() || source.CapturedAt > now.Add(5*time.Second).UnixMilli() {
-			return 0, "stale", "clock_skew", nil
-		}
-		watermark = min(watermark, source.CapturedAt)
-		if source.AcceptedThrough < source.OfferedSequence {
-			return 0, "stale", "input_backlog", nil
-		}
-	}
-	return watermark, "complete", "", nil
+	end := AcceptedMinuteEnd(now).UnixMilli()
+	status, reason, err := WindowCoverage(ctx, end-60000, end, now)
+	return end, status, reason, err
 }
 
-// WindowCoverage prevents a freshly restarted producer from claiming a full
-// historical window merely because its current heartbeat is healthy. Missing
-// historical intervals remain explicit instead of being filled with zeros.
+type coverageCacheKey struct{}
+type coverageWindow struct {
+	start, end, revision int64
+	plan                 string
+}
+
 func WindowCoverage(ctx context.Context, start, end int64, now time.Time) (string, string, error) {
-	var instances []model.SystemInstance
-	if err := model.DB.WithContext(ctx).Where("(started_at < ? AND last_seen_at >= ?) OR last_seen_at >= ?", end/1000, start/1000, now.Add(-90*time.Second).Unix()).Limit(101).Find(&instances).Error; err != nil {
-		return "unknown", "registry_unavailable", err
+	db := model.AlertLogDB()
+	if db == nil || start >= end || start%60000 != 0 || end%60000 != 0 {
+		return "partial", "window_coverage", nil
 	}
-	if len(instances) == 0 {
-		return "partial", "producer_registry_empty", nil
-	}
-	if len(instances) > 100 {
-		return "partial", "source_capacity", nil
-	}
-	rows, err := ProducerCheckpointsForInstances(ctx, instances)
+	policy, err := model.LoadAlertPolicy(ctx)
 	if err != nil {
-		return "unknown", "checkpoint_unavailable", err
+		return "unknown", "configuration_unavailable", err
 	}
-	if len(rows) > 1000 {
-		return "partial", "source_capacity", nil
+	if start < now.Add(-time.Duration(policy.RetentionHours)*time.Hour).UnixMilli() {
+		return "partial", "history_expired", nil
 	}
-	sources := make(map[string]model.AlertWorkerCheckpoint, len(rows))
-	for _, source := range rows {
-		if _, found := sources[source.NodeID]; !found {
-			sources[source.NodeID] = source
-		}
+	gap, err := model.AlertHistoryGap(ctx, start, end)
+	if err != nil || gap {
+		return "partial", "history_removed", err
 	}
-	for _, instance := range instances {
-		source, found := sources[instance.NodeName]
-		if !found || source.ProtocolVersion < model.AlertSourceProtocolVersion || source.CoverageStartedAt == 0 {
-			return "partial", "producer_not_covered", nil
+	plan := activeMinutes.Load()
+	if plan == nil {
+		return "partial", "rule_snapshot_unavailable", nil
+	}
+	// Recheck cleanup and pending loss above on every evaluation. Complete sealed
+	// rosters can be shared among rules evaluated during the same worker tick.
+	cache, _ := ctx.Value(coverageCacheKey{}).(map[coverageWindow]bool)
+	if fresh, _ := ctx.Value(freshMetricKey{}).(bool); fresh {
+		cache = nil
+	}
+	w := coverageWindow{start, end, policy.Revision, plan.version}
+	if cache[w] {
+		return "complete", "", nil
+	}
+	for at := start; at < end; {
+		until := at + min(end-at, historyReadSpanMS)
+		reason, err := verifyCoverageMinutes(db.WithContext(ctx), at, until, policy.Revision, plan.version)
+		if err != nil || reason != "" {
+			return "partial", reason, err
 		}
-		if source.CoverageStartedAt >= end {
-			// A prior boot can prove an entirely historical period. It cannot
-			// bridge the unobserved restart gap or substitute for current liveness.
-			var covered int64
-			if err := model.DB.WithContext(ctx).Model(&model.AlertWorkerCheckpoint{}).
-				Where("kind = ? AND node_id = ? AND id <> ? AND protocol_version >= ?", "producer", instance.NodeName, source.ID, model.AlertSourceProtocolVersion).
-				Where("healthy = ? AND coverage_started_at > 0 AND coverage_started_at <= ? AND last_complete_at >= ?", true, start, end).
-				Where("accepted_through >= offered_sequence AND updated_at <= ? AND captured_at <= ?", now.Add(5*time.Second).UnixMilli(), now.Add(5*time.Second).UnixMilli()).Count(&covered).Error; err != nil {
-				return "unknown", "checkpoint_unavailable", err
-			}
-			if covered > 0 {
-				continue
-			}
-		}
-		// A node disappearing from the live registry must not turn a window
-		// containing its missing terminal facts into an apparently healthy one.
-		if !source.Healthy || source.AcceptedThrough < source.OfferedSequence || source.CapturedAt < end {
-			return "partial", "historical_source_gap", nil
-		}
-		if source.CoverageStartedAt > start && source.CoverageStartedAt < end {
-			return "warming_up", "producer_window_coverage", nil
-		}
-		if source.CoverageStartedAt >= end {
-			return "partial", "producer_window_coverage", nil
-		}
+		at = until
+	}
+	if cache != nil && len(cache) < 128 {
+		cache[w] = true
 	}
 	return "complete", "", nil
 }
 
-// UsageCoverage additionally checks the independent accounting input. Health
-// heartbeats alone do not establish that a queued refund has been applied.
-func UsageCoverage(ctx context.Context, now time.Time) (string, string, error) {
-	var sources []model.AlertWorkerCheckpoint
-	if err := model.DB.WithContext(ctx).Where("kind = ? AND updated_at >= ?", "producer", now.Add(-90*time.Second).UnixMilli()).Limit(101).Find(&sources).Error; err != nil {
-		return "unknown", "checkpoint_unavailable", err
+// Verify every expected boot in every sealed minute. Stream the rows so a large
+// deployment needs neither an unbounded result slice nor a fixed window row cap.
+func verifyCoverageMinutes(db *gorm.DB, start, end, revision int64, plan string) (string, error) {
+	rows, err := db.Model(&model.AlertCoverageMinute{}).
+		Select("occurred_at,boot_id,members,plan,revision,complete").
+		Where("occurred_at >= ? AND occurred_at < ?", start, end).
+		Order("occurred_at,boot_id").Rows()
+	if err != nil {
+		return "coverage_unavailable", err
 	}
-	for _, source := range sources {
-		if !source.UsageHealthy {
-			return "partial", "usage_input_incomplete", nil
+	defer rows.Close()
+	expected := start
+	var members string
+	var roster []string
+	index := 0
+	for rows.Next() {
+		var r model.AlertCoverageMinute
+		if err := rows.Scan(&r.OccurredAt, &r.BootID, &r.Members, &r.Plan, &r.Revision, &r.Complete); err != nil {
+			return "coverage_unavailable", err
+		}
+		if r.OccurredAt != expected {
+			return "producer_not_covered", nil
+		}
+		if index == 0 && (roster == nil || r.Members != members) {
+			members = r.Members
+			roster = strings.Split(members, ",")
+			if members == "" || len(roster) > maxAlertProducers {
+				return "producer_not_covered", nil
+			}
+		}
+		if !r.Complete || r.Revision != revision || r.Plan != plan || r.Members != members || roster[index] != r.BootID || index > 0 && roster[index-1] == r.BootID {
+			return "window_coverage", nil
+		}
+		index++
+		if index == len(roster) {
+			expected += 60000
+			index = 0
 		}
 	}
-	ready, err := model.AlertUsageSourceReady(ctx)
-	if err != nil {
-		return "unknown", "usage_input_unavailable", err
+	if err := rows.Err(); err != nil {
+		return "coverage_unavailable", err
 	}
-	if !ready {
-		return "stale", "usage_input_backlog", nil
+	if expected != end || index != 0 {
+		return "producer_not_covered", nil
+	}
+	return "", nil
+}
+func UsageCoverage(ctx context.Context, now time.Time) (string, string, error) {
+	end := AcceptedMinuteEnd(now).UnixMilli()
+	return usageCoverageRange(ctx, end-60000, end)
+}
+func usageCoverageRange(ctx context.Context, start, end int64) (string, string, error) {
+	db := model.AlertLogDB()
+	if db == nil {
+		return "partial", "usage_source_unavailable", nil
+	}
+	var records []string
+	if err := db.WithContext(ctx).Model(&model.AlertCoverageMinute{}).Where("occurred_at >= ? AND occurred_at < ? AND usage_ready = ?", start, end, false).Limit(1).Pluck("id", &records).Error; err != nil {
+		return "partial", "usage_source_unavailable", err
+	}
+	if len(records) > 0 {
+		return "partial", "usage_input_backlog", nil
 	}
 	return "complete", "", nil
 }

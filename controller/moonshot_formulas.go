@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -129,13 +130,5 @@ func RelayMoonshotFormulas(c *gin.Context) {
 		return
 	}
 
-	// 复制响应头
-	for key, values := range resp.Header {
-		for _, value := range values {
-			c.Header(key, value)
-		}
-	}
-
-	// 返回上游响应
-	c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	c.Data(resp.StatusCode, service.JSONOrTextContentType(body), body)
 }

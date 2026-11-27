@@ -982,6 +982,12 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel.GetSetting())
 	common.SetContextKey(c, constant.ContextKeyChannelModels, channel.Models)
+	if common.AlertCollectionEnabled() || c.Request != nil && strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
+		key, _, version := model.ResolveChannelModelIdentity(channel, modelName)
+		c.Set("alert_routing_model", key)
+		c.Set("alert_channel_config", version)
+	}
+
 	otherSettings := channel.GetOtherSettings()
 	// An ordinary request on a task plugin channel runs on the relay routes of
 	// its plugin, pinned for the request like a task relay pins its plugin.

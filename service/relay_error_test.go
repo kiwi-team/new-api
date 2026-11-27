@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -125,6 +126,53 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	assert.NotContains(t, notification.Content, "review-token")
 	assert.NotContains(t, notification.Content, "review-secret")
 	assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+}
+
+func TestScopedChannelProtectionCoalescesConcurrentRelayErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db, err := gorm.Open(sqlite.Open(":memory:"))
+		require.NoError(t, err)
+		pool, err := db.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(1)
+		previous, previousType := model.DB, common.MainDatabaseType()
+		model.DB = db
+		common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+		t.Cleanup(func() {
+			model.DB = previous
+			common.SetMainDatabaseType(previousType)
+			require.NoError(t, pool.Close())
+		})
+		require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.AlertChannelPolicy{}, &model.AlertAdmissionGuard{}, &model.AlertDisableHold{}, &model.AlertAudit{}))
+		enabled := 1
+		channel := model.Channel{Id: 45, Name: "scoped", Status: common.ChannelStatusEnabled, Key: "unused-fixture", Models: "first,second", AutoBan: &enabled}
+		require.NoError(t, db.Create(&channel).Error)
+		require.NoError(t, db.Create(&model.AlertChannelPolicy{ChannelID: channel.Id, ProtectionMode: "scoped"}).Error)
+
+		go commitScopedChannelProtection(channel.Id, "first")
+		synctest.Wait()
+		// The duplicate returns while the first safeguard is still arming.
+		duplicate, err := commitScopedChannelProtection(channel.Id, "first")
+		require.NoError(t, err)
+		require.Nil(t, duplicate)
+		go commitScopedChannelProtection(channel.Id, "second")
+		synctest.Wait()
+		var holds int64
+		require.NoError(t, db.Model(&model.AlertDisableHold{}).Count(&holds).Error)
+		require.Zero(t, holds)
+		var tickets int64
+		require.NoError(t, db.Model(&model.AlertAdmissionGuard{}).Where("expires_at > 0").Count(&tickets).Error)
+		require.EqualValues(t, 2, tickets)
+
+		time.Sleep(model.AlertAdmissionLease)
+		synctest.Wait()
+		var isolated []string
+		require.NoError(t, db.Model(&model.AlertDisableHold{}).Where("channel_id = ? AND active = ?", channel.Id, true).Pluck("model_key", &isolated).Error)
+		assert.ElementsMatch(t, []string{"first", "second"}, isolated)
+		var reread model.Channel
+		require.NoError(t, db.First(&reread, channel.Id).Error)
+		assert.Equal(t, common.ChannelStatusEnabled, reread.Status)
+	})
 }
 
 func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {

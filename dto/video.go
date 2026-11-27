@@ -25,6 +25,7 @@ type VideoResponse struct {
 type VideoTaskResponse struct {
 	TaskId   string             `json:"task_id" example:"abcd1234efgh"` // 任务ID
 	Status   string             `json:"status" example:"succeeded"`     // 任务状态
+	Progress string             `json:"progress,omitempty" example:"30%"`
 	Url      string             `json:"url,omitempty"`                  // 视频资源URL（成功时）
 	Format   string             `json:"format,omitempty" example:"mp4"` // 视频格式
 	Metadata *VideoTaskMetadata `json:"metadata,omitempty"`             // 结果元数据
@@ -42,6 +43,6 @@ type VideoTaskMetadata struct {
 
 // VideoTaskError 视频任务错误信息
 type VideoTaskError struct {
-	Code    int    `json:"code"`
+	Code    int    `json:"code,omitempty"`
 	Message string `json:"message"`
 }

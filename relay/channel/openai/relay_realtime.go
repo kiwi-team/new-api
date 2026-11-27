@@ -56,7 +56,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	usage := &dto.RealtimeUsage{}
 	localUsage := &dto.RealtimeUsage{}
 	sumUsage := &dto.RealtimeUsage{}
-	tracker := service.NewRealtimeAlertTracker(common.AlertHealthEvent{RequestID: c.GetString(common.RequestIdKey), UserID: info.UserId, TokenID: c.GetInt("token_id"), ChannelID: info.ChannelId, ChannelName: c.GetString("channel_name"), Model: info.OriginModelName})
+	tracker := service.NewRealtimeAlertTracker(common.AlertHealthEvent{RequestID: c.GetString(common.RequestIdKey), UserID: info.UserId, TokenID: c.GetInt("token_id"), ChannelID: info.ChannelId, ChannelName: c.GetString("channel_name"), ConfigVersion: c.GetString("alert_channel_config"), Model: info.OriginModelName})
 	defer tracker.Close(c.Request.Context())
 
 	// The request plugins answer the client and cancel upstream responses

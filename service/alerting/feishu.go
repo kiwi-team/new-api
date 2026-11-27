@@ -12,9 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 )
 
-// renderFeishuCard uses the same immutable evidence and units as text delivery.
-// Dynamic names and legacy content are plain text, so they cannot create links,
-// markup or @all mentions inside a card.
+// renderFeishuCard uses immutable evidence and plain text for untrusted names.
 func renderFeishuCard(language string, event model.AlertEvent) map[string]any {
 	_ = i18n.Init()
 	var spec model.AlertRuleSpec
@@ -62,8 +60,6 @@ func renderFeishuCard(language string, event model.AlertEvent) map[string]any {
 		kind, color = i18n.Translate(language, "alert.card.test"), "blue"
 	case "engine_health":
 		icon, color, kind = "🛠️", "red", i18n.Translate(language, "alert.card.engine_health")
-	case "legacy_notice":
-		icon, kind = "📣", i18n.Translate(language, "alert.card.notification")
 	default:
 		kind = i18n.Translate(language, "alert.card.notification")
 	}
@@ -84,20 +80,6 @@ func renderFeishuCard(language string, event model.AlertEvent) map[string]any {
 	target := evidence.Target
 	if target.Name == "" {
 		target.Name = event.TargetName
-	}
-	if event.Kind == "legacy_notice" {
-		var notice LegacyNotice
-		if common.UnmarshalJsonStr(event.Evidence, &notice) == nil {
-			if notice.Title != "" {
-				title = "📣 " + notice.Title
-				if severity != "" {
-					title += " · " + level + " " + severity
-				}
-			}
-			if notice.ChannelID > 0 {
-				target.Type, target.ID = "channel", notice.ChannelID
-			}
-		}
 	}
 	fields := []map[string]any{}
 	switch target.Type {
@@ -133,17 +115,10 @@ func renderFeishuCard(language string, event model.AlertEvent) map[string]any {
 	}
 	location, timezone := notificationTimezone(spec)
 	switch event.Kind {
-	case "legacy_notice":
-		var notice LegacyNotice
-		if common.UnmarshalJsonStr(event.Evidence, &notice) == nil {
-			elements = append(elements, feishuParagraph(notice.Content))
-		} else {
-			elements = append(elements, feishuParagraph(event.Summary))
-		}
 	case "test", "engine_health":
 		elements = append(elements, feishuParagraph(RenderNotification(language, event)))
 	case "recovery_probe":
-		// Probe events carry an in-flight safety check, not a fresh sample of
+		// Probe events carry a recovery safety check, not a fresh sample of
 		// the original rule metric. Do not present that zero as a success rate.
 		elements = append(elements, feishuParagraph(i18n.Translate(language, "alert.kind.recovery_probe")))
 	default:

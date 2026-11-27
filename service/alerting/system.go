@@ -35,61 +35,22 @@ func measureSystem(ctx context.Context, spec model.AlertRuleSpec, m Measurement,
 			return m, err
 		}
 	case "evaluation_lag":
-		var checkpoint model.AlertWorkerCheckpoint
-		result := model.DB.WithContext(ctx).Where("kind = ?", "evaluator").Order("updated_at desc").Limit(1).Find(&checkpoint)
-		if result.Error != nil {
-			return m, result.Error
-		}
-		if result.RowsAffected == 0 {
-			m.Status, m.Reason = "warming_up", "evaluator_starting"
-			return m, nil
-		}
-		m.Value = max(now.UnixMilli()-checkpoint.UpdatedAt, 0)
-		if checkpoint.UpdatedAt > now.Add(5*time.Second).UnixMilli() {
-			m.Status, m.Reason = "stale", "clock_skew"
-		}
-	case "source_lag":
-		var instances []model.SystemInstance
-		if err := model.DB.WithContext(ctx).Where("last_seen_at >= ?", now.Add(-90*time.Second).Unix()).Limit(101).Find(&instances).Error; err != nil {
+		var latest int64
+		if err := model.DB.WithContext(ctx).Model(&model.AlertRule{}).Select("COALESCE(MAX(last_evaluated_at),0)").Where("enabled = ?", true).Scan(&latest).Error; err != nil {
 			return m, err
 		}
-		if len(instances) == 0 {
-			m.Status, m.Reason = "no_data", "producer_registry_empty"
+		if latest == 0 {
+			m.Status = "warming_up"
 			return m, nil
 		}
-		if len(instances) > 100 {
-			m.Status, m.Reason = "partial", "source_capacity"
-			return m, nil
-		}
-		sources, err := ProducerCheckpointsForInstances(ctx, instances)
+		m.Value = max(now.UnixMilli()-latest, 0)
+	case "source_lag":
+		end, status, reason, err := SourceWatermark(ctx, now)
 		if err != nil {
 			return m, err
 		}
-		byNode := make(map[string]model.AlertWorkerCheckpoint, len(sources))
-		for _, source := range sources {
-			byNode[source.NodeID] = source
-		}
-		for _, instance := range instances {
-			source, found := byNode[instance.NodeName]
-			if !found {
-				m.Value = max(m.Value, max(now.UnixMilli()-instance.StartedAt*1000, 15000))
-				continue
-			}
-			lag := max(now.UnixMilli()-source.UpdatedAt, 0)
-			if source.CapturedAt > 0 {
-				lag = max(lag, now.UnixMilli()-source.CapturedAt)
-			}
-			if !source.Healthy || source.AcceptedThrough < source.OfferedSequence || source.ProtocolVersion < model.AlertSourceProtocolVersion {
-				lag = max(lag, 15000)
-				if source.LastCompleteAt > 0 {
-					lag = max(lag, now.UnixMilli()-source.LastCompleteAt)
-				}
-			}
-			if source.UpdatedAt > now.Add(5*time.Second).UnixMilli() || source.CapturedAt > now.Add(5*time.Second).UnixMilli() {
-				lag = max(lag, 15000)
-			}
-			m.Value = max(m.Value, lag)
-		}
+		m.Status, m.Reason = status, reason
+		m.Value = max(now.UnixMilli()-end, 0)
 	default:
 		return m, ErrInvalid
 	}

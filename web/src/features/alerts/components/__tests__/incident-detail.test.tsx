@@ -35,6 +35,7 @@ import {
   formatAlertEventSummary,
   formatAlertMoney,
 } from '../../lib/event-summary'
+import { EventDetailDialog } from '../event-detail'
 import { IncidentDetailDialog } from '../incident-detail'
 
 const incident = {
@@ -49,6 +50,53 @@ const incident = {
   opened_at: 1,
 }
 afterEach(() => vi.restoreAllMocks())
+
+it('shows the cache wait reason for a deferred isolation job in event details', async () => {
+  const event = {
+    id: 12,
+    rule_id: 39,
+    incident_id: 9,
+    kind: 'trigger',
+    severity: 'P1',
+    target_name: 'Test channel',
+    summary: '',
+    evidence: '',
+    created_at: 1,
+    condition_satisfied_at: 1,
+  }
+  vi.spyOn(api, 'request').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        event,
+        config: {},
+        jobs: [
+          {
+            id: 17,
+            kind: 'action',
+            action: 'disable_channel_model',
+            status: 'retry_wait',
+            last_error: 'admission_wait',
+          },
+        ],
+        deliveries: [],
+      },
+    },
+  })
+  const client = new QueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <EventDetailDialog event={event} canManage={false} onClose={() => {}} />
+    </QueryClientProvider>
+  )
+  expect(
+    await screen.findByRole('cell', {
+      name: 'Waiting for the routing eligibility cache to expire',
+    })
+  ).toBeVisible()
+  expect(screen.queryByText('admission_wait')).not.toBeInTheDocument()
+  client.clear()
+})
 
 it('shows percentages and USD in stored trigger, repeat and recovery summaries', async () => {
   const translation = createInstance()
@@ -272,8 +320,8 @@ it.each([
     'Rule | model | request_count=50000 | samples=6',
   ],
   [
-    'Legacy notice | status_code=403, Access denied',
-    'Legacy notice | status_code=403, Access denied',
+    'Upstream response | status_code=403, Access denied',
+    'Upstream response | status_code=403, Access denied',
   ],
   ['', ''],
 ])(

@@ -28,6 +28,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
+import { UserSelect } from '@/features/users/components/user-select'
 
 import { saveTarget } from '../api'
 import type { AlertTarget, Catalog } from '../types'
@@ -42,10 +43,12 @@ const schema = z.object({
   language: z.string(),
   replace: z.boolean(),
   platform: z.boolean(),
+  owner: z.number().int().min(0),
   privateNetwork: z.boolean(),
 })
 type Values = z.infer<typeof schema>
 type Props = {
+  owner: number
   target?: AlertTarget
   catalog: Catalog
   onClose: () => void
@@ -66,6 +69,7 @@ export function TargetEditor(props: Props) {
       language: props.target?.language ?? 'zh-CN',
       replace: !props.target,
       platform: props.target?.owner_user_id === 0,
+      owner: props.target?.owner_user_id ?? props.owner,
       privateNetwork: false,
     },
   })
@@ -94,12 +98,12 @@ export function TargetEditor(props: Props) {
             : undefined,
         },
         props.target?.id,
-        input.platform ? 0 : props.target?.owner_user_id
+        input.platform ? 0 : input.owner
       )
       return true
     },
     onSuccess: (saved, input) => {
-      if (saved) props.onSaved(input.platform ? 0 : props.target?.owner_user_id)
+      if (saved) props.onSaved(input.platform ? 0 : input.owner)
     },
   })
   return (
@@ -171,6 +175,17 @@ export function TargetEditor(props: Props) {
             <Label htmlFor='target-platform'>
               {t('Platform notification target')}
             </Label>
+          </div>
+        )}
+        {props.catalog.manage_platform && !props.target && !values.platform && (
+          <div className='space-y-1'>
+            <Label htmlFor='target-owner'>{t('Owner user')}</Label>
+            <UserSelect
+              id='target-owner'
+              label={t('Owner user')}
+              value={values.owner}
+              onValueChange={(owner) => form.setValue('owner', owner)}
+            />
           </div>
         )}
         {!!props.target && (

@@ -260,6 +260,9 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == alertStatisticsBoundary || key == AlertPolicyOption {
+		return ErrAlertConflict
+	}
 	if err := model_setting.ValidateGeminiFileRoutingOption(key, value); err != nil {
 		return err
 	}
@@ -318,10 +321,7 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
-	if key == "key_quota_warning_config" || IsLegacyNoticeOption(key) {
-		return UpdateOptionsBulk(map[string]string{key: value})
-	}
-	if key == model_setting.GeminiFileRoutingKey || key == model_setting.LargeFileChannelsKey {
+	if key == "DataExportEnabled" || key == model_setting.GeminiFileRoutingKey || key == model_setting.LargeFileChannelsKey {
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
 	if IsRequestPolicyOption(key) {
@@ -359,31 +359,7 @@ func UpdateOption(key string, value string) error {
 // is touched — safe for callers that must commit a set of related options
 // atomically (e.g. payment gateway binding).
 func UpdateOptionsBulk(values map[string]string) error {
-	if common.AlertingControlsEnabled {
-		for key := range values {
-			if IsLegacyNoticeOption(key) {
-				return WithLegacyNoticeLease(context.Background(), "", "site", func(ctx context.Context) error {
-					if err := ValidateLegacyNoticeEdit(ctx, values); err != nil {
-						return err
-					}
-					return updateOptionsWithKeyQuotaFence(ctx, values)
-				})
-			}
-		}
-	}
-	return updateOptionsWithKeyQuotaFence(context.Background(), values)
-}
-
-func updateOptionsWithKeyQuotaFence(ctx context.Context, values map[string]string) error {
-	if raw, ok := values["key_quota_warning_config"]; ok && common.AlertingControlsEnabled {
-		return WithLegacyAlertLease(ctx, "quota_options", "key", func(ctx context.Context) error {
-			if err := ValidateLegacyKeyQuotaEdit(ctx, raw); err != nil {
-				return err
-			}
-			return updateOptionsBulk(ctx, values)
-		})
-	}
-	return updateOptionsBulk(ctx, values)
+	return updateOptionsBulk(context.Background(), values)
 }
 
 func updateOptionsBulk(ctx context.Context, values map[string]string) error {
@@ -426,6 +402,11 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 			option := Option{Key: k}
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
+			}
+			if k == "DataExportEnabled" && option.Value != v {
+				if err := saveAlertStatisticsBoundary(tx); err != nil {
+					return err
+				}
 			}
 			option.Value = v
 			if err := tx.Save(&option).Error; err != nil {

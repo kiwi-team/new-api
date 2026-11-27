@@ -79,11 +79,7 @@ export function RulesTable(props: Props) {
               {alertLabel(row.config.condition.metric, t)}
               <p className='text-muted-foreground text-xs'>
                 {alertLabel(row.config.scope.type, t)} /{' '}
-                {alertLabel(
-                  row.config.condition.window.type ||
-                    row.config.condition.deadline_kind,
-                  t
-                )}
+                {alertLabel(row.config.condition.window.type, t)}
               </p>
             </>
           ),
@@ -141,14 +137,16 @@ export function RulesTable(props: Props) {
               >
                 {t('Details')}
               </Button>
-              <Button
-                size='sm'
-                variant='outline'
-                onClick={() => props.onEdit(row)}
-                disabled={!props.canManage(row) || row.config_valid === false}
-              >
-                {t('Edit')}
-              </Button>
+              {props.canManage(row) && (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  onClick={() => props.onEdit(row)}
+                  disabled={row.config_valid === false}
+                >
+                  {t('Edit')}
+                </Button>
+              )}
               {props.canManage(row) && row.config.enabled && (
                 <Button
                   size='sm'

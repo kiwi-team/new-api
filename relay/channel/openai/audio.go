@@ -28,12 +28,6 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.TotalTokens = info.GetEstimatePromptTokens()
-	for k, v := range resp.Header {
-		if !service.ShouldCopyUpstreamHeader(c, k, v) {
-			continue
-		}
-		c.Writer.Header().Set(k, v[0])
-	}
 	c.Writer.WriteHeader(resp.StatusCode)
 
 	if info.IsStream {
@@ -54,6 +48,20 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 			}
 		})
 	} else {
+		audioFormat := "mp3"
+		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
+			audioFormat = audioReq.ResponseFormat
+		}
+		contentType := "application/octet-stream"
+		switch audioFormat {
+		case "mp3":
+			contentType = "audio/mpeg"
+		case "opus":
+			contentType = "audio/ogg"
+		case "aac", "flac", "wav", "pcm":
+			contentType = "audio/" + audioFormat
+		}
+		c.Header("Content-Type", contentType)
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		// 读取响应体到缓冲区
 		bodyBytes, err := io.ReadAll(resp.Body)
@@ -71,11 +79,6 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 
 		// 计算音频时长并更新 usage
-		audioFormat := "mp3" // 默认格式
-		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
-			audioFormat = audioReq.ResponseFormat
-		}
-
 		var duration float64
 		var durationErr error
 
@@ -121,7 +124,17 @@ func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 	if err != nil {
 		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError), nil
 	}
-	// 写入新的 response body
+	if responseFormat == "" {
+		if req, ok := info.Request.(*dto.AudioRequest); ok {
+			responseFormat = req.ResponseFormat
+		}
+	}
+	switch responseFormat {
+	case "text", "srt":
+		c.Header("Content-Type", "text/plain; charset=utf-8")
+	case "vtt":
+		c.Header("Content-Type", "text/vtt; charset=utf-8")
+	}
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	var responseData struct {

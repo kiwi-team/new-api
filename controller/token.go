@@ -1,13 +1,10 @@
 package controller
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -46,7 +43,6 @@ type tokenRequest struct {
 }
 
 type tokenResponse struct {
-	AlertManaged bool `json:"alert_managed,omitempty"`
 	*model.Token
 	AutoGroups []string `json:"auto_groups"`
 	Username   string   `json:"username,omitempty"`
@@ -115,28 +111,6 @@ func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 	maskedTokens := make([]*tokenResponse, 0, len(tokens))
 	for _, token := range tokens {
 		maskedTokens = append(maskedTokens, maskTokenResponse(token))
-	}
-	if common.AlertingControlsEnabled && len(maskedTokens) > 0 {
-		ids := make([]string, 0, len(maskedTokens))
-		for _, response := range maskedTokens {
-			if response != nil {
-				ids = append(ids, strconv.Itoa(response.Id))
-			}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		var migrated []model.AlertMigration
-		if err := model.DB.WithContext(ctx).Select("object_id").Where("kind = ? AND executor = ? AND object_id IN ?", "token_spend", "unified", ids).Find(&migrated).Error; err == nil {
-			managed := map[string]bool{}
-			for _, migration := range migrated {
-				managed[migration.ObjectID] = true
-			}
-			for _, response := range maskedTokens {
-				if response != nil {
-					response.AlertManaged = managed[strconv.Itoa(response.Id)]
-				}
-			}
-		}
 	}
 	return maskedTokens
 }
@@ -733,25 +707,12 @@ func UpdateToken(c *gin.Context) {
 			}
 		}
 	}
-	// Only an explicit legacy threshold change takes the cutover lease.
-	// Other edits preserve the SQL setting and never reset its checkpoint.
 	cleanToken.SkipAlertThresholdUpdate = true
 	if statusOnly == "" && request.AlertThreshold != nil && max(*request.AlertThreshold, 0) != previous.AlertThreshold {
-		err = model.WithLegacyAlertLease(c.Request.Context(), "token_spend", strconv.Itoa(cleanToken.Id), func(ctx context.Context) error {
-			managed, err := model.LegacyAlertUsesUnified(ctx, "token_spend", strconv.Itoa(cleanToken.Id))
-			if err != nil {
-				return err
-			}
-			if managed {
-				return errors.New("This alert is managed in Alert center.")
-			}
-			cleanToken.AlertThreshold = max(*request.AlertThreshold, 0)
-			cleanToken.SkipAlertThresholdUpdate, cleanToken.ResetAlertBaseline = false, true
-			return cleanToken.UpdateWithContext(ctx)
-		})
-	} else {
-		err = cleanToken.UpdateWithContext(c.Request.Context())
+		cleanToken.AlertThreshold = max(*request.AlertThreshold, 0)
+		cleanToken.SkipAlertThresholdUpdate, cleanToken.ResetAlertBaseline = false, true
 	}
+	err = cleanToken.UpdateWithContext(c.Request.Context())
 	if err != nil {
 		common.ApiError(c, err)
 		return

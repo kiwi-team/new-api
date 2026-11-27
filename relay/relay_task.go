@@ -211,7 +211,7 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 估算计费(EstimateBilling) → 计算价格 → 预扣费（重试时补足差额）→
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
-func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
+func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmitResult, submitErr *dto.TaskError) {
 	info.InitChannelMeta(c)
 	if info.TaskRelayInfo == nil {
 		info.TaskRelayInfo = &relaycommon.TaskRelayInfo{}
@@ -404,6 +404,13 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 
 	// 9. 发送请求
 	resp, err := adaptor.DoRequest(c, info, requestBody)
+	if policy, ok := adaptor.(interface{ NonIdempotentSubmit() bool }); ok && policy.NonIdempotentSubmit() {
+		defer func() {
+			if submitErr != nil && (resp == nil || resp.StatusCode/100 == 2 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500) {
+				submitErr.NoRetry = true
+			}
+		}()
+	}
 	if err != nil {
 		return nil, service.TaskErrorWrapper(err, "do_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
@@ -414,8 +421,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// Any 2xx is a successful submission: task APIs commonly answer 201 Created
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
-		responseBody, _ := io.ReadAll(resp.Body)
-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		responseBody, readErr := io.ReadAll(resp.Body)
+		taskErr := service.TaskErrorWrapper(errors.New(string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		if policy, ok := adaptor.(interface{ PassthroughSubmitErrors() bool }); ok && policy.PassthroughSubmitErrors() && readErr == nil {
+			taskErr.UpstreamBody = responseBody
+		}
+		return nil, taskErr
 	}
 
 	// 10. Parse only. The controller presents the response after the durable
@@ -567,11 +578,12 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	}
 
 	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
+	isOpenAINext := originTask.Platform == "openai-next"
 
 	// 已有直链（如 S3）时复用，避免 Omni 重复拉取完整视频并转存。
 	// 本机 /content 只是兜底地址，旧任务也应有机会重新取得上游直链。
 	if taskcommon.ExternalResultURL(originTask) == "" {
-		if realtimeResp, done := tryRealtimeFetch(c, originTask, isOpenAIVideoAPI); done {
+		if realtimeResp, done := tryRealtimeFetch(c, originTask, isOpenAIVideoAPI || isOpenAINext); done {
 			respBody = realtimeResp
 			if len(respBody) != 0 {
 				return
@@ -583,14 +595,30 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 	if isOpenAIVideoAPI {
 		return openAIVideoRespBody(originTask)
 	}
-	if originTask.Status == model.TaskStatusSuccess {
+	var data any
+	switch {
+	case isOpenAINext:
+		video := dto.VideoTaskResponse{TaskId: originTask.TaskID, Status: mapTaskStatusToSimple(originTask.Status)}
+		switch originTask.Status {
+		case model.TaskStatusSuccess:
+			video.Url = taskcommon.ExternalResultURL(originTask)
+			video.Format = "mp4"
+		case model.TaskStatusFailure:
+			if reason := strings.TrimSpace(originTask.FailReason); reason != "" {
+				video.Error = &dto.VideoTaskError{Message: reason}
+			}
+		default:
+			video.Progress = originTask.Progress
+		}
+		data = video
+	case originTask.Status == model.TaskStatusSuccess:
 		return simpleVideoRespBody(originTask, nil, ""), nil
+	default:
+		data = TaskModel2Dto(originTask)
 	}
-
-	// 通用 TaskDto 格式
 	respBody, err = common.Marshal(dto.TaskResponse[any]{
-		Code: "success",
-		Data: TaskModel2Dto(originTask),
+		Code: dto.TaskSuccessCode,
+		Data: data,
 	})
 	if err != nil {
 		taskResp = service.TaskErrorWrapper(err, "marshal_response_failed", http.StatusInternalServerError)
@@ -660,13 +688,13 @@ func simpleVideoRespBody(task *model.Task, taskResult *relaycommon.TaskInfo, for
 
 // tryRealtimeFetch 向上游实时拉取任务最新状态并回写 task。
 // 适配器按 task.Platform 从注册表取得（提交时已判定并落库）；取不到时回退到渠道类型。
-// done 表示确实完成了一次上游查询；respBody 仅在非 OpenAI Video API 时构建。
+// done 表示确实完成了一次上游查询；由调用方统一生成响应时，仅更新 task。
 //
 // 客户端轮询通常比 15 秒一轮的后台轮询更快，所以这里很可能是第一个把任务推进到
 // 终态的地方。一旦写入终态，GetAllUnFinishSyncTasks / GetTimedOutUnfinishedTasks
 // 都会过滤掉这条任务，后台轮询再也不会碰它——因此结算和退款必须在这里一并完成，
 // 否则失败任务的预扣费永远不会退还。
-func tryRealtimeFetch(c *gin.Context, task *model.Task, isOpenAIVideoAPI bool) (respBody []byte, done bool) {
+func tryRealtimeFetch(c *gin.Context, task *model.Task, renderInCaller bool) (respBody []byte, done bool) {
 	channelModel, err := model.GetChannelById(task.ChannelId, true)
 	if err != nil {
 		return nil, false
@@ -710,6 +738,9 @@ func tryRealtimeFetch(c *gin.Context, task *model.Task, isOpenAIVideoAPI bool) (
 	if err != nil || ti == nil {
 		return nil, false
 	}
+	if ti.PollData != nil {
+		body = ti.PollData
+	}
 	if ti.Status == "" || ti.Status == model.TaskStatusUnknown {
 		return nil, false
 	}
@@ -720,7 +751,7 @@ func tryRealtimeFetch(c *gin.Context, task *model.Task, isOpenAIVideoAPI bool) (
 	// Billing retries belong to the persisted polling queue and its CAS claim.
 	// A client refresh must not race that claim or settle the reservation again.
 	if task.Status == model.TaskStatusSuccess && task.PrivateData.BillingPending {
-		return realtimeFetchRespBody(task, ti, task.Data, isOpenAIVideoAPI)
+		return realtimeFetchRespBody(task, ti, task.Data, renderInCaller)
 	}
 
 	snap := task.Snapshot()
@@ -773,13 +804,13 @@ func tryRealtimeFetch(c *gin.Context, task *model.Task, isOpenAIVideoAPI bool) (
 	}
 
 	if snap.Equal(task.Snapshot()) {
-		return realtimeFetchRespBody(task, ti, body, isOpenAIVideoAPI)
+		return realtimeFetchRespBody(task, ti, body, renderInCaller)
 	}
 
 	won, err := task.UpdateWithStatus(snap.Status)
 	if err != nil {
 		logger.LogError(c, fmt.Sprintf("实时查询回写任务 %s 失败: %s", task.TaskID, err.Error()))
-		return realtimeFetchRespBody(task, ti, body, isOpenAIVideoAPI)
+		return realtimeFetchRespBody(task, ti, body, renderInCaller)
 	}
 
 	// 只有真正赢下终态流转的一方才结算：CAS 失败说明后台轮询或另一个
@@ -795,13 +826,13 @@ func tryRealtimeFetch(c *gin.Context, task *model.Task, isOpenAIVideoAPI bool) (
 		}
 	}
 
-	return realtimeFetchRespBody(task, ti, body, isOpenAIVideoAPI)
+	return realtimeFetchRespBody(task, ti, body, renderInCaller)
 }
 
 // realtimeFetchRespBody 构建 tryRealtimeFetch 的返回体。
-// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理，这里只回 done。
-func realtimeFetchRespBody(task *model.Task, ti *relaycommon.TaskInfo, body []byte, isOpenAIVideoAPI bool) (respBody []byte, done bool) {
-	if isOpenAIVideoAPI {
+// 调用者负责渲染时这里只回 done。
+func realtimeFetchRespBody(task *model.Task, ti *relaycommon.TaskInfo, body []byte, renderInCaller bool) (respBody []byte, done bool) {
+	if renderInCaller {
 		return nil, true
 	}
 
@@ -862,7 +893,7 @@ func mapTaskStatusToSimple(status model.TaskStatus) string {
 		return "succeeded"
 	case model.TaskStatusFailure:
 		return "failed"
-	case model.TaskStatusQueued, model.TaskStatusSubmitted:
+	case model.TaskStatusNotStart, model.TaskStatusQueued, model.TaskStatusSubmitted:
 		return "queued"
 	default:
 		return "processing"

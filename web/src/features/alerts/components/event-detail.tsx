@@ -193,6 +193,33 @@ export function EventDetailDialog(props: {
           emptyContent={t('No delivery jobs')}
         />
       )}
+      {!!query.data?.deliveries?.length && (
+        <StaticDataTable
+          data={query.data.deliveries}
+          getRowKey={(row) => row.id}
+          columns={[
+            {
+              id: 'time',
+              header: t('Time'),
+              cell: (row) => new Date(row.occurred_at).toLocaleString(locale),
+            },
+            {
+              id: 'target',
+              header: t('Notification targets'),
+              cell: (row) => row.target_id,
+            },
+            { id: 'count', header: t('Count'), cell: (row) => row.count },
+            {
+              id: 'status',
+              header: t('Result'),
+              cell: (row) =>
+                [alertLabel(row.status, t), row.error_code]
+                  .filter(Boolean)
+                  .join(' · '),
+            },
+          ]}
+        />
+      )}
       <ConfirmDialog
         open={!!retrying}
         onOpenChange={(open) => {
@@ -217,7 +244,7 @@ export function EventDetailDialog(props: {
       <details className='mt-4 text-sm'>
         <summary>{t('Captured evidence')}</summary>
         <pre className='bg-muted mt-2 max-h-80 overflow-auto rounded p-3 break-all whitespace-pre-wrap'>
-          {props.event.evidence}
+          {query.data?.event.evidence || props.event.evidence}
         </pre>
       </details>
     </Dialog>
