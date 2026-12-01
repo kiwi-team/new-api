@@ -35,7 +35,11 @@ import {
   useSaveModelPricing,
   type ModelPricingConfig,
 } from '@/features/model-pricing/api'
-import { pricingOptions } from '@/features/model-pricing/pricing'
+import { usePricePublisher } from '@/features/model-pricing/price-publication'
+import {
+  buildPriceChangeRows,
+  pricingOptions,
+} from '@/features/model-pricing/pricing'
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -45,6 +49,7 @@ import { useUpdateOption } from '../hooks/use-update-option'
 import { positiveIntegerSchema } from '../utils/numeric-field'
 import { GroupRatioForm } from './group-ratio-form'
 import { ModelRatioForm } from './model-ratio-form'
+import { PriceChangeDetails } from './price-change-diff'
 import { ToolPriceSettings } from './tool-price-settings'
 import { UpstreamRatioSync } from './upstream-ratio-sync'
 import {
@@ -178,6 +183,7 @@ export function RatioSettingsCard({
   const [confirmOpen, setConfirmOpen] = useState(false)
 
   const pricingQuery = useModelPricing()
+  const { choose, completed, dialog } = usePricePublisher()
   const savePricing = useSaveModelPricing()
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)
@@ -360,7 +366,7 @@ export function RatioSettingsCard({
   }, [groupDefaults, groupForm])
 
   const saveModelRatios = useCallback(
-    async (values: ModelFormValues) => {
+    async (values: ModelFormValues, deletedNames?: ReadonlySet<string>) => {
       const normalized = {
         ModelPrice: normalizeJsonString(values.ModelPrice),
         ModelRatio: normalizeJsonString(values.ModelRatio),
@@ -390,7 +396,63 @@ export function RatioSettingsCard({
           toast.info(t('No model price changes to save'))
           return
         }
-        await savePricing.mutateAsync(changes)
+        const rows = buildPriceChangeRows(
+          pricingOptions(modelNormalizedDefaults.current),
+          pricingOptions(normalized)
+        )
+        for (const change of changes) {
+          const previous = pricingBaseline.entries.find(
+            (entry) => entry.model_name === change.model_name
+          )?.configured
+          const hadBase = Object.keys(previous ?? {}).some(
+            (key) => key !== 'billing_setting.plugin_billing_expr'
+          )
+          if (
+            (deletedNames?.has(change.model_name) || hadBase) &&
+            rows.some(
+              (row) => row.name === change.model_name && row.isDraftDeleted
+            )
+          ) {
+            change.operation = 'delete'
+            change.pricing = {}
+          }
+        }
+        const publishable = changes.filter((change) => {
+          const entry = pricingBaseline.entries.find(
+            (e) => e.model_name === change.model_name
+          )
+          return (
+            change.operation === 'delete' ||
+            (change.pricing['billing_setting.billing_mode'] === 'tiered_expr' &&
+              change.pricing['billing_setting.billing_expr']) ||
+            Object.keys(
+              change.pricing['billing_setting.plugin_billing_expr'] ?? {}
+            ).length > 0 ||
+            entry?.configured['billing_setting.plugin_billing_expr']
+          )
+        })
+        if (pricingBaseline.supports_price_publication && publishable.length) {
+          for (const change of changes) {
+            if (!publishable.includes(change)) change.local_only = true
+          }
+        }
+        const opts =
+          publishable.length && pricingBaseline.supports_price_publication
+            ? await choose({
+                models: publishable.map((c) => c.model_name),
+                intent: JSON.stringify(changes),
+                confirm: false,
+                deleting: changes.every((c) => c.operation === 'delete'),
+                includesDeletion: changes.some((c) => c.operation === 'delete'),
+                details: <PriceChangeDetails rows={rows} />,
+              })
+            : undefined
+        if (opts === false) return
+        completed(
+          await savePricing.mutateAsync(
+            opts ? { changes, publish: opts } : changes
+          )
+        )
         if (visibilityChanged) {
           await updateOption.mutateAsync({
             key: 'ExposeRatioEnabled',
@@ -406,7 +468,15 @@ export function RatioSettingsCard({
         handleServerError(error)
       }
     },
-    [t, updateOption, pricingBaseline, savePricing, pricingQuery]
+    [
+      t,
+      updateOption,
+      pricingBaseline,
+      savePricing,
+      pricingQuery,
+      choose,
+      completed,
+    ]
   )
 
   const saveGroupRatios = useCallback(
@@ -501,6 +571,7 @@ export function RatioSettingsCard({
           <ModelRatioForm
             form={modelForm}
             savedValues={savedModelValues}
+            publishInSave={pricingBaseline.supports_price_publication}
             onSave={saveModelRatios}
             onReset={handleResetRatios}
             isSaving={updateOption.isPending || savePricing.isPending}
@@ -587,6 +658,7 @@ export function RatioSettingsCard({
         </Tabs>
       )}
 
+      {dialog}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}

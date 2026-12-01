@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { Plug, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -28,8 +28,17 @@ import { StaticDataTable } from '@/components/data-table'
 import { SectionPageLayout } from '@/components/layout'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { getModelPricing } from '@/features/model-pricing/api'
+import { PriceDeliveryResults } from '@/features/model-pricing/price-delivery-results'
+import { usePricePublisher } from '@/features/model-pricing/price-publication'
+import { api } from '@/lib/api'
 import { formatTimestampToDate } from '@/lib/format'
+import {
+  createServerError,
+  getServerErrorMessage,
+} from '@/lib/server-error-message'
 
 import {
   deleteSyncEnvironment,
@@ -67,10 +76,16 @@ export function SyncEnvironmentsPage() {
     try {
       const res = await testSyncEnvironment(environment.id)
       if (!res.success) {
-        toast.error(res.message || t('Connection test failed'))
+        toast.error(getServerErrorMessage(res, t('Connection test failed')))
         return
       }
-      toast.success(t('Connection test succeeded'))
+      if (res.data?.pricing_issue) {
+        toast.warning(t('Connection test succeeded'), {
+          description: t(res.data.pricing_issue),
+        })
+      } else {
+        toast.success(t('Connection test succeeded'))
+      }
     } finally {
       setTestingId(null)
     }
@@ -128,7 +143,10 @@ export function SyncEnvironmentsPage() {
 
             <div className='min-h-0 flex-1 overflow-auto'>
               {activeTab === 'logs' ? (
-                <SyncLogsTab />
+                <>
+                  <PricePublicationHistory />
+                  <SyncLogsTab />
+                </>
               ) : (
                 <StaticDataTable
                   tableClassName='min-w-max'
@@ -256,5 +274,56 @@ export function SyncEnvironmentsPage() {
         }}
       />
     </>
+  )
+}
+
+function PricePublicationHistory() {
+  const { t } = useTranslation()
+  const publisher = usePricePublisher()
+  const [name, setName] = useState('')
+  const send = useMutation({
+    mutationFn: async () => {
+      const model = name.trim()
+      const snapshot = await getModelPricing([model])
+      const changes = [
+        { model_name: model, expected_version: snapshot.entries[0].version },
+      ]
+      const opts = await publisher.choose({
+        models: [model],
+        intent: JSON.stringify(changes),
+        confirm: true,
+        deleting: false,
+        remoteOnly: true,
+      })
+      if (!opts) return
+      const { data } = await api.post('/api/sync/price-publications', {
+        changes,
+        publish: opts,
+      })
+      if (!data.success) throw createServerError(data, 'Operation failed')
+      publisher.completed(data.data.publication_id)
+    },
+  })
+  return (
+    <section className='space-y-3'>
+      <div className='flex gap-2'>
+        <Input
+          aria-label={t('Model name')}
+          placeholder={t('Model name')}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+        />
+        <Button
+          variant='outline'
+          disabled={!name.trim() || send.isPending}
+          onClick={() => send.mutate()}
+        >
+          {t('Publish saved price')}
+        </Button>
+      </div>
+      {send.isError && <p role='alert'>{send.error.message}</p>}
+      <PriceDeliveryResults />
+      {publisher.dialog}
+    </section>
   )
 }

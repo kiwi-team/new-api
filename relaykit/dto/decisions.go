@@ -3,6 +3,7 @@ package dto
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -21,7 +22,7 @@ type DecisionsRequest struct {
 
 type DecisionQuestion struct {
 	Type         string           `json:"type"`
-	Instructions *string          `json:"instructions"`
+	Instructions json.RawMessage  `json:"instructions"`
 	Name         *string          `json:"name,omitempty"`
 	Choices      []DecisionChoice `json:"choices,omitempty"`
 	Levels       []DecisionLevel  `json:"levels,omitempty"`
@@ -37,36 +38,73 @@ type DecisionLevel struct {
 	Description *string `json:"description,omitempty"`
 }
 
+// decisionContentForCounting separates actual image parts from text. JSON evidence
+// is opaque, even when it contains keys named "type" or "image_url".
+func decisionContentForCounting(raw json.RawMessage, meta *types.TokenCountMeta) json.RawMessage {
+	if kitutil.GetJsonType(raw) != "array" {
+		return raw
+	}
+	var parts []json.RawMessage
+	if err := kitutil.Unmarshal(raw, &parts); err != nil {
+		return raw
+	}
+	changed := false
+	for i, part := range parts {
+		var image struct {
+			Type   string `json:"type"`
+			URL    string `json:"image_url"`
+			Detail string `json:"detail"`
+		}
+		if kitutil.Unmarshal(part, &image) != nil || image.Type != "input_image" || image.URL == "" {
+			continue
+		}
+		meta.Files = append(meta.Files, types.NewImageFileMeta(types.NewFileSourceFromData(image.URL, ""), image.Detail))
+		var fields map[string]json.RawMessage
+		_ = kitutil.Unmarshal(part, &fields)
+		delete(fields, "image_url")
+		parts[i], _ = kitutil.Marshal(fields)
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	content, _ := kitutil.Marshal(parts)
+	return content
+}
+
 func (r *DecisionsRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
-	var input any
-	_ = kitutil.Unmarshal(r.Input, &input)
-	if items, ok := input.([]any); ok {
-		for _, item := range items {
-			object, _ := item.(map[string]any)
-			for _, field := range []string{"content", "output"} {
-				parts, _ := object[field].([]any)
-				for _, part := range parts {
-					content, ok := part.(map[string]any)
-					if !ok || content["type"] != "input_image" {
+	input := r.Input
+	if kitutil.GetJsonType(input) == "array" {
+		var items []map[string]json.RawMessage
+		if kitutil.Unmarshal(input, &items) == nil {
+			for _, item := range items {
+				field := "content"
+				switch kitutil.JsonRawMessageToString(item["type"]) {
+				case "", "message":
+					if kitutil.JsonRawMessageToString(item["role"]) != "user" {
 						continue
 					}
-					url, _ := content["image_url"].(string)
-					detail, _ := content["detail"].(string)
-					if url != "" {
-						meta.Files = append(meta.Files, types.NewImageFileMeta(types.NewFileSourceFromData(url, ""), detail))
-					}
-					// Count the image through Files, never as base64 text. The
-					// decoded copy leaves the original request untouched.
-					delete(content, "image_url")
+				case "function_call_output", "custom_tool_call_output":
+					field = "output"
+				default:
+					continue
+				}
+				if value, ok := item[field]; ok {
+					item[field] = decisionContentForCounting(value, meta)
 				}
 			}
+			input, _ = kitutil.Marshal(items)
 		}
 	}
+	questions := slices.Clone(r.Questions)
+	for i := range questions {
+		questions[i].Instructions = decisionContentForCounting(questions[i].Instructions, meta)
+	}
 	payload, _ := kitutil.Marshal(struct {
-		Input     any                `json:"input"`
+		Input     json.RawMessage    `json:"input"`
 		Questions []DecisionQuestion `json:"questions"`
-	}{input, r.Questions})
+	}{input, questions})
 	meta.CombineText = string(payload)
 	return meta
 }

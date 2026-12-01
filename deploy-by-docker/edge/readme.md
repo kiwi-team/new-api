@@ -45,6 +45,25 @@ reload_edge() {
 }
 ```
 
+## 手动管理 CrowdSec 黑白名单
+
+将 [crowdsec-ip.sh](crowdsec-ip.sh) 放在服务器的 `docker-compose.yml` 同一目录。脚本使用宿主机的 Bash、Python 3 和 Docker Compose。以下命令各自独立执行，把示例 IP 换成实际 IPv4 或 IPv6 地址。
+
+```bash
+./crowdsec-ip.sh ban 203.0.113.10         # 加黑，默认 30 天。封禁 1 天可在 IP 后加 24h
+./crowdsec-ip.sh unban 203.0.113.10       # 解除这个 IP 的单独封禁
+./crowdsec-ip.sh allow 203.0.113.10       # 加入 trusted_ips，条目长期有效
+./crowdsec-ip.sh unallow 203.0.113.10     # 从 trusted_ips 移除
+./crowdsec-ip.sh blacklist                # 查看当前本机封禁，附加 --all 可包含中央 API 的封禁
+./crowdsec-ip.sh whitelist                # 按名单列出所有白名单 IP 和网段
+```
+
+已有多份白名单时，先用 `./crowdsec-ip.sh whitelist` 查 IP 属于哪份。例如，`./crowdsec-ip.sh unallow 203.0.113.10 trusted_ips_weilai` 只移除这份名单中的该条目。`allow` 也可在 IP 后指定名单名。
+
+加白时，CrowdSec 会清除该 IP 已有的单独封禁。要把它改为黑名单，先从所属白名单移除，再运行 `ban`。如果 IP 仍命中其他白名单或受信任网段，`ban` 会提示命中的名单和条目。单独执行 `unban` 会保留覆盖该 IP 的网段封禁，该 IP 以后也仍可触发自动封禁。[CrowdSec 白名单说明](https://docs.crowdsec.net/docs/local_api/centralized_allowlists/)
+
+名单变更直接写入 CrowdSec 数据卷，重启后保留。Caddy 每 15 秒同步一次封禁，无需重启服务。
+
 ## 调整 API 错误响应的 CrowdSec 策略
 
 对 `NEW_API_DOMAIN` 上符合下表的请求，Caddy 最终返回的所有 HTTP 4xx、5xx 都只用于告警。CrowdSec 在合并同一客户 IP 的事件之前逐条匹配，因此连续的 `401`、`403`、跨接口错误和长时间重试都不会因为这些响应产生 IP 封禁。Caddy 访问日志仍保留逐请求记录。

@@ -2,7 +2,9 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,8 +77,7 @@ func (c *SyncClient) doRequest(method, path string, body interface{}) ([]byte, e
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.env.RootToken)
-	req.Header.Set("new-api-user", c.env.NewApiUser)
+	c.env.SetSyncHeaders(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -98,8 +99,30 @@ func (c *SyncClient) doRequest(method, path string, body interface{}) ([]byte, e
 
 // TestConnection 测试环境连接
 func (c *SyncClient) TestConnection() error {
-	_, err := c.doRequest("GET", "/api/status", nil)
-	return err
+	client := newPricingHTTPClient()
+	defer client.CloseIdleConnections()
+	return testEnvironmentStatus(context.Background(), client, c.env.ApiUrl)
+}
+
+// The deployment's public reachability check never needs a Root token.
+func testEnvironmentStatus(ctx context.Context, client *http.Client, address string) error {
+	endpoint, err := url.Parse(strings.TrimRight(address, "/") + "/api/status")
+	if err != nil || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" || ValidateSSRFProtectedFetchURL(endpoint.String()) != nil {
+		return errors.New("Invalid target address")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return errors.New("Invalid target address")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return errPricePeerUnreachable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errPricePeerUnreachable
+	}
+	return nil
 }
 
 // getFirstKey 从可能包含多个key的字符串中提取第一个key用于搜索

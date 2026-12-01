@@ -28,7 +28,10 @@ import type {
 } from '@/features/model-pricing/api'
 import { USD_PRICING_CURRENCY } from '@/features/model-pricing/currency'
 import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
-import { pricingOptions } from '@/features/model-pricing/pricing'
+import {
+  applyPricingDraft,
+  pricingOptions,
+} from '@/features/model-pricing/pricing'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
@@ -367,6 +370,38 @@ it('shows and removes a single provider override while retaining the per-call de
     price: '0.25',
     pluginBillingExpr: {},
   })
+})
+
+it('clears the last plugin override without persisting the editor’s suggested default expression', async () => {
+  const expression = 'tier("base",u("seconds") * 2)'
+  const { ref } = renderEditor(
+    { name: 'standalone', pluginBillingExpr: { alpha: expression } },
+    [
+      {
+        plugin_key: 'alpha',
+        plugin_name: 'Alpha',
+        usage_schema: { seconds: { type: 'number', unit: 'second' } },
+        configured: expression,
+        effective: expression,
+        compatible: true,
+      },
+    ]
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('tab', { name: 'Alpha' }))
+  await user.click(
+    screen.getByRole('switch', { name: 'Set separately for this provider' })
+  )
+  const draft = await ref.current?.commitDraft()
+  expect(draft).toMatchObject({ pluginOnly: true, pluginBillingExpr: {} })
+  const initial = pricingOptions({
+    PluginBillingExpr: JSON.stringify({ 'alpha::standalone': expression }),
+  })
+  if (!draft) throw new Error('Expected a plugin pricing draft')
+  const saved = applyPricingDraft(initial, draft)
+  expect(JSON.parse(saved['billing_setting.billing_mode'])).toEqual({})
+  expect(JSON.parse(saved['billing_setting.billing_expr'])).toEqual({})
+  expect(JSON.parse(saved['billing_setting.plugin_billing_expr'])).toEqual({})
 })
 
 it('clears dirty state after restoring an override in a different key order', async () => {

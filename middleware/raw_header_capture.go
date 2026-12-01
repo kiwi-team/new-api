@@ -7,7 +7,38 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/gin-gonic/gin"
 )
+
+// Prefer the wire spelling of header names when a capture listener is available.
+func snapshotLogHeaders(c *gin.Context) {
+	headers := make(map[string]string)
+	if pairs, _ := ExtractRawHeaders(c.Request); pairs != nil {
+		for _, p := range pairs {
+			if previous, ok := headers[p.Name]; ok {
+				headers[p.Name] = previous + ", " + p.Value
+			} else {
+				headers[p.Name] = p.Value
+			}
+		}
+	} else {
+		for name, values := range c.Request.Header {
+			headers[name] = strings.Join(values, ", ")
+		}
+	}
+	common.OptionMapRWMutex.RLock()
+	redact := common.OptionMap["LogHeaderRedactEnabled"] != "false"
+	common.OptionMapRWMutex.RUnlock()
+	if redact {
+		common.RedactLogHeaders(headers)
+	}
+	if data, err := common.Marshal(headers); err == nil {
+		common.SetContextKey(c, constant.ContextKeyHeader, string(data))
+	}
+}
 
 // 每个连接最多缓存这么多字节用于 raw header 解析；超过则停止 tee（不会拒绝读取）。
 // 选 64KB：远大于 Go 默认 1MB 的 MaxHeaderBytes 在实际生产中的合理用量（典型 < 8KB），

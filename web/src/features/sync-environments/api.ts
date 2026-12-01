@@ -59,7 +59,9 @@ export async function deleteSyncEnvironment(id: number): Promise<ApiResponse> {
 }
 
 /** Verifies the stored credentials against the remote deployment. */
-export async function testSyncEnvironment(id: number): Promise<ApiResponse> {
+export async function testSyncEnvironment(
+  id: number
+): Promise<ApiResponse<{ pricing_issue?: string }>> {
   const res = await api.post(`/api/sync/environments/${id}/test`)
   return res.data
 }

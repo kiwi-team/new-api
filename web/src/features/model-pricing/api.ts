@@ -23,6 +23,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query'
 import { t } from 'i18next'
+import { toast } from 'sonner'
 
 import { pluginExpressionsEqual } from '@/features/pricing/lib/plugin-pricing'
 import type {
@@ -34,6 +35,7 @@ import { ROLE } from '@/lib/roles'
 import { createServerError } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
+import type { PublicationOptions } from './price-publication'
 import {
   PRICING_KEYS,
   pricingValuesByModel,
@@ -73,6 +75,7 @@ export type ModelPricingEntry = ModelPricingDescription & {
 }
 
 export type ModelPricingConfig = {
+  supports_price_publication?: boolean
   entries: ModelPricingEntry[]
   options: PricingOptions
   empty_version: string
@@ -81,6 +84,8 @@ export type ModelPricingChange = {
   model_name: string
   expected_version: string
   pricing: PricingValues
+  local_only?: boolean
+  operation?: 'delete' | 'migrate'
   reset?: boolean
 }
 
@@ -154,22 +159,41 @@ export async function invalidateModelPricing(client: QueryClient) {
     client.invalidateQueries({ queryKey: ['model-pricing-preview'] }),
     client.invalidateQueries({ queryKey: ['system-options'] }),
     client.invalidateQueries({ queryKey: ['pricing'] }),
+    client.invalidateQueries({ queryKey: ['pricing-center', 'options'] }),
     client.invalidateQueries({ queryKey: ['models'] }),
   ])
 }
 
-export async function saveModelPricing(changes: ModelPricingChange[]) {
+export function saveModelPricing(changes: ModelPricingChange[]) {
+  return submitModelPricing(changes)
+}
+export async function submitModelPricing(
+  changes: ModelPricingChange[],
+  publish?: PublicationOptions
+) {
   if (!changes.length) return
-  const res = await api.patch('/api/option/model_pricing', { changes })
+  const res = await api.patch('/api/option/model_pricing', {
+    changes,
+    ...(publish && { publish }),
+  })
   if (!res.data.success) {
     throw createServerError(res.data, t('Failed to save model pricing'))
   }
+  if (res.data.data?.refresh_pending) toast.info(t('Price refresh pending'))
+  return res.data.data?.publication_id as number | undefined
 }
 
 export function useSaveModelPricing() {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: saveModelPricing,
+    mutationFn: (
+      input:
+        | ModelPricingChange[]
+        | { changes: ModelPricingChange[]; publish: PublicationOptions }
+    ) =>
+      Array.isArray(input)
+        ? saveModelPricing(input)
+        : submitModelPricing(input.changes, input.publish),
     onSuccess: () => invalidateModelPricing(client),
   })
 }
@@ -204,7 +228,11 @@ export function buildPricingChanges(
         Object.assign(pricing, { [key]: newValues[key] })
       }
     }
-    if (newValues['billing_setting.billing_mode'] === 'tiered_expr') {
+    if (
+      newValues['billing_setting.billing_mode'] === 'tiered_expr' &&
+      (dirty.includes('billing_setting.billing_expr') ||
+        dirty.includes('billing_setting.billing_mode'))
+    ) {
       pricing['billing_setting.billing_mode'] = 'tiered_expr'
       pricing['billing_setting.billing_expr'] =
         newValues['billing_setting.billing_expr']

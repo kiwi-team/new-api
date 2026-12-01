@@ -64,6 +64,7 @@ services:
       SESSION_COOKIE_TRUSTED_URL: https://${DOMAIN:?Set DOMAIN in .env}
       TRUSTED_PROXIES: ${CADDY_IP:-172.30.70.2}
       ERROR_LOG_ENABLED: "true"
+      SAVE_REQUEST_HEADERS: "${SAVE_REQUEST_HEADERS:-true}"
       BATCH_UPDATE_ENABLED: "true"
       STREAMING_TIMEOUT: "300"
     volumes:

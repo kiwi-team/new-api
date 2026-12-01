@@ -110,6 +110,7 @@ type ModelRatioVisualEditorProps = {
   candidateModelsLoading?: boolean
   filterMode?: 'all' | 'unset'
   onChange: (field: string, value: string) => void
+  onRemovePrice?: (name: string) => void
   onSave: () => void | Promise<void>
   isSaving: boolean
   /** Whether the open editor holds edits not yet committed to the draft. */
@@ -155,6 +156,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     filterMode = 'all',
     onChange,
     onSave,
+    onRemovePrice,
     isSaving,
     onEditorDirtyChange,
   },
@@ -175,7 +177,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const [sorting, setSorting] = useState<SortingState>([])
   const [columnFiltersOverride, setColumnFiltersOverride] =
     useState<ColumnFiltersState | null>(null)
-  const [globalFilter, setGlobalFilter] = useState('')
+  const initialModel = useRef(
+    new URLSearchParams(window.location.search).get('model')
+  )
+  const [globalFilter, setGlobalFilter] = useState(initialModel.current ?? '')
   const [toolbarVersion, setToolbarVersion] = useState(0)
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
   const editorPanelRef = useRef<ModelPricingEditorPanelHandle>(null)
@@ -438,6 +443,15 @@ const ModelRatioVisualEditorComponent = forwardRef<
     [isMobile]
   )
 
+  useEffect(() => {
+    if (filterMode !== 'all' || !initialModel.current) return
+    const row = models.find((item) => item.name === initialModel.current)
+    if (row) {
+      initialModel.current = null
+      handleEdit(row)
+    }
+  }, [models, filterMode, handleEdit])
+
   const closeEditor = useCallback(() => {
     setEditData(null)
     setEditorOpen(false)
@@ -473,6 +487,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
 
   const handleDelete = useCallback(
     (name: string) => {
+      onRemovePrice?.(name)
       const priceMap = safeJsonParse<Record<string, number>>(modelPrice, {
         fallback: {},
         silent: true,
@@ -562,6 +577,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     },
     [
       closeEditor,
+      onRemovePrice,
       modelPrice,
       modelRatio,
       cacheRatio,
@@ -1014,6 +1030,7 @@ export const ModelRatioVisualEditor = memo(
       prevProps.filterMode === nextProps.filterMode &&
       prevProps.onChange === nextProps.onChange &&
       prevProps.onSave === nextProps.onSave &&
+      prevProps.onRemovePrice === nextProps.onRemovePrice &&
       prevProps.isSaving === nextProps.isSaving &&
       prevProps.onEditorDirtyChange === nextProps.onEditorDirtyChange
     )

@@ -274,6 +274,13 @@ export function applyPricingDraft(
   names: string[] = [data.name]
 ): PricingOptions {
   const values = pricingFromDraft(data)
+  if (data.pluginOnly && names.length === 1 && names[0] === data.name) {
+    const key = 'billing_setting.plugin_billing_expr'
+    return {
+      ...options,
+      [key]: applyPricingValues(options, values, names)[key],
+    }
+  }
   if (names.length === 1 && names[0] === data.name) {
     return applyPricingValues(options, values, names)
   }

@@ -272,7 +272,7 @@ func TestErrorLogUpstreamRequestIDDatabaseMatrix(t *testing.T) {
 func TestRequestErrorLoggingDatabase(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	require.NoError(t, i18n.Init())
-	db, dialect := openTaskDialectDatabase(t, &model.ErrorLog{}, &model.Token{})
+	db, dialect := openTaskDialectDatabase(t, &model.ErrorLog{}, &model.Token{}, &model.User{}, &model.Log{})
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
 	previousSave, previousRedis := common.SaveErrorLog, common.RedisEnabled
@@ -419,6 +419,46 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("request header recording", func(t *testing.T) {
+		previousHeaders, previousConsume, previousExport := common.SaveRequestHeaders, common.LogConsumeEnabled, common.DataExportEnabled
+		common.LogConsumeEnabled, common.DataExportEnabled = true, false
+		t.Cleanup(func() {
+			common.SaveRequestHeaders, common.LogConsumeEnabled, common.DataExportEnabled = previousHeaders, previousConsume, previousExport
+		})
+		user := model.User{Username: "header-test", Status: common.UserStatusEnabled}
+		require.NoError(t, db.Create(&user).Error)
+		token := model.Token{UserId: user.Id, Key: "testheaderkey1234", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+		require.NoError(t, db.Create(&token).Error)
+		engine := gin.New()
+		engine.POST("/v1/messages", middleware.TokenAuth(), func(c *gin.Context) {
+			model.RecordConsumeLog(c, c.GetInt("id"), model.RecordConsumeLogParams{})
+			service.RecordRequestError(c, types.NewOpenAIError(errors.New("upstream failure"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway))
+			c.Status(http.StatusBadGateway)
+		})
+		for _, enabled := range []bool{true, false} {
+			common.SaveRequestHeaders = enabled
+			request := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			request.Header.Set("X-Api-Key", token.Key)
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, request)
+			require.Equal(t, http.StatusBadGateway, response.Code)
+
+			var consume model.Log
+			var failure model.ErrorLog
+			require.NoError(t, db.Where("user_id = ?", user.Id).Last(&consume).Error)
+			require.NoError(t, db.Where("user_id = ?", user.Id).Last(&failure).Error)
+			if enabled {
+				require.NotNil(t, consume.Header)
+				require.NotNil(t, failure.Header)
+				assert.JSONEq(t, `{"X-Api-Key":"testheaderkey1234"}`, string(*consume.Header))
+				assert.JSONEq(t, `{"X-Api-Key":"***1234"}`, string(*failure.Header))
+			} else {
+				assert.Nil(t, consume.Header)
+				assert.Nil(t, failure.Header)
+			}
+		}
+	})
 
 	t.Run("credential exclusions and operational failures", func(t *testing.T) {
 		for index, tc := range []struct {

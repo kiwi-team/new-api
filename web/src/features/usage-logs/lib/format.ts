@@ -502,6 +502,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.reset_passkey': 'Reset the user passkey',
   'user.oauth_unbind': 'Removed an OAuth binding for the user',
   // System settings
+  'option.create': 'Created system setting {{key}}',
+  'option.delete': 'Deleted system setting {{key}}',
   'option.update': 'Updated system setting {{key}}',
   'option.passkey_domains':
     'Updated Passkey domains: removed {{domains}}; affected {{known}}; unknown {{unknown}}',

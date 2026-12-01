@@ -44,6 +44,13 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // Casbin-guarded routes declare themselves through
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
+	"GET /api/sync/pricing/capabilities":           accessTokenScopeRule("option:write"),
+	"POST /api/sync/pricing/apply":                 accessTokenScopeRule("option:write"),
+	"GET /api/sync/pricing-targets":                accessTokenScopeRule("option:read"),
+	"GET /api/sync/price-publications":             accessTokenScopeRule("option:read"),
+	"GET /api/sync/price-publications/:id":         accessTokenScopeRule("option:read"),
+	"POST /api/sync/price-publications":            accessTokenScopeRule("option:write"),
+	"POST /api/sync/price-publications/:id/retry":  accessTokenScopeRule("option:write"),
 	"GET /api/alerts/settings":                     accessTokenSessionRule,
 	"PUT /api/alerts/settings":                     accessTokenSessionRule,
 	"GET /api/alerts/history":                      accessTokenSessionRule,
@@ -306,6 +313,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/subscription/admin/user_subscriptions/:id":          accessTokenScopeRule("billing:write"),
 
 	// router/api-router.go: /api/option
+	"POST /api/option/records/search":                            accessTokenSessionRule,
+	"POST /api/option/records":                                   accessTokenSessionRule,
+	"PUT /api/option/records":                                    accessTokenSessionRule,
+	"DELETE /api/option/records":                                 accessTokenSessionRule,
 	"GET /api/option/":                                           accessTokenScopeRule("option:read"),
 	"GET /api/option/request_policy":                             accessTokenScopeRule("option:read"),
 	"PATCH /api/option/request_policy":                           accessTokenScopeRule("option:write"),

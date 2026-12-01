@@ -838,6 +838,11 @@ const DefaultImageRatio = 1.0
 func GetImageRatio(name string) (float64, bool) {
 	name = FormatMatchingModelName(name)
 	ratio, ok := imageRatioMap.Get(name)
+	return ResolveImageRatio(name, ratio, ok)
+}
+
+// ResolveImageRatio applies the relay fallback to a value from a pricing snapshot.
+func ResolveImageRatio(name string, ratio float64, ok bool) (float64, bool) {
 	if !ok && isGPTImage25Model(name) {
 		return gptImage25ImageInputRatio, true
 	}

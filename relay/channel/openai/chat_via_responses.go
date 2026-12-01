@@ -168,7 +168,7 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 }
 
 func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayInfo, response *dto.OpenAIResponsesResponse) (any, *dto.Usage, error) {
-	if info.ChannelMeta == nil || !info.UseDeepSeekReplyID {
+	if info.ChannelMeta == nil || info.ReplyIDFormat == "" {
 		response.ID = helper.GetResponseID(c)
 	}
 
@@ -197,7 +197,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	defer service.CloseResponseBodyGracefully(resp)
 
 	responseId := helper.GetResponseID(c)
-	if info.ChannelMeta != nil && info.UseDeepSeekReplyID {
+	if info.ChannelMeta != nil && info.ReplyIDFormat != "" {
 		// Let the converter pick up the upstream response.created ID.
 		responseId = ""
 	}

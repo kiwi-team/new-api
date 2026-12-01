@@ -435,6 +435,7 @@ func migrateDB() error {
 		&DebugRequestLog{},
 		// Sync module tables
 		&SyncEnvironment{},
+		&PricingPublication{}, &PricingDelivery{}, &PricingReceipt{},
 		&SyncLog{},
 		&SubscriptionOrder{},
 		&UserSubscription{},

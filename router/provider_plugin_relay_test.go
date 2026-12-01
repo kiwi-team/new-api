@@ -294,30 +294,46 @@ func relayStreamPayloads(body string) []gjson.Result {
 }
 
 func TestDeepSeekReplyIDs(t *testing.T) {
+	testModelReplyIDs(t, "deepseek-chat", "deepseek-ai/DeepSeek-V3.1", constant.ChannelTypeDeepSeek,
+		"43183a33-1db3-4903-af75-dadafb9bc0da", `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+}
+
+func TestKimiReplyIDs(t *testing.T) {
+	// The gateway fixture accepts the test model without configured pricing.
+	previous := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = previous })
+
+	testModelReplyIDs(t, "kimi-k3", "moonshotai/Kimi-K2.5", constant.ChannelTypeMoonshot,
+		"chatcmpl-01a22a5e35fa7383b5d6d163", `^chatcmpl-[0-9a-f]{24}$`)
+}
+
+func testModelReplyIDs(t *testing.T, modelName, namespaced string, channelType int, official, idPattern string) {
+	t.Helper()
 	const (
-		official = "43183a33-1db3-4903-af75-dadafb9bc0da"
 		ark      = "021795800581442e03bf1c12cf4dc17045e694cc9a76bef8e1bfd"
-		deepseek = "deepseek-chat"
 		chat     = "/v1/chat/completions"
 		messages = "/v1/messages"
 		toolID   = "call_keep_original"
-		uuidV4   = `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`
 	)
 	h := newRelayHarness(t)
+	request := strings.Replace(relayTestBody, relayTestModel, modelName, 1)
+	streamRequest := strings.Replace(request, `"max_tokens"`, `"stream":true,"max_tokens"`, 1)
 	chatWithTool := strings.Replace(chatReply, `"content":"hi"`, `"content":null,"tool_calls":[{"id":"`+toolID+`","type":"function","function":{"name":"lookup","arguments":"{}"}}]`, 1)
-	message := `{"type":"message","id":"` + ark + `","role":"assistant","model":"deepseek-chat","content":[{"type":"thinking","thinking":"think","signature":"signed-block"},{"type":"tool_use","id":"` + toolID + `","name":"lookup","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":4}}`
+	message := `{"type":"message","id":"` + ark + `","role":"assistant","model":"` + modelName + `","content":[{"type":"thinking","thinking":"think","signature":"signed-block"},{"type":"tool_use","id":"` + toolID + `","name":"lookup","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":4}}`
 
 	for _, tc := range []struct {
 		name, endpoint, model, mapping, upstream, wantID, toolPath string
 		channel                                                    int
 	}{
-		{"official UUID", chat, deepseek, "", strings.Replace(chatReply, "chatcmpl-1", official, 1), official, "", constant.ChannelTypeDeepSeek},
-		{"Ark endpoint", chat, deepseek, `{"deepseek-chat":"ep-123"}`, strings.Replace(chatWithTool, "chatcmpl-1", ark, 1), "", "choices.0.message.tool_calls.0.id", constant.ChannelTypeVolcEngine},
-		{"missing ID", chat, deepseek, "", strings.Replace(chatReply, `"id":"chatcmpl-1",`, "", 1), "", "", constant.ChannelTypeOpenAI},
-		{"messages alias chain", messages, relayTestModel, `{"gpt-4o-mini":"deepseek-ai/DeepSeek-V3.1","deepseek-ai/DeepSeek-V3.1":"ep-123"}`, message, "", "content.1.id", constant.ChannelTypeVolcEngine},
-		{"converted messages", messages, deepseek, "", strings.Replace(chatWithTool, "chatcmpl-1", official, 1), official, "content.0.id", constant.ChannelTypeOpenAI},
+		{"official ID", chat, modelName, "", strings.Replace(chatReply, "chatcmpl-1", official, 1), official, "", channelType},
+		{"Ark endpoint", chat, modelName, fmt.Sprintf(`{%q:"ep-123"}`, modelName), strings.Replace(chatWithTool, "chatcmpl-1", ark, 1), "", "choices.0.message.tool_calls.0.id", constant.ChannelTypeVolcEngine},
+		{"invalid hex suffix", chat, modelName, "", strings.Replace(chatReply, "chatcmpl-1", "chatcmpl-01a22a5e35fa7383b5d6d16z", 1), "", "", constant.ChannelTypeOpenAI},
+		{"missing ID", chat, modelName, "", strings.Replace(chatReply, `"id":"chatcmpl-1",`, "", 1), "", "", constant.ChannelTypeOpenAI},
+		{"messages alias chain", messages, relayTestModel, fmt.Sprintf(`{%q:%q,%q:"ep-123"}`, relayTestModel, namespaced, namespaced), message, "", "content.1.id", constant.ChannelTypeVolcEngine},
+		{"converted messages", messages, modelName, "", strings.Replace(chatWithTool, "chatcmpl-1", official, 1), official, "content.0.id", constant.ChannelTypeOpenAI},
 		{"unrelated model", chat, relayTestModel, "", chatReply, "chatcmpl-1", "", constant.ChannelTypeVolcEngine},
-		{"other endpoint", "/v1/responses", deepseek, "", `{"id":"resp_vendor","object":"response","model":"deepseek-chat","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}`, "resp_vendor", "", constant.ChannelTypeOpenAI},
+		{"other endpoint", "/v1/responses", modelName, "", `{"id":"resp_vendor","object":"response","model":"` + modelName + `","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}`, "resp_vendor", "", constant.ChannelTypeOpenAI},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			channel := h.newChannel(tc.channel, "sk-test")
@@ -329,13 +345,13 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 			}
 			body := strings.Replace(relayTestBody, relayTestModel, tc.model, 1)
 			if tc.endpoint == "/v1/responses" {
-				body = `{"model":"deepseek-chat","input":"hello"}`
+				body = `{"model":"` + modelName + `","input":"hello"}`
 			}
 			outcome := h.post(t, tc.endpoint, body)
 			require.Equal(t, http.StatusOK, outcome.status, outcome.body)
 			id := gjson.Get(outcome.body, "id").String()
 			if tc.wantID == "" {
-				assert.Regexp(t, uuidV4, id)
+				assert.Regexp(t, idPattern, id)
 			} else {
 				assert.Equal(t, tc.wantID, id)
 			}
@@ -358,9 +374,9 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 		})
 	}
 
-	t.Run("chat stream uses one UUID including generated usage", func(t *testing.T) {
+	t.Run("chat stream uses one ID including generated usage", func(t *testing.T) {
 		channel := h.newChannel(constant.ChannelTypeVolcEngine, "sk-test")
-		channel.Models = deepseek
+		channel.Models = modelName
 		h.install(t, channel)
 		raw := "data: " + `{"id":"` + ark + `","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"` + toolID + `","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n" +
 			"data: " + `{"id":"other","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n"
@@ -368,12 +384,12 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, raw)
 		}
-		outcome := h.post(t, chat, `{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`)
+		outcome := h.post(t, chat, strings.Replace(streamRequest, `"stream":true`, `"stream":true,"stream_options":{"include_usage":true}`, 1))
 		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
 		chunks := relayStreamPayloads(outcome.body)
 		require.Len(t, chunks, 3, outcome.body)
 		id := chunks[0].Get("id").Str
-		assert.Regexp(t, uuidV4, id)
+		assert.Regexp(t, idPattern, id)
 		for _, chunk := range chunks[1:] {
 			assert.Equal(t, id, chunk.Get("id").Str)
 		}
@@ -384,10 +400,10 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 
 	t.Run("messages stream rewrites only message_start", func(t *testing.T) {
 		channel := h.newChannel(constant.ChannelTypeVolcEngine, "sk-test")
-		channel.Models = deepseek
+		channel.Models = modelName
 		h.install(t, channel)
 		events := []string{
-			`{"type":"message_start","message":{"type":"message","id":"` + ark + `","role":"assistant","model":"deepseek-chat","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}`,
+			`{"type":"message_start","message":{"type":"message","id":"` + ark + `","role":"assistant","model":"` + modelName + `","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}`,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"` + toolID + `","name":"lookup","input":{}}}`,
 			`{"type":"content_block_stop","index":0}`,
 			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}`,
@@ -399,11 +415,11 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", gjson.Get(event, "type").Str, event)
 			}
 		}
-		outcome := h.post(t, messages, `{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}],"max_tokens":32,"stream":true}`)
+		outcome := h.post(t, messages, streamRequest)
 		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
 		received := relayStreamPayloads(outcome.body)
 		require.Len(t, received, len(events))
-		assert.Regexp(t, uuidV4, received[0].Get("message.id").Str)
+		assert.Regexp(t, idPattern, received[0].Get("message.id").Str)
 		assert.Equal(t, toolID, received[1].Get("content_block.id").Str)
 		for i, event := range received {
 			assert.Equal(t, gjson.Get(events[i], "type").Str, event.Get("type").Str)
@@ -414,20 +430,20 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 		}
 	})
 
-	t.Run("Responses upstream preserves its UUID in chat", func(t *testing.T) {
+	t.Run("Responses upstream preserves its ID in chat", func(t *testing.T) {
 		settings := model_setting.GetGlobalSettings()
 		prev := settings.ChatCompletionsToResponsesPolicy
 		t.Cleanup(func() { settings.ChatCompletionsToResponsesPolicy = prev })
-		settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{Enabled: true, AllChannels: true, ModelPatterns: []string{"^deepseek-chat$"}}
+		settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{Enabled: true, AllChannels: true, ModelPatterns: []string{"^" + regexp.QuoteMeta(modelName) + "$"}}
 		channel := h.newChannel(constant.ChannelTypeOpenAI, "sk-test")
-		channel.Models = deepseek
+		channel.Models = modelName
 		h.install(t, channel)
-		reply := `{"id":"` + official + `","object":"response","model":"deepseek-chat","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}`
+		reply := `{"id":"` + official + `","object":"response","model":"` + modelName + `","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}`
 		h.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
 			if gjson.Get(request.Body, "stream").Bool() {
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\ndata: [DONE]\n\n",
-					`{"type":"response.created","response":{"id":"`+official+`","model":"deepseek-chat"}}`,
+					`{"type":"response.created","response":{"id":"`+official+`","model":"`+modelName+`"}}`,
 					`{"type":"response.output_text.delta","delta":"hi"}`,
 					`{"type":"response.completed","response":`+reply+`}`)
 				return
@@ -435,11 +451,10 @@ func TestDeepSeekReplyIDs(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, reply)
 		}
-		body := strings.Replace(relayTestBody, relayTestModel, deepseek, 1)
-		outcome := h.post(t, chat, body)
+		outcome := h.post(t, chat, request)
 		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
 		assert.Equal(t, official, gjson.Get(outcome.body, "id").Str)
-		outcome = h.post(t, chat, strings.Replace(body, `"max_tokens"`, `"stream":true,"max_tokens"`, 1))
+		outcome = h.post(t, chat, streamRequest)
 		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
 		chunks := relayStreamPayloads(outcome.body)
 		require.NotEmpty(t, chunks)

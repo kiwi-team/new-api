@@ -22,7 +22,7 @@ import (
 func DecisionsHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	info.InitChannelMeta(c)
 	switch info.ChannelType {
-	case constant.ChannelTypeOpenAI, constant.ChannelTypeOpenRouter, constant.ChannelTypeNewAPI:
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeAzure, constant.ChannelTypeOpenRouter, constant.ChannelTypeNewAPI:
 	default:
 		return types.NewError(errors.New("channel does not support /v1/decisions"), types.ErrorCodeInvalidApiType)
 	}
@@ -61,6 +61,10 @@ func DecisionsHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIE
 		converted, err := openrouter.ConvertDecisionsRequest(c, request)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		if info.UpstreamModelName != converted.Model {
+			info.UpstreamModelName = converted.Model
+			info.IsModelMapped = info.OriginModelName != converted.Model
 		}
 		jsonData, err = common.Marshal(converted)
 		if err != nil {

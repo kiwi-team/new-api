@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -118,7 +119,7 @@ func TestDecisionsValidationAndUnsupportedOpenRouterFields(t *testing.T) {
 		{"null input", func(r *dto.DecisionsRequest) { r.Input = []byte(`null`) }},
 		{"object input", func(r *dto.DecisionsRequest) { r.Input = []byte(`{}`) }},
 		{"missing questions", func(r *dto.DecisionsRequest) { r.Questions = nil }},
-		{"too many questions", func(r *dto.DecisionsRequest) { r.Questions = make([]dto.DecisionQuestion, 201) }},
+		{"too many questions", func(r *dto.DecisionsRequest) { r.Questions = slices.Repeat(r.Questions[:1], 401) }},
 		{"missing instructions", func(r *dto.DecisionsRequest) { r.Questions[0].Instructions = nil }},
 		{"unknown question type", func(r *dto.DecisionsRequest) { r.Questions[0].Type = "noul" }},
 		{"too few choices", func(r *dto.DecisionsRequest) {
@@ -139,7 +140,7 @@ func TestDecisionsValidationAndUnsupportedOpenRouterFields(t *testing.T) {
 		}},
 		{"missing level label", func(r *dto.DecisionsRequest) {
 			r.Questions[0].Type = "score"
-			r.Questions[0].Levels = []dto.DecisionLevel{{}}
+			r.Questions[0].Levels = []dto.DecisionLevel{{Label: common.GetPointer("low")}, {}}
 		}},
 		{"too many images", func(r *dto.DecisionsRequest) {
 			r.Input = []byte(`[{"role":"user","content":[` + strings.Repeat(`{"type":"input_image","image_url":"data:image/png;base64,aA=="},`, 128) + `{"type":"input_image","image_url":"data:image/png;base64,aA=="}]}]`)
@@ -172,6 +173,144 @@ func TestDecisionsValidationAndUnsupportedOpenRouterFields(t *testing.T) {
 	base.PromptCacheOptions = []byte(`{"mode":"explicit"}`)
 	_, err = openrouter.ConvertDecisionsRequest(ctx, &base)
 	assert.ErrorContains(t, err, "prompt_cache_options")
+}
+
+func TestDecisionsMultimodalInstructionsAndJSONEvidence(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/decisions", nil)
+	defer service.CleanupFileSources(ctx)
+	// An object inside input_json is evidence even if it resembles a media part.
+	const evidence = `{"id":9007199254740993,"type":"input_image","image_url":"not a URL"}`
+	const image = `{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8=","detail":"low"}`
+	var request dto.DecisionsRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"model":"gpt-6-luna","input":[{"role":"user","content":[{"type":"input_json","data":`+evidence+`}]}],"questions":[{"type":"predicate","instructions":[{"type":"input_text","text":"Compare"},{"type":"input_json","data":[`+evidence+`]},`+image+`]}]}`, &request))
+	before, err := common.Marshal(request)
+	require.NoError(t, err)
+	require.NoError(t, helper.ValidateDecisionsRequest(&request))
+	meta := request.GetTokenCountMeta()
+	require.Len(t, meta.Files, 1)
+	assert.Contains(t, meta.CombineText, "9007199254740993")
+	assert.Contains(t, meta.CombineText, "not a URL")
+	assert.NotContains(t, meta.CombineText, "aGVsbG8=")
+
+	_, err = openrouter.ConvertDecisionsRequest(ctx, &request)
+	require.ErrorContains(t, err, "questions[0].instructions")
+	after, err := common.Marshal(request)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+
+	request.Model = "typesafe/jev-1.14"
+	converted, err := openrouter.ConvertDecisionsRequest(ctx, &request)
+	require.NoError(t, err)
+	assert.Equal(t, request.Model, converted.Model)
+	var state []string
+	require.NoError(t, common.Unmarshal(converted.State, &state))
+	assert.Equal(t, []string{evidence}, state)
+	var question struct {
+		Instructions []common.RawMessage `json:"instructions"`
+	}
+	require.NoError(t, common.Unmarshal(converted.Questions["0"], &question))
+	require.Len(t, question.Instructions, 3)
+	assert.JSONEq(t, `"Compare"`, string(question.Instructions[0]))
+	var jsonText string
+	require.NoError(t, common.Unmarshal(question.Instructions[1], &jsonText))
+	assert.Equal(t, "["+evidence+"]", jsonText)
+	assert.JSONEq(t, `{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8=","detail":"low"}}`, string(question.Instructions[2]))
+
+}
+
+func TestDecisionsRequestLimits(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	const image = `{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}`
+
+	var base dto.DecisionsRequest
+	require.NoError(t, common.UnmarshalJsonStr(decisionsRequestJSON, &base))
+	for _, count := range []int{200, 201, 400} {
+		base.Questions = slices.Repeat(base.Questions[:1], count)
+		require.NoError(t, helper.ValidateDecisionsRequest(&base))
+		converted, err := openrouter.ConvertDecisionsRequest(ctx, &base)
+		if count > 200 {
+			require.ErrorContains(t, err, "200 questions")
+		} else {
+			require.NoError(t, err)
+			assert.Len(t, converted.Questions, count)
+			assert.Equal(t, "openai/gpt-6-luna-decisions", converted.Model)
+		}
+	}
+	base.Questions = base.Questions[:1]
+	for _, count := range []int{1, 2, 10, 11} {
+		base.Questions[0].Type = "score"
+		base.Questions[0].Levels = slices.Repeat([]dto.DecisionLevel{{Label: common.GetPointer("level")}}, count)
+		err := helper.ValidateDecisionsRequest(&base)
+		if count == 1 || count == 11 {
+			require.ErrorContains(t, err, "between 2 and 10")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+
+	base.Questions[0] = dto.DecisionQuestion{Type: "predicate", Instructions: []byte(`[` + image + `]`)}
+	images := strings.Join(slices.Repeat([]string{image}, 127), ",")
+	base.Input = []byte(`[{"role":"user","content":[` + images + `]}]`)
+	require.NoError(t, helper.ValidateDecisionsRequest(&base))
+	base.Input = []byte(`[{"role":"user","content":[` + images + "," + image + `]}]`)
+	require.ErrorContains(t, helper.ValidateDecisionsRequest(&base), "128 images")
+
+	base.Input = []byte(`""`)
+	for _, bad := range []string{
+		`null`, `42`, `{}`, `[]`, `[{"type":"input_text"}]`,
+		`[{"type":"output_text","text":"x"}]`,
+		`[{"type":"input_text","text":"x","prompt_cache_breakpoint":{"mode":"explicit"}}]`,
+		`[{"type":"input_image","image_url":"local.png"}]`,
+		`[{"type":"input_image","image_url":"https://example.com/x","detail":"bad"}]`,
+		`[{"type":"input_json","data":[1]}]`,
+		`[{"type":"input_json","data":{` + strings.Repeat(`"x":{`, 32) + `"v":0` + strings.Repeat("}", 33) + `}]`,
+		`[{"type":"input_json","data":{"items":[` + strings.Repeat("0,", 9998) + `0]}}]`,
+		`[{"type":"input_json","data":{"v":"` + strings.Repeat("a", 256<<10) + `"}}]`,
+	} {
+		base.Questions[0].Instructions = []byte(bad)
+		require.Error(t, helper.ValidateDecisionsRequest(&base))
+	}
+}
+
+func TestDecisionsConversationAndCacheParameters(t *testing.T) {
+	var request dto.DecisionsRequest
+	require.NoError(t, common.UnmarshalJsonStr(decisionsRequestJSON, &request))
+	request.Input = []byte(`[
+		{"role":"system","content":[{"type":"input_text","text":"Classify"}]},
+		{"role":"assistant","phase":"commentary","content":[{"type":"output_text","text":""},{"type":"refusal","refusal":"Declined"}]},
+		{"type":"custom_tool_call","name":"inspect","call_id":"c","input":"","namespace":"tools","status":"completed"},
+		{"type":"custom_tool_call_output","call_id":"c","output":[{"type":"input_image","image_url":"https://example.com/tool.png","detail":"original","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+	]`)
+	request.PromptCacheKey = common.GetPointer(strings.Repeat("组", 64))
+	request.SafetyIdentifier = common.GetPointer(strings.Repeat("人", 128))
+	request.PromptCacheOptions = []byte(`{"mode":"explicit","ttl":"30m"}`)
+	require.NoError(t, helper.ValidateDecisionsRequest(&request))
+	meta := request.GetTokenCountMeta()
+	require.Len(t, meta.Files, 1)
+	assert.Equal(t, "original", meta.Files[0].Detail)
+
+	for _, tc := range []struct{ old, replacement string }{
+		{`"call_id":"c","output"`, `"call_id":"other","output"`},
+		{`"type":"custom_tool_call_output"`, `"type":"function_call_output"`},
+		{`"role":"system"`, `"role":"unknown"`},
+		{`"type":"output_text"`, `"type":"input_text"`},
+		{`"type":"input_image"`, `"type":"input_json"`},
+	} {
+		invalid := request
+		invalid.Input = []byte(strings.Replace(string(request.Input), tc.old, tc.replacement, 1))
+		require.Error(t, helper.ValidateDecisionsRequest(&invalid), tc.replacement)
+	}
+	for _, opts := range []string{`[]`, `{"ttl":"1h"}`, `{"mode":"off"}`} {
+		request.PromptCacheOptions = []byte(opts)
+		require.ErrorContains(t, helper.ValidateDecisionsRequest(&request), "prompt_cache_options")
+	}
+	request.PromptCacheOptions = nil
+	request.SafetyIdentifier = common.GetPointer(*request.SafetyIdentifier + "人")
+	require.ErrorContains(t, helper.ValidateDecisionsRequest(&request), "safety_identifier")
+	request.SafetyIdentifier = nil
+	request.PromptCacheKey = common.GetPointer(*request.PromptCacheKey + "组")
+	require.ErrorContains(t, helper.ValidateDecisionsRequest(&request), "prompt_cache_key")
 }
 
 func TestDecisionsUsageSafety(t *testing.T) {
@@ -211,6 +350,7 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 			}{
 				{"openrouter", constant.ChannelTypeOpenRouter, `{"model":"openai/gpt-6-luna-decisions","answers":{"0":{"type":"noul","noul":0.95}},"usage":{"input_tokens":1000,"output_tokens":0,"cost":0.0001}}`, 200, 50},
 				{"native cache", constant.ChannelTypeOpenAI, `{"model":"gpt-6-luna","answers":[{"type":"predicate","name":null,"probability":0.95}],"usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000,"input_tokens_details":{"cached_tokens":200,"cache_write_tokens":100},"output_tokens_details":{"reasoning_tokens":0}}}`, 200, 35},
+				{"azure", constant.ChannelTypeAzure, `{"model":"gpt-6-luna","answers":[{"type":"predicate","name":null,"probability":0.95}],"usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000}}`, 200, 50},
 				{"free cache", constant.ChannelTypeOpenRouter, `{"answers":{"0":{"type":"noul","noul":0}},"usage":{"input_tokens":1000,"output_tokens":0,"input_tokens_details":{"cached_tokens":1000}}}`, 200, 0},
 				{"missing usage", constant.ChannelTypeOpenRouter, `{"answers":{"0":{"type":"noul","noul":0.5}}}`, 200, -1},
 				{"negative usage", constant.ChannelTypeOpenRouter, `{"answers":{"0":{"type":"noul","noul":0.5}},"usage":{"input_tokens":-1,"output_tokens":0}}`, 200, -1},
@@ -225,12 +365,18 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 						t.Setenv("SAVE_REQUEST_RESPONSE", "false")
 					}
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						expectedPath := "/v1/decisions"
-						if tc.channel == constant.ChannelTypeOpenRouter {
-							expectedPath = "/api/alpha/decisions"
+						assert.Equal(t, http.MethodPost, r.Method)
+						if tc.channel == constant.ChannelTypeAzure {
+							assert.Equal(t, "/openai/v1/decisions", r.URL.RequestURI())
+							assert.Equal(t, "upstream-key", r.Header.Get("api-key"))
+						} else {
+							expectedPath := "/v1/decisions"
+							if tc.channel == constant.ChannelTypeOpenRouter {
+								expectedPath = "/api/alpha/decisions"
+							}
+							assert.Equal(t, expectedPath, r.URL.Path)
+							assert.Equal(t, "Bearer upstream-key", r.Header.Get("Authorization"))
 						}
-						assert.Equal(t, expectedPath, r.URL.Path)
-						assert.Equal(t, "Bearer upstream-key", r.Header.Get("Authorization"))
 						body, err := io.ReadAll(r.Body)
 						assert.NoError(t, err)
 						captured <- body
@@ -252,14 +398,21 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 					require.NoError(t, database.Create(&channel).Error)
 					recorder := httptest.NewRecorder()
 					ctx, _ := gin.CreateTestContext(recorder)
-					requestJSON := decisionsRequestJSON
-					if tc.channel == constant.ChannelTypeOpenAI {
-						requestJSON = `{"model":"gpt-6-luna","input":[{"role":"developer","content":"Classify the tool output"},{"type":"function_call","name":"inspect","call_id":"c1","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"A broken screen","prompt_cache_breakpoint":{"mode":"explicit"}}]}],"questions":[{"type":"predicate","instructions":"Is it damaged?"}],"safety_identifier":"","prompt_cache_key":"","prompt_cache_options":{"mode":"explicit","ttl":"30m"}}`
+					requestJSON := `{"model":"gpt-6-luna","input":[{"role":"user","content":[{"type":"input_json","data":{"ticket":9007199254740993}}]}],"questions":[{"type":"predicate","instructions":[{"type":"input_text","text":"Is it damaged?"}]}]}`
+					switch tc.channel {
+					case constant.ChannelTypeOpenAI:
+						requestJSON = `{"model":"gpt-6-luna","input":[{"role":"developer","content":"Classify the tool output"},{"type":"function_call","name":"inspect","call_id":"c1","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"A broken screen","prompt_cache_breakpoint":{"mode":"explicit"}}]}],"questions":[{"type":"predicate","instructions":[{"type":"input_image","image_url":"https://example.com/ref.png","detail":"original"},{"type":"input_json","data":{"ticket":9007199254740993}}]}],"safety_identifier":"","prompt_cache_key":"","prompt_cache_options":{"mode":"explicit","ttl":"30m"}}`
+					case constant.ChannelTypeAzure:
+						requestJSON = decisionsRequestJSON
+						ctx.Set("model_mapping", `{"gpt-6-luna":"luna-production"}`)
 					}
 					ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/decisions", strings.NewReader(requestJSON))
 					ctx.Request.Header.Set("Content-Type", "application/json")
 					baseURL := server.URL
-					if tc.channel == constant.ChannelTypeOpenRouter {
+					switch tc.channel {
+					case constant.ChannelTypeAzure:
+						baseURL += "/"
+					case constant.ChannelTypeOpenRouter:
 						baseURL += "/api/v1"
 					}
 					common.SetContextKey(ctx, constant.ContextKeyOriginalModel, "gpt-6-luna")
@@ -267,8 +420,10 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 					common.SetContextKey(ctx, constant.ContextKeyChannelBaseUrl, baseURL)
 					common.SetContextKey(ctx, constant.ContextKeyChannelKey, "upstream-key")
 					common.SetContextKey(ctx, constant.ContextKeyChannelId, channel.Id)
-					if tc.channel == constant.ChannelTypeOpenRouter {
-						ctx.Set("model_mapping", `{"gpt-6-luna":"openai/gpt-6-luna-decisions"}`)
+					upstreamModel := "openai/gpt-6-luna-decisions"
+					if tc.name == "retry" {
+						ctx.Set("model_mapping", `{"gpt-6-luna":"typesafe/jev-1.14"}`)
+						upstreamModel = "typesafe/jev-1.14"
 					}
 					request, err := helper.GetAndValidateRequest(ctx, types.RelayFormatOpenAIDecisions)
 					require.NoError(t, err)
@@ -288,6 +443,7 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, 9900, reserved)
 					apiErr := DecisionsHelper(ctx, info)
+					require.Len(t, captured, 1, "expected an upstream Decisions request, relay returned %v", apiErr)
 					capturedBody := <-captured
 					if tc.name == "retry" {
 						require.NotNil(t, apiErr)
@@ -320,9 +476,13 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 					require.Len(t, result.Answers, 1)
 					assert.Equal(t, "predicate", result.Answers[0].Type)
 					if tc.channel == constant.ChannelTypeOpenRouter {
-						assert.Contains(t, string(capturedBody), `"model":"openai/gpt-6-luna-decisions"`)
+						assert.JSONEq(t, `{"model":"`+upstreamModel+`","state":["{\"ticket\":9007199254740993}"],"questions":{"0":{"type":"noul","instructions":["Is it damaged?"]}}}`, string(capturedBody))
 					} else {
-						assert.JSONEq(t, requestJSON, string(capturedBody))
+						expectedBody := requestJSON
+						if tc.channel == constant.ChannelTypeAzure {
+							expectedBody = strings.Replace(requestJSON, `"gpt-6-luna"`, `"luna-production"`, 1)
+						}
+						assert.JSONEq(t, expectedBody, string(capturedBody))
 						assert.Equal(t, tc.response, recorder.Body.String())
 					}
 					var stored model.Log

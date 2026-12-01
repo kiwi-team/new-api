@@ -44,8 +44,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
 	}
-	if info.UseDeepSeekReplyID {
-		restoreWriter := normalizeDeepSeekReply(c)
+	if info.ReplyIDFormat != "" {
+		restoreWriter := normalizeModelReply(c, info.ReplyIDFormat)
 		defer restoreWriter()
 	}
 

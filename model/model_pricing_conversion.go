@@ -2,9 +2,12 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -407,4 +410,77 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	}
 	preview.Expression = expression
 	return preview, nil
+}
+
+func formatExprNumber(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+func LegacyTierExpression(modelName string, tiers []ratio_setting.PriceTier, effective PricingValues) (string, error) {
+	if len(tiers) == 0 {
+		return "", fmt.Errorf("model %s has no legacy tiered pricing", modelName)
+	}
+	tiers = append([]ratio_setting.PriceTier(nil), tiers...)
+	sort.Slice(tiers, func(i, j int) bool { return tiers[i].MaxTokens < tiers[j].MaxTokens })
+	cacheRatio, ok := effective["CacheRatio"].(float64)
+	if !ok {
+		cacheRatio, _ = ratio_setting.ResolveCacheRatio(modelName, 0, false)
+	}
+	cacheWriteRatio, ok := effective["CreateCacheRatio"].(float64)
+	if !ok {
+		cacheWriteRatio = ratio_setting.DefaultCreateCacheRatio
+	}
+	imageRatio, ok := effective["ImageRatio"].(float64)
+	if !ok {
+		imageRatio, _ = ratio_setting.ResolveImageRatio(modelName, 0, false)
+	}
+	audioRatio, ok := effective["AudioRatio"].(float64)
+	if !ok {
+		audioRatio = 1
+	}
+	audioCompletionRatio, ok := effective["AudioCompletionRatio"].(float64)
+	if !ok {
+		audioCompletionRatio = 1
+	}
+	parts := make([]string, 0, len(tiers))
+	for index, tier := range tiers {
+		cachedPrice := tier.CachedInputPrice
+		if cachedPrice == 0 {
+			cachedPrice = tier.InputPrice * cacheRatio
+		}
+		cacheWritePrice := tier.CacheWritePrice
+		if cacheWritePrice == 0 {
+			cacheWritePrice = tier.InputPrice * cacheWriteRatio
+		}
+		terms := []string{
+			"p * " + formatExprNumber(tier.InputPrice),
+			"c * " + formatExprNumber(tier.OutputPrice),
+		}
+		for _, item := range []struct {
+			name  string
+			price float64
+		}{
+			{"cr", cachedPrice},
+			{"cc", cacheWritePrice},
+			{"cc1h", cacheWritePrice * 1.6},
+			{"img", tier.InputPrice * imageRatio},
+			{"ai", tier.InputPrice * audioRatio},
+			{"ao", tier.OutputPrice * audioCompletionRatio},
+		} {
+			if item.price != 0 {
+				terms = append(terms, item.name+" * "+formatExprNumber(item.price))
+			}
+		}
+		body := fmt.Sprintf("tier(\"legacy_%d\", %s)", index+1, strings.Join(terms, " + "))
+		if index < len(tiers)-1 {
+			parts = append(parts, fmt.Sprintf("len <= %d ? %s : ", tier.MaxTokens, body))
+		} else {
+			parts = append(parts, body)
+		}
+	}
+	expr := strings.Join(parts, "")
+	if err := billing_setting.SmokeTestExpr(expr); err != nil {
+		return "", err
+	}
+	return expr, nil
 }

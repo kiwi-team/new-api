@@ -10,42 +10,44 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 // Normalize the client protocol after the channel has converted its response.
 // Each channel attempt owns its writer, including when attempts race.
-func normalizeDeepSeekReply(c *gin.Context) func() {
-	w := &deepSeekReplyWriter{
+func normalizeModelReply(c *gin.Context, format relaycommon.ReplyIDFormat) func() {
+	w := &modelReplyWriter{
 		ResponseWriter: c.Writer,
 		ctx:            c,
+		format:         format,
 		messages:       c.Request.URL.Path == "/v1/messages",
 	}
 	c.Writer = w
 	return func() {
 		if len(w.partialLine) != 0 {
 			if err := w.writeLine(w.partialLine); err != nil {
-				logger.LogError(c, common.LogText("failed to write final DeepSeek response line: %s", err))
+				logger.LogError(c, common.LogText("failed to write final %s response line: %s", format, err))
 			}
 		}
 		c.Writer = w.ResponseWriter
 	}
 }
 
-type deepSeekReplyWriter struct {
+type modelReplyWriter struct {
 	gin.ResponseWriter
 	ctx         *gin.Context
+	format      relaycommon.ReplyIDFormat
 	messages    bool
 	id          string
 	partialLine []byte
 }
 
-func (w *deepSeekReplyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *modelReplyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *deepSeekReplyWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
+func (w *modelReplyWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
 
-func (w *deepSeekReplyWriter) Write(p []byte) (int, error) {
+func (w *modelReplyWriter) Write(p []byte) (int, error) {
 	if w.Status() >= http.StatusBadRequest {
 		return w.ResponseWriter.Write(p)
 	}
@@ -86,7 +88,7 @@ func (w *deepSeekReplyWriter) Write(p []byte) (int, error) {
 	return size, nil
 }
 
-func (w *deepSeekReplyWriter) writeLine(line []byte) error {
+func (w *modelReplyWriter) writeLine(line []byte) error {
 	payload, ok := bytes.CutPrefix(line, []byte("data:"))
 	if !ok {
 		return w.writeBytes(line)
@@ -105,7 +107,7 @@ func (w *deepSeekReplyWriter) writeLine(line []byte) error {
 	return w.writeBytes(bytes.Replace(line, data, rewritten, 1))
 }
 
-func (w *deepSeekReplyWriter) writeBytes(p []byte) error {
+func (w *modelReplyWriter) writeBytes(p []byte) error {
 	n, err := w.ResponseWriter.Write(p)
 	if err == nil && n != len(p) {
 		return io.ErrShortWrite
@@ -113,7 +115,7 @@ func (w *deepSeekReplyWriter) writeBytes(p []byte) error {
 	return err
 }
 
-func (w *deepSeekReplyWriter) rewriteID(data []byte, stream bool) ([]byte, error) {
+func (w *modelReplyWriter) rewriteID(data []byte, stream bool) ([]byte, error) {
 	path := "id"
 	if w.messages {
 		switch ojson.GetBytesNoCopy(data, "type").Str {
@@ -140,13 +142,9 @@ func (w *deepSeekReplyWriter) rewriteID(data []byte, stream bool) ([]byte, error
 	}
 	original := ojson.GetBytesNoCopy(data, path).Str
 	if w.id == "" {
-		if parsed, err := uuid.Parse(original); len(original) == 36 && err == nil {
-			w.id = parsed.String()
-		} else {
-			w.id = uuid.NewString()
-		}
+		w.id = w.format.Normalize(original)
 		if original != w.id {
-			logger.LogInfo(w.ctx, common.LogText("normalized DeepSeek response ID from %.128q to %s", original, w.id))
+			logger.LogInfo(w.ctx, common.LogText("normalized %s response ID from %.128q to %s", w.format, original, w.id))
 		}
 	}
 	if original == w.id {

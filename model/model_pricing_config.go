@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -26,10 +27,13 @@ import (
 type PricingValues map[string]any
 
 type ModelPricingChange struct {
-	ModelName       string        `json:"model_name"`
-	ExpectedVersion string        `json:"expected_version"`
-	Pricing         PricingValues `json:"pricing"`
-	Reset           bool          `json:"reset,omitempty"`
+	LocalOnly        bool          `json:"local_only,omitempty"`
+	ClearLegacyTiers bool          `json:"-"`
+	ModelName        string        `json:"model_name"`
+	ExpectedVersion  string        `json:"expected_version"`
+	Pricing          PricingValues `json:"pricing"`
+	Operation        string        `json:"operation,omitempty"`
+	Reset            bool          `json:"reset,omitempty"`
 }
 
 type ModelPricingEntry struct {
@@ -57,9 +61,10 @@ type ModelPricingPluginVariant struct {
 }
 
 type ModelPricingSnapshot struct {
-	Entries      []ModelPricingEntry `json:"entries"`
-	Options      map[string]string   `json:"options"`
-	EmptyVersion string              `json:"empty_version"`
+	SupportsPricePublication bool                `json:"supports_price_publication"`
+	Entries                  []ModelPricingEntry `json:"entries"`
+	Options                  map[string]string   `json:"options"`
+	EmptyVersion             string              `json:"empty_version"`
 }
 
 var ErrModelPricingConflict = errors.New("model pricing changed; reload before saving")
@@ -70,6 +75,18 @@ var modelPricingOptionKeys = []string{
 	"AudioCompletionRatio", "AudioRatio", "CacheRatio", "CompletionRatio",
 	"CreateCacheRatio", "ImageRatio", "ModelPrice", "ModelRatio",
 	"billing_setting.billing_expr", "billing_setting.billing_mode", billing_setting.PluginBillingExprOption,
+}
+
+// Auxiliary option maps participate in the same lock as model prices. Their
+// entries are not editable expression fields.
+var pricingStorageKeys = append(slices.Clone(modelPricingOptionKeys), "TieredPrice", "ModelPriceUpdateTime")
+
+func storedPricing(values map[string]map[string]any, name string) PricingValues {
+	price := modelPricingValues(values, name)
+	if tiers, ok := values["TieredPrice"][name]; ok {
+		price["TieredPrice"] = tiers
+	}
+	return price
 }
 
 var modelPricingMutationMu sync.Mutex
@@ -85,7 +102,7 @@ func ModelPricingVersion(values PricingValues) string {
 
 func defaultPricingMaps() map[string]map[string]any {
 	result := make(map[string]map[string]any, len(modelPricingOptionKeys))
-	for _, key := range modelPricingOptionKeys {
+	for _, key := range pricingStorageKeys {
 		result[key] = make(map[string]any)
 	}
 	for key, values := range ratio_setting.GetDefaultPricingMaps() {
@@ -98,7 +115,7 @@ func defaultPricingMaps() map[string]map[string]any {
 
 func readModelPricingMaps(db *gorm.DB) (map[string]map[string]any, map[string]bool, []string, error) {
 	var rows []Option
-	if err := db.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Find(&rows).Error; err != nil {
+	if err := db.Where(commonKeyCol+" IN ?", pricingStorageKeys).Find(&rows).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	values := defaultPricingMaps()
@@ -174,7 +191,7 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	result := modelPricingValues(values, name)
 	// Legacy wildcard aliases are resolved by the same normalization as relay.
 	alias := ratio_setting.FormatMatchingModelName(name)
-	for _, key := range []string{"ModelPrice", "ModelRatio", "CompletionRatio", "AudioRatio", "AudioCompletionRatio"} {
+	for _, key := range []string{"ModelPrice", "ModelRatio", "CompletionRatio", "AudioRatio", "AudioCompletionRatio", "ImageRatio", "CacheRatio"} {
 		delete(result, key)
 		if value, exists := values[key][alias]; exists {
 			result[key] = value
@@ -210,15 +227,14 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 		configuredCompletion = &ratio
 	}
 	result["CompletionRatio"] = ratio_setting.ResolveCompletionRatio(name, configuredCompletion).Ratio
-	for key, fallback := range map[string]float64{
-		"CacheRatio":       ratio_setting.DefaultCacheRatio,
-		"CreateCacheRatio": ratio_setting.DefaultCreateCacheRatio,
-		"ImageRatio":       ratio_setting.DefaultImageRatio,
-	} {
-		if _, exists := result[key]; !exists {
-			result[key] = fallback
-		}
+	cache, ok := result["CacheRatio"].(float64)
+	result["CacheRatio"], _ = ratio_setting.ResolveCacheRatio(alias, cache, ok)
+	image, ok := result["ImageRatio"].(float64)
+	result["ImageRatio"], _ = ratio_setting.ResolveImageRatio(alias, image, ok)
+	if _, ok := result["CreateCacheRatio"]; !ok {
+		result["CreateCacheRatio"] = ratio_setting.DefaultCreateCacheRatio
 	}
+
 	return result
 }
 
@@ -248,6 +264,9 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 	if len(names) == 0 {
 		nameSet := make(map[string]bool)
 		for key, entries := range values {
+			if key == "ModelPriceUpdateTime" {
+				continue
+			}
 			for name := range entries {
 				if _, builtin := builtins[name]; builtin && !storedOptions[key] {
 					continue
@@ -275,11 +294,11 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		}
 	}
 	sort.Strings(names)
-	result := &ModelPricingSnapshot{Entries: make([]ModelPricingEntry, 0, len(names)), Options: make(map[string]string), EmptyVersion: ModelPricingVersion(PricingValues{})}
+	result := &ModelPricingSnapshot{SupportsPricePublication: true, Entries: make([]ModelPricingEntry, 0, len(names)), Options: make(map[string]string), EmptyVersion: ModelPricingVersion(PricingValues{})}
 	generation := jsplugin.DefaultRegistry.Generation()
 	for _, name := range names {
 		configured := modelPricingValues(values, name)
-		entry := ModelPricingEntry{ModelName: name, Version: ModelPricingVersion(configured), Configured: configured,
+		entry := ModelPricingEntry{ModelName: name, Version: ModelPricingVersion(storedPricing(values, name)), Configured: configured,
 			ModelPricingDescription: ModelPricingDescription{Effective: effectiveModelPricing(values, name)}}
 		entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
 		entry.BillingDetails = ResolveLegacyBillingDetails(name, entry.Effective, configured)
@@ -638,37 +657,8 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 }
 
 func UpdateModelPricing(changes []ModelPricingChange) error {
-	if len(changes) == 0 {
-		return errors.New("select model pricing changes before saving")
-	}
-	seen := make(map[string]bool)
-	for _, change := range changes {
-		if seen[change.ModelName] {
-			return errors.New("duplicate model pricing change")
-		}
-		seen[change.ModelName] = true
-		if change.ExpectedVersion == "" {
-			return ErrModelPricingConflict
-		}
-	}
-	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		defaults := defaultPricingMaps()
-		for _, change := range changes {
-			previous := modelPricingValues(values, change.ModelName)
-			if ModelPricingVersion(previous) != change.ExpectedVersion {
-				return fmt.Errorf("%w: %s", ErrModelPricingConflict, change.ModelName)
-			}
-			pricing := change.Pricing
-			if change.Reset {
-				pricing = modelPricingValues(defaults, change.ModelName)
-			}
-			if err := validateModelPricing(change.ModelName, pricing, previous); err != nil {
-				return err
-			}
-			replaceModelPricing(values, change.ModelName, pricing)
-		}
-		return nil
-	})
+	_, err := SavePricingChanges(0, changes, nil, false)
+	return err
 }
 
 // UpdateModelPricingOptions keeps legacy single-option callers on the same
@@ -678,7 +668,7 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 		previous := maps.Clone(values)
 		names := make(map[string]bool)
 		for key, raw := range updates {
-			if !IsModelPricingOption(key) {
+			if !slices.Contains(pricingStorageKeys, key) {
 				return fmt.Errorf("unsupported pricing field: %s", key)
 			}
 			var entries map[string]any
@@ -687,6 +677,17 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 			}
 			if entries == nil {
 				return fmt.Errorf("%s must be a JSON object", key)
+			}
+			if key == "TieredPrice" {
+				var tiers map[string][]ratio_setting.PriceTier
+				if err := common.UnmarshalJsonStr(raw, &tiers); err != nil {
+					return err
+				}
+				for _, price := range tiers {
+					if err := ratio_setting.ValidateTieredPriceConfig(price); err != nil {
+						return err
+					}
+				}
 			}
 			for _, entriesForKey := range []map[string]any{values[key], entries} {
 				for name := range entriesForKey {
@@ -712,10 +713,37 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 }
 
 func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) error) error {
+	return mutatePricingOptions(false, mutate)
+}
+
+func mutatePricingOptions(durable bool, mutate func(*gorm.DB, map[string]map[string]any) error) error {
 	modelPricingMutationMu.Lock()
 	defer modelPricingMutationMu.Unlock()
 	var committed map[string]map[string]any
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	write := func(tx *gorm.DB) error {
+		// Acquire the same first row on every writer, including the first
+		// mutation on a fresh database. Only read prices after taking the lock.
+		defaults := defaultPricingMaps()
+		first := pricingStorageKeys[0]
+		var gate Option
+		// Old installations can have an options table without a primary key.
+		// Avoid creating another copy of the lock row on every update there.
+		result := tx.Select(commonKeyCol).Where(commonKeyCol+" = ?", first).Limit(1).Find(&gate)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			raw, err := common.Marshal(defaults[first])
+			if err != nil {
+				return err
+			}
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: first, Value: string(raw)}).Error; err != nil {
+				return err
+			}
+		}
+		if err := lockForUpdate(tx).Where(commonKeyCol+" = ?", first).First(&gate).Error; err != nil {
+			return err
+		}
 		values, existing, duplicated, err := readModelPricingMaps(lockForUpdate(tx))
 		if err != nil {
 			return err
@@ -723,43 +751,56 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 		if len(duplicated) > 0 {
 			common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(duplicated, ", ")))
 		}
-		defaults := defaultPricingMaps()
-		for _, key := range modelPricingOptionKeys {
-			if existing[key] {
-				continue
-			}
-			encoded, err := common.Marshal(defaults[key])
-			if err != nil {
-				return err
-			}
-			row := Option{Key: key, Value: string(encoded)}
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-				return err
-			}
-		}
 		if err := mutate(tx, values); err != nil {
+			if errors.Is(err, errReloadCommittedPricing) {
+				committed = values
+			}
 			return err
 		}
-		for _, key := range modelPricingOptionKeys {
+		for _, key := range pricingStorageKeys {
 			encoded, err := common.Marshal(values[key])
 			if err != nil {
 				return err
+			}
+			if !existing[key] {
+				if err := tx.Create(&Option{Key: key, Value: string(encoded)}).Error; err != nil {
+					return err
+				}
+				continue
 			}
 			if err := tx.Model(&Option{}).Where(commonKeyCol+" = ?", key).Update("value", string(encoded)).Error; err != nil {
 				return err
 			}
 		}
 		committed = values
+		if durable {
+			return bumpSyncTopic(tx, SyncTopicOptions)
+		}
 		return nil
-	})
-	if err != nil {
+	}
+	var err error
+	for attempt := range 4 {
+		err = DB.Transaction(write)
+		// A custom SQLite DSN can use deferred transactions. Retry only a
+		// rolled-back busy/locked transaction, including SQLITE_BUSY_SNAPSHOT.
+		var sqliteError interface{ Code() int }
+		if !errors.As(err, &sqliteError) || (sqliteError.Code()&255 != 5 && sqliteError.Code()&255 != 6) {
+			break
+		}
+		if attempt < 3 {
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+		}
+	}
+	if err != nil && !errors.Is(err, errReloadCommittedPricing) {
 		return err
 	}
-	BumpSyncTopic(SyncTopicOptions)
-	for _, key := range modelPricingOptionKeys {
+	if !durable {
+		BumpSyncTopic(SyncTopicOptions)
+	}
+	for _, key := range pricingStorageKeys {
 		encoded, _ := common.Marshal(committed[key])
 		if err := updateOptionMap(key, string(encoded)); err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrPricingRefresh, err)
 		}
 	}
 	RefreshPricing()

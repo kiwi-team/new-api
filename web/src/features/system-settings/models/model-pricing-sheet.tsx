@@ -688,8 +688,19 @@ export const ModelPricingEditorPanel = forwardRef<
 
   const buildSubmitData = useCallback(
     (values: ModelPricingFormValues) => {
+      const pluginsChanged = !pluginExpressionsEqual(
+        pluginExpressions,
+        editData?.pluginBillingExpr
+      )
+      const pluginOnly =
+        (pluginsChanged || editData?.pluginOnly) &&
+        pricingMode === initialPricingMode &&
+        billingExpr === initialBillingExpr &&
+        requestRuleExpr === (editData?.requestRuleExpr ?? '') &&
+        Object.keys(form.formState.dirtyFields).every((key) => key === 'name')
       const data: ModelRatioData = {
         name: values.name.trim(),
+        ...(pluginOnly ? { pluginOnly: true } : {}),
         ...(editData?.pluginBillingExpr ||
         pluginVariants?.length ||
         Object.keys(pluginExpressions).length
@@ -714,6 +725,10 @@ export const ModelPricingEditorPanel = forwardRef<
       return data
     },
     [
+      form,
+      initialPricingMode,
+      initialBillingExpr,
+      billingExpr,
       pricingMode,
       requestRuleExpr,
       resolvedBillingExpr,

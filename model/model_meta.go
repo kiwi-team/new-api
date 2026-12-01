@@ -362,10 +362,10 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			if err := deleteRecords(tx); err != nil {
 				return err
 			}
-			for _, entries := range values {
-				for name := range names {
-					delete(entries, name)
-				}
+			for name := range names {
+				replaceModelPricing(values, name, nil)
+				delete(values["TieredPrice"], name)
+				delete(values[priceTimestamp], name)
 			}
 			return nil
 		})

@@ -96,7 +96,7 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   return result
 }
 
-function sidebarForRole(role: RoleValue | null) {
+function sidebarForRole(role: RoleValue | null, path = '/') {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -104,7 +104,7 @@ function sidebarForRole(role: RoleValue | null) {
   client.setQueryData(['user-menu'], { topbar_mode: 'normal', pages: [] })
   const router = createRouter({
     routeTree: createRootRoute(),
-    history: createMemoryHistory({ initialEntries: ['/'] }),
+    history: createMemoryHistory({ initialEntries: [path] }),
   })
   useAuthStore
     .getState()
@@ -120,6 +120,20 @@ function sidebarForRole(role: RoleValue | null) {
   }
   return renderHook(() => useSidebarView(), { wrapper: Wrapper })
 }
+
+it.each([ROLE.SUPER_ADMIN, ROLE.ADMIN, ROLE.USER, null])(
+  'shows configuration management on the operations sidebar only for root (role %s)',
+  (role) => {
+    const path = '/system-settings/operations/options'
+    const { result } = sidebarForRole(role, path)
+    const entries = result.current.navGroups
+      .flatMap((group) => group.items)
+      .flatMap((item) => item.items ?? [])
+    expect(entries.some((item) => item.url === path)).toBe(
+      role === ROLE.SUPER_ADMIN
+    )
+  }
+)
 
 describe('alert center sidebar visibility', () => {
   it.each([

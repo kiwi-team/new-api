@@ -141,7 +141,10 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	}
 	switch info.ChannelType {
 	case constant.ChannelTypeAzure:
-		if info.RelayMode == relayconstant.RelayModeLive {
+		switch info.RelayMode {
+		case relayconstant.RelayModeDecisions:
+			return strings.TrimSuffix(info.ChannelBaseUrl, "/") + "/openai/v1/decisions", nil
+		case relayconstant.RelayModeLive:
 			return strings.TrimSuffix(info.ChannelBaseUrl, "/") + "/openai/v1/live/sessions", nil
 		}
 		apiVersion := info.ApiVersion

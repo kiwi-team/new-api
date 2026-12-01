@@ -215,10 +215,13 @@ func saveRequestError(c *gin.Context, apiErr types.OpenAIError, channelID int, c
 			}
 		}
 	}
-	headers := make(map[string]string)
-	_ = common.UnmarshalJsonStr(common.GetContextKeyString(c, constant.ContextKeyHeader), &headers)
-	common.RedactLogHeaders(headers)
-	header, _ := common.Marshal(headers)
+	var header []byte
+	if common.SaveRequestHeaders {
+		headers := make(map[string]string)
+		_ = common.UnmarshalJsonStr(common.GetContextKeyString(c, constant.ContextKeyHeader), &headers)
+		common.RedactLogHeaders(headers)
+		header, _ = common.Marshal(headers)
+	}
 	var timing *model.LogJSON
 	if snapshot := common.TimingSnapshot(c.Request.Context(), "error_log"); snapshot != nil {
 		snapshot["error_channel_id"] = channelID

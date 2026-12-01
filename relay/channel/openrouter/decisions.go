@@ -12,86 +12,63 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // ConvertDecisionsRequest bridges the OpenAI array schema to OpenRouter's
 // named System One questions. Index keys preserve duplicate/absent names and
 // typed choice values (false and "false" are distinct OpenAI choices).
 func ConvertDecisionsRequest(c *gin.Context, request *dto.DecisionsRequest) (*dto.TypeSafeRequest, error) {
-	if request.PromptCacheKey != nil || (len(request.PromptCacheOptions) > 0 && string(request.PromptCacheOptions) != "null") {
+	if request.PromptCacheKey != nil || gjson.ParseBytes(request.PromptCacheOptions).Type != gjson.Null {
 		return nil, errors.New("OpenRouter Decisions does not support prompt_cache_key or prompt_cache_options; use a native OpenAI channel")
 	}
-	var input any
-	if err := common.Unmarshal(request.Input, &input); err != nil {
-		return nil, err
+	model := request.Model
+	if model == "gpt-6-luna" {
+		model = "openai/gpt-6-luna-decisions"
 	}
-	state := input
-	if messages, ok := input.([]any); ok {
-		parts := make([]any, 0)
-		for _, message := range messages {
-			item, ok := message.(map[string]any)
-			if !ok || item["role"] != "user" || (item["type"] != nil && item["type"] != "message") || item["phase"] != nil {
-				return nil, errors.New("OpenRouter Decisions supports only user messages; use a native OpenAI channel for roles or tool history")
+	luna := model == "openai/gpt-6-luna-decisions"
+	if luna && len(request.Questions) > 200 {
+		return nil, errors.New("OpenRouter GPT-6 Luna Decisions accepts at most 200 questions; use a native OpenAI channel for up to 400")
+	}
+	input := gjson.ParseBytes(request.Input)
+	converted := &dto.TypeSafeRequest{Model: model, State: request.Input, User: request.SafetyIdentifier,
+		Questions: make(map[string]json.RawMessage, len(request.Questions))}
+	switch {
+	case input.Type == gjson.String:
+	case input.IsArray():
+		state := make([]any, 0)
+		for i, item := range input.Array() {
+			if item.Get("role").Str != "user" || (item.Get("type").Exists() && item.Get("type").Str != "message") || item.Get("phase").Type != gjson.Null {
+				return nil, fmt.Errorf("input[%d]: OpenRouter Decisions supports only user messages; use a native OpenAI channel for roles or tool history", i)
 			}
-			if text, ok := item["content"].(string); ok {
-				parts = append(parts, text)
+			content := item.Get("content")
+			if content.Type == gjson.String {
+				state = append(state, content.Str)
 				continue
 			}
-			content, ok := item["content"].([]any)
-			if !ok {
-				return nil, errors.New("message content must be text or an array of input parts")
+			parts, err := convertDecisionParts(c, content, true)
+			if err != nil {
+				return nil, fmt.Errorf("input[%d].content: %w", i, err)
 			}
-			for _, value := range content {
-				part, ok := value.(map[string]any)
-				if !ok {
-					return nil, errors.New("input parts must be objects")
-				}
-				if part["prompt_cache_breakpoint"] != nil {
-					return nil, errors.New("OpenRouter Decisions does not support prompt_cache_breakpoint; use a native OpenAI channel")
-				}
-				switch part["type"] {
-				case "input_text":
-					text, ok := part["text"].(string)
-					if !ok {
-						return nil, errors.New("input_text requires text")
-					}
-					parts = append(parts, text)
-				case "input_image":
-					url, ok := part["image_url"].(string)
-					if !ok || url == "" {
-						return nil, errors.New("input_image requires image_url")
-					}
-					detail, _ := part["detail"].(string)
-					if detail != "" && detail != "auto" && detail != "low" && detail != "high" {
-						return nil, errors.New("OpenRouter Decisions supports image detail auto, low or high")
-					}
-					data, mime, err := service.GetBase64Data(c, types.NewFileSourceFromData(url, ""), "decisions_image")
-					if err != nil {
-						return nil, fmt.Errorf("could not load Decisions image: %w", err)
-					}
-					if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
-						return nil, errors.New("OpenRouter Decisions images must be PNG, JPEG or WebP")
-					}
-					image := map[string]any{"url": "data:" + mime + ";base64," + data}
-					if detail != "" {
-						image["detail"] = detail
-					}
-					parts = append(parts, map[string]any{"type": "image_url", "image_url": image})
-				default:
-					return nil, errors.New("OpenRouter Decisions supports input_text and input_image parts")
-				}
-			}
+			state = append(state, parts...)
 		}
-		state = parts
+		encoded, err := common.Marshal(state)
+		if err != nil {
+			return nil, err
+		}
+		converted.State = encoded
+	default:
+		return nil, errors.New("input must be a string or an array")
 	}
-	stateJSON, err := common.Marshal(state)
-	if err != nil {
-		return nil, err
-	}
-	converted := &dto.TypeSafeRequest{Model: request.Model, State: stateJSON, User: request.SafetyIdentifier,
-		Questions: make(map[string]json.RawMessage, len(request.Questions))}
 	for i, question := range request.Questions {
 		value := map[string]any{"type": question.Type, "instructions": question.Instructions}
+		if content := gjson.ParseBytes(question.Instructions); content.IsArray() {
+			parts, err := convertDecisionParts(c, content, !luna)
+			if err != nil {
+				return nil, fmt.Errorf("questions[%d].instructions: %w", i, err)
+			}
+			value["instructions"] = parts
+		}
 		switch question.Type {
 		case "predicate":
 			value["type"] = "noul"
@@ -115,6 +92,62 @@ func ConvertDecisionsRequest(c *gin.Context, request *dto.DecisionsRequest) (*dt
 		converted.Questions[strconv.Itoa(i)] = encoded
 	}
 	return converted, nil
+}
+
+// OpenRouter uses an ordered array of plain strings and Chat-style image parts
+// for multimodal state or instructions. OpenAI renders input_json as text;
+// keeping it text also prevents data keys from being interpreted as media.
+func convertDecisionParts(c *gin.Context, content gjson.Result, allowImages bool) ([]any, error) {
+	if !content.IsArray() {
+		return nil, errors.New("expected an array of content parts")
+	}
+	parts := make([]any, 0)
+	for _, part := range content.Array() {
+		if part.Get("prompt_cache_breakpoint").Type != gjson.Null {
+			return nil, errors.New("OpenRouter Decisions does not support prompt_cache_breakpoint; use a native OpenAI channel")
+		}
+		switch part.Get("type").Str {
+		case "input_text":
+			text := part.Get("text")
+			if text.Type != gjson.String {
+				return nil, errors.New("input_text requires text")
+			}
+			parts = append(parts, text.Str)
+		case "input_json":
+			data := part.Get("data")
+			if !data.IsObject() && !data.IsArray() {
+				return nil, errors.New("input_json requires an object or array of objects in data")
+			}
+			parts = append(parts, data.Get("@ugly").Raw)
+		case "input_image":
+			if !allowImages {
+				return nil, errors.New("OpenRouter GPT-6 Luna Decisions accepts images only in shared input; use a native OpenAI channel for images in question instructions")
+			}
+			url := part.Get("image_url").Str
+			if url == "" {
+				return nil, errors.New("input_image requires image_url")
+			}
+			detail := part.Get("detail").Str
+			if detail != "" && detail != "auto" && detail != "low" && detail != "high" {
+				return nil, errors.New("OpenRouter Decisions supports image detail auto, low or high")
+			}
+			data, mime, err := service.GetBase64Data(c, types.NewFileSourceFromData(url, ""), "decisions_image")
+			if err != nil {
+				return nil, fmt.Errorf("could not load Decisions image: %w", err)
+			}
+			if mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" {
+				return nil, errors.New("OpenRouter Decisions images must be PNG, JPEG or WebP")
+			}
+			image := map[string]string{"url": "data:" + mime + ";base64," + data}
+			if detail != "" {
+				image["detail"] = detail
+			}
+			parts = append(parts, map[string]any{"type": "image_url", "image_url": image})
+		default:
+			return nil, errors.New("OpenRouter Decisions supports input_text, input_image and input_json parts")
+		}
+	}
+	return parts, nil
 }
 
 type decisionAnswer struct {

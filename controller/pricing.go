@@ -1,11 +1,9 @@
 package controller
 
 import (
-	"fmt"
 	"maps"
 	"math"
-	"sort"
-	"strconv"
+
 	"strings"
 	"time"
 
@@ -90,17 +88,8 @@ func ResetModelRatio(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	err = ratio_setting.UpdateModelRatioByJSONString(defaultStr)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	common.ApiSuccessT(c, "Model ratios reset", nil)
 }
-
-// modelPriceUpdateTimeOption 存储每个模型价格的最近修改时间（unix 秒）。
-// 形如 {"gpt-4o": 1783500000}，仅由价格中心的行内编辑维护，供「修改时间」列展示。
-const modelPriceUpdateTimeOption = "ModelPriceUpdateTime"
 
 // 倍率消噪的容差。
 //
@@ -137,29 +126,6 @@ func snapRatio(x float64) float64 {
 	return x
 }
 
-func getModelPriceUpdateTimes() map[string]int64 {
-	common.OptionMapRWMutex.RLock()
-	cur := common.OptionMap[modelPriceUpdateTimeOption]
-	common.OptionMapRWMutex.RUnlock()
-	tsMap := map[string]int64{}
-	if cur != "" {
-		_ = common.UnmarshalJsonStr(cur, &tsMap)
-	}
-	return tsMap
-}
-
-func marshalPricingOptions(values map[string]any) (map[string]string, error) {
-	result := make(map[string]string, len(values))
-	for key, value := range values {
-		data, err := common.Marshal(value)
-		if err != nil {
-			return nil, err
-		}
-		result[key] = string(data)
-	}
-	return result, nil
-}
-
 type updateModelPricingRequest struct {
 	ModelName        string  `json:"model_name"`
 	IsPerCall        bool    `json:"is_per_call"`        // true=按次计费
@@ -191,64 +157,34 @@ func UpdateModelPricing(c *gin.Context) {
 		return
 	}
 
-	ratioMap := ratio_setting.GetModelRatioCopy()
-	completionMap := ratio_setting.GetCompletionRatioCopy()
-	priceMap := ratio_setting.GetModelPriceCopy()
-	cacheMap := ratio_setting.GetCacheRatioCopy()
-	createCacheMap := ratio_setting.GetCreateCacheRatioCopy()
-	tieredMap := ratio_setting.GetTieredPriceCopy()
-	billingModeMap := billing_setting.GetBillingModeCopy()
-	billingExprMap := billing_setting.GetBillingExprCopy()
-
+	snapshot, err := model.GetModelPricingSnapshot([]string{req.ModelName})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	entry := snapshot.Entries[0]
+	price := maps.Clone(entry.Configured)
+	for _, key := range []string{"ModelPrice", "ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio", "billing_setting.billing_mode", "billing_setting.billing_expr"} {
+		delete(price, key)
+	}
 	if req.IsPerCall {
-		priceMap[req.ModelName] = snapRatio(req.PerCallPrice)
-		delete(ratioMap, req.ModelName)
-		delete(completionMap, req.ModelName)
-		delete(cacheMap, req.ModelName)
-		delete(createCacheMap, req.ModelName)
+		price["ModelPrice"] = snapRatio(req.PerCallPrice)
 	} else {
-		ratio := req.InputPrice / 2
+		price["ModelRatio"] = snapRatio(req.InputPrice / 2)
 		completion := 1.0
 		if req.InputPrice > 0 {
 			completion = req.OutputPrice / req.InputPrice
+			if req.CacheReadPrice > 0 {
+				price["CacheRatio"] = snapRatio(req.CacheReadPrice / req.InputPrice)
+			}
+			if req.CacheCreatePrice > 0 {
+				price["CreateCacheRatio"] = snapRatio(req.CacheCreatePrice / req.InputPrice)
+			}
 		}
-		ratioMap[req.ModelName] = snapRatio(ratio)
-		completionMap[req.ModelName] = snapRatio(completion)
-		delete(priceMap, req.ModelName)
-
-		// 缓存价格换算为倍率（相对输入价）；输入价为 0 或缓存价为 0 时不配置对应倍率
-		if req.InputPrice > 0 && req.CacheReadPrice > 0 {
-			cacheMap[req.ModelName] = snapRatio(req.CacheReadPrice / req.InputPrice)
-		} else {
-			delete(cacheMap, req.ModelName)
-		}
-		if req.InputPrice > 0 && req.CacheCreatePrice > 0 {
-			createCacheMap[req.ModelName] = snapRatio(req.CacheCreatePrice / req.InputPrice)
-		} else {
-			delete(createCacheMap, req.ModelName)
-		}
+		price["CompletionRatio"] = snapRatio(completion)
 	}
-	delete(tieredMap, req.ModelName)
-	delete(billingModeMap, req.ModelName)
-	delete(billingExprMap, req.ModelName)
-
 	now := time.Now().Unix()
-	updateTimes := getModelPriceUpdateTimes()
-	updateTimes[req.ModelName] = now
-	values, err := marshalPricingOptions(map[string]any{
-		"ModelRatio":                   ratioMap,
-		"CompletionRatio":              completionMap,
-		"ModelPrice":                   priceMap,
-		"CacheRatio":                   cacheMap,
-		"CreateCacheRatio":             createCacheMap,
-		"TieredPrice":                  tieredMap,
-		"billing_setting.billing_mode": billingModeMap,
-		"billing_setting.billing_expr": billingExprMap,
-		modelPriceUpdateTimeOption:     updateTimes,
-	})
-	if err == nil {
-		err = model.UpdateOptionsBulk(values)
-	}
+	err = model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: req.ModelName, ExpectedVersion: entry.Version, Pricing: price, ClearLegacyTiers: true}})
 	if err != nil {
 		c.JSON(200, gin.H{"success": false, "message": err.Error()})
 		return
@@ -268,37 +204,9 @@ func DeleteModelPricing(c *gin.Context) {
 		c.JSON(200, gin.H{"success": false, "message": "模型名称不能为空"})
 		return
 	}
-	ratioMap := ratio_setting.GetModelRatioCopy()
-	completionMap := ratio_setting.GetCompletionRatioCopy()
-	priceMap := ratio_setting.GetModelPriceCopy()
-	cacheMap := ratio_setting.GetCacheRatioCopy()
-	createCacheMap := ratio_setting.GetCreateCacheRatioCopy()
-	tieredMap := ratio_setting.GetTieredPriceCopy()
-	billingModeMap := billing_setting.GetBillingModeCopy()
-	billingExprMap := billing_setting.GetBillingExprCopy()
-	delete(ratioMap, modelName)
-	delete(completionMap, modelName)
-	delete(priceMap, modelName)
-	delete(cacheMap, modelName)
-	delete(createCacheMap, modelName)
-	delete(tieredMap, modelName)
-	delete(billingModeMap, modelName)
-	delete(billingExprMap, modelName)
-	updateTimes := getModelPriceUpdateTimes()
-	delete(updateTimes, modelName)
-	values, err := marshalPricingOptions(map[string]any{
-		"ModelRatio":                   ratioMap,
-		"CompletionRatio":              completionMap,
-		"ModelPrice":                   priceMap,
-		"CacheRatio":                   cacheMap,
-		"CreateCacheRatio":             createCacheMap,
-		"TieredPrice":                  tieredMap,
-		"billing_setting.billing_mode": billingModeMap,
-		"billing_setting.billing_expr": billingExprMap,
-		modelPriceUpdateTimeOption:     updateTimes,
-	})
+	snapshot, err := model.GetModelPricingSnapshot([]string{modelName})
 	if err == nil {
-		err = model.UpdateOptionsBulk(values)
+		err = model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: modelName, ExpectedVersion: snapshot.Entries[0].Version, Operation: "delete"}})
 	}
 	if err != nil {
 		c.JSON(200, gin.H{"success": false, "message": err.Error()})
@@ -308,66 +216,9 @@ func DeleteModelPricing(c *gin.Context) {
 }
 
 type migrateTieredModelPricingRequest struct {
-	ModelName string `json:"model_name"`
-}
-
-func formatExprNumber(value float64) string {
-	return strconv.FormatFloat(value, 'f', -1, 64)
-}
-
-func legacyTiersToBillingExpr(modelName string, tiers []ratio_setting.PriceTier) (string, error) {
-	if len(tiers) == 0 {
-		return "", fmt.Errorf("model %s has no legacy tiered pricing", modelName)
-	}
-	tiers = append([]ratio_setting.PriceTier(nil), tiers...)
-	sort.Slice(tiers, func(i, j int) bool { return tiers[i].MaxTokens < tiers[j].MaxTokens })
-	cacheRatio, _ := ratio_setting.GetCacheRatio(modelName)
-	cacheWriteRatio, _ := ratio_setting.GetCreateCacheRatio(modelName)
-	imageRatio, _ := ratio_setting.GetImageRatio(modelName)
-	audioRatio := ratio_setting.GetAudioRatio(modelName)
-	audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(modelName)
-
-	parts := make([]string, 0, len(tiers))
-	for index, tier := range tiers {
-		cachedPrice := tier.CachedInputPrice
-		if cachedPrice == 0 {
-			cachedPrice = tier.InputPrice * cacheRatio
-		}
-		cacheWritePrice := tier.CacheWritePrice
-		if cacheWritePrice == 0 {
-			cacheWritePrice = tier.InputPrice * cacheWriteRatio
-		}
-		terms := []string{
-			"p * " + formatExprNumber(tier.InputPrice),
-			"c * " + formatExprNumber(tier.OutputPrice),
-		}
-		for _, item := range []struct {
-			name  string
-			price float64
-		}{
-			{"cr", cachedPrice},
-			{"cc", cacheWritePrice},
-			{"cc1h", cacheWritePrice * 1.6},
-			{"img", tier.InputPrice * imageRatio},
-			{"ai", tier.InputPrice * audioRatio},
-			{"ao", tier.OutputPrice * audioCompletionRatio},
-		} {
-			if item.price != 0 {
-				terms = append(terms, item.name+" * "+formatExprNumber(item.price))
-			}
-		}
-		body := fmt.Sprintf("tier(\"legacy_%d\", %s)", index+1, strings.Join(terms, " + "))
-		if index < len(tiers)-1 {
-			parts = append(parts, fmt.Sprintf("len <= %d ? %s : ", tier.MaxTokens, body))
-		} else {
-			parts = append(parts, body)
-		}
-	}
-	expr := strings.Join(parts, "")
-	if err := billing_setting.SmokeTestExpr(expr); err != nil {
-		return "", err
-	}
-	return expr, nil
+	Publish         *model.PricePublishOptions `json:"publish"`
+	ExpectedVersion string                     `json:"expected_version"`
+	ModelName       string                     `json:"model_name"`
 }
 
 // MigrateTieredModelPricing converts one legacy TieredPrice entry into the
@@ -379,37 +230,24 @@ func MigrateTieredModelPricing(c *gin.Context) {
 		return
 	}
 	req.ModelName = strings.TrimSpace(req.ModelName)
-	tieredMap := ratio_setting.GetTieredPriceCopy()
-	tiers, ok := tieredMap[req.ModelName]
-	if req.ModelName == "" || !ok {
-		c.JSON(200, gin.H{"success": false, "message": "未找到该模型的旧阶梯价格"})
-		return
-	}
-	expr, err := legacyTiersToBillingExpr(req.ModelName, tiers)
+	snapshot, err := model.GetModelPricingSnapshot([]string{req.ModelName})
 	if err != nil {
-		c.JSON(200, gin.H{"success": false, "message": err.Error()})
+		common.ApiError(c, err)
 		return
 	}
-	billingModeMap := billing_setting.GetBillingModeCopy()
-	billingExprMap := billing_setting.GetBillingExprCopy()
-	billingModeMap[req.ModelName] = billing_setting.BillingModeTieredExpr
-	billingExprMap[req.ModelName] = expr
-	delete(tieredMap, req.ModelName)
-	updateTimes := getModelPriceUpdateTimes()
-	now := time.Now().Unix()
-	updateTimes[req.ModelName] = now
-	values, err := marshalPricingOptions(map[string]any{
-		"TieredPrice":                  tieredMap,
-		"billing_setting.billing_mode": billingModeMap,
-		"billing_setting.billing_expr": billingExprMap,
-		modelPriceUpdateTimeOption:     updateTimes,
-	})
-	if err == nil {
-		err = model.UpdateOptionsBulk(values)
+	entry := snapshot.Entries[0]
+	// Retried publications must use the original command even after migration
+	// removed the legacy tiers. Capture conversion in the locked mutation.
+	version := req.ExpectedVersion
+	if version == "" {
+		version = entry.Version
 	}
+	change := model.ModelPricingChange{ModelName: req.ModelName, ExpectedVersion: version, Operation: "migrate"}
+	id, err := model.SavePricingChanges(c.GetInt("id"), []model.ModelPricingChange{change}, req.Publish, false)
 	if err != nil {
-		c.JSON(200, gin.H{"success": false, "message": err.Error()})
+		common.ApiError(c, err)
 		return
 	}
-	c.JSON(200, gin.H{"success": true, "message": "", "data": gin.H{"billing_expr": expr, "updated_at": now}})
+	expr, _ := billing_setting.GetBillingExpr(req.ModelName)
+	common.ApiSuccess(c, gin.H{"billing_expr": expr, "updated_at": time.Now().Unix(), "publication_id": id})
 }

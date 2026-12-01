@@ -85,7 +85,11 @@ type ModelFormValues = {
 type ModelRatioFormProps = {
   form: UseFormReturn<ModelFormValues>
   savedValues: ModelFormValues
-  onSave: (values: ModelFormValues) => Promise<void>
+  publishInSave?: boolean
+  onSave: (
+    values: ModelFormValues,
+    deletedNames?: ReadonlySet<string>
+  ) => Promise<void>
   onReset: () => void
   isSaving: boolean
   isResetting: boolean
@@ -189,6 +193,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   form,
   savedValues,
   onSave,
+  publishInSave,
   onReset,
   isSaving,
   isResetting,
@@ -198,6 +203,21 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   const isUnsetVariant = variant === 'unset'
   const [editMode, setEditMode] = useState<'visual' | 'json'>('visual')
   const visualEditorRef = useRef<ModelRatioVisualEditorHandle>(null)
+  const deletedNames = useRef(new Set<string>())
+  const markDeleted = useCallback((name: string) => {
+    deletedNames.current.add(name)
+  }, [])
+  useEffect(() => {
+    deletedNames.current.clear()
+  }, [savedValues])
+  const submitDraft = useCallback(
+    (values: ModelFormValues) =>
+      onSave(
+        values,
+        deletedNames.current.size ? deletedNames.current : undefined
+      ),
+    [onSave]
+  )
   const isMobile = useMediaQuery('(max-width: 639px)')
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [editorDirty, setEditorDirty] = useState(false)
@@ -272,19 +292,30 @@ export const ModelRatioForm = memo(function ModelRatioForm({
       pricingOptions(savedValues),
       pricingOptions(form.getValues())
     )
-    if (changes.length === 0) {
-      await form.handleSubmit(onSave)()
+    if (
+      changes.length === 0 ||
+      (publishInSave &&
+        changes.some(
+          (row) =>
+            row.isDraftDeleted ||
+            row.draft?.billingMode === 'tiered_expr' ||
+            row.draft?.pluginBillingExpr ||
+            row.saved?.pluginBillingExpr
+        ))
+    ) {
+      await form.handleSubmit(submitDraft)()
       return
     }
     setConfirmOpen(true)
-  }, [editMode, form, onSave, savedValues])
+  }, [editMode, form, submitDraft, savedValues, publishInSave])
 
   const handleConfirmSave = useCallback(async () => {
-    await form.handleSubmit(onSave)()
+    await form.handleSubmit(submitDraft)()
     setConfirmOpen(false)
-  }, [form, onSave])
+  }, [form, submitDraft])
 
   const handleDiscard = useCallback(() => {
+    deletedNames.current.clear()
     visualEditorRef.current?.closeEditor()
     form.reset({
       ...savedValues,
@@ -467,6 +498,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               }
               filterMode={isUnsetVariant ? 'unset' : 'all'}
               onSave={handleSave}
+              onRemovePrice={markDeleted}
               isSaving={isSaving}
               onEditorDirtyChange={setEditorDirty}
               onChange={(field, value) => {
@@ -482,7 +514,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
             />
           </div>
         ) : (
-          <SettingsForm onSubmit={form.handleSubmit(onSave)}>
+          <SettingsForm onSubmit={form.handleSubmit(submitDraft)}>
             <div className='grid min-w-0 gap-x-5 gap-y-8 lg:grid-cols-2 2xl:grid-cols-3'>
               {modelJsonFields.map((config) => (
                 <ModelJsonTextareaField

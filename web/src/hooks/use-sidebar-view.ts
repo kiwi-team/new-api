@@ -84,7 +84,10 @@ export function useSidebarView(): ResolvedSidebarView {
 
   const view = resolveSidebarView(pathname)
 
-  if (view) {
+  if (
+    view &&
+    (view.id !== 'system-settings' || userRole === ROLE.SUPER_ADMIN)
+  ) {
     return {
       key: view.id,
       view,

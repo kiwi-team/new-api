@@ -50,6 +50,7 @@ import {
   isValidPricingCurrency,
   USD_PRICING_CURRENCY,
 } from './currency'
+import { usePricePublisher } from './price-publication'
 import { modelPricingDisplay, pricingFromDraft, pricingRow } from './pricing'
 
 export function ModelPricingPanel(props: {
@@ -63,6 +64,7 @@ export function ModelPricingPanel(props: {
   )
   const canEdit = useCanEditModelPricing()
   const query = useModelPricing([props.modelName], Boolean(props.modelName))
+  const publisher = usePricePublisher()
   const save = useSaveModelPricing()
   const [entry, setEntry] = useState<ModelPricingEntry | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
@@ -92,14 +94,48 @@ export function ModelPricingPanel(props: {
     try {
       const draft = reset ? null : await editor.current?.commitDraft()
       if (!reset && !draft) return
-      await save.mutateAsync([
+      let pricing = draft ? pricingFromDraft(draft) : {}
+      if (draft?.pluginOnly) {
+        pricing = {
+          ...entry.configured,
+          'billing_setting.plugin_billing_expr': draft.pluginBillingExpr,
+        }
+      }
+      const changes = [
         {
           model_name: entry.model_name,
           expected_version: entry.version,
-          pricing: draft ? pricingFromDraft(draft) : {},
+          pricing,
           reset,
         },
-      ])
+      ]
+      if (
+        !entry.configured['billing_setting.billing_expr'] &&
+        pricing['billing_setting.billing_expr'] ===
+          entry.effective['billing_setting.billing_expr'] &&
+        !entry.configured['billing_setting.billing_mode']
+      ) {
+        delete pricing['billing_setting.billing_mode']
+        delete pricing['billing_setting.billing_expr']
+      }
+      const publishable =
+        pricing['billing_setting.billing_mode'] === 'tiered_expr' ||
+        Object.keys(pricing['billing_setting.plugin_billing_expr'] ?? {})
+          .length > 0 ||
+        entry.configured['billing_setting.plugin_billing_expr']
+      const opts =
+        !reset && publishable && query.data?.supports_price_publication
+          ? await publisher.choose({
+              models: [entry.model_name],
+              intent: JSON.stringify(changes),
+              confirm: false,
+              deleting: false,
+            })
+          : undefined
+      if (opts === false) return
+      publisher.completed(
+        await save.mutateAsync(opts ? { changes, publish: opts } : changes)
+      )
       const refreshed = await query.refetch()
       setEntry(
         refreshed.data?.entries.find(
@@ -256,6 +292,7 @@ export function ModelPricingPanel(props: {
           </>
         }
       />
+      {publisher.dialog}
       <ConfirmDialog
         open={resetOpen}
         onOpenChange={setResetOpen}

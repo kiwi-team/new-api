@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
@@ -101,19 +102,6 @@ func UpdateSyncEnvironment(c *gin.Context) {
 
 	env.Id = id
 
-	// 如果没有传token，保留原有token
-	if env.RootToken == "" {
-		existingEnv, err := model.GetSyncEnvironmentById(id)
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": "环境不存在",
-			})
-			return
-		}
-		env.RootToken = existingEnv.RootToken
-	}
-
 	if err := env.Update(); err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -174,17 +162,10 @@ func TestSyncEnvironment(c *gin.Context) {
 		return
 	}
 
-	client := service.NewSyncClient(env)
-	if err := client.TestConnection(); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "连接失败: " + err.Error(),
-		})
+	pricingIssue, err := service.TestEnvironmentConnection(c.Request.Context(), env)
+	if err != nil {
+		common.ApiError(c, common.NewMessage(err.Error()))
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "连接成功",
-	})
+	common.ApiSuccess(c, gin.H{"pricing_issue": pricingIssue})
 }

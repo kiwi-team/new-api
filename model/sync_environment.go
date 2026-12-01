@@ -1,22 +1,29 @@
 package model
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"gorm.io/gorm"
 
 	"github.com/QuantumNous/new-api/common"
 )
 
 // SyncEnvironment 同步环境配置
 type SyncEnvironment struct {
-	Id          int    `json:"id"`
-	Name        string `json:"name" gorm:"type:varchar(128);not null"`
-	ApiUrl      string `json:"api_url" gorm:"type:varchar(512);not null"`
-	RootToken   string `json:"root_token,omitempty" gorm:"type:varchar(512);not null"`
-	NewApiUser  string `json:"new_api_user" gorm:"type:varchar(256);not null"`
-	Status      int    `json:"status" gorm:"default:1"` // 1=启用, 2=禁用
-	Remark      string `json:"remark" gorm:"type:varchar(512)"`
-	CreatedTime int64  `json:"created_time" gorm:"bigint"`
-	UpdatedTime int64  `json:"updated_time" gorm:"bigint"`
+	Id            int    `json:"id"`
+	Name          string `json:"name" gorm:"type:varchar(128);not null"`
+	ApiUrl        string `json:"api_url" gorm:"type:varchar(512);not null"`
+	RootToken     string `json:"root_token,omitempty" gorm:"type:varchar(512);not null"`
+	NewApiUser    string `json:"new_api_user" gorm:"type:varchar(256);not null"`
+	PricingSiteID string `json:"-" gorm:"size:128"`
+	Status        int    `json:"status" gorm:"default:1"` // 1=启用, 2=禁用
+	Remark        string `json:"remark" gorm:"type:varchar(512)"`
+	CreatedTime   int64  `json:"created_time" gorm:"bigint"`
+	UpdatedTime   int64  `json:"updated_time" gorm:"bigint"`
 }
 
 func (SyncEnvironment) TableName() string {
@@ -78,8 +85,23 @@ func (env *SyncEnvironment) Update() error {
 	if env.Id == 0 {
 		return errors.New("环境ID不能为空")
 	}
-	env.UpdatedTime = common.GetTimestamp()
-	return DB.Model(env).Updates(env).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var old SyncEnvironment
+		if err := lockForUpdate(tx).First(&old, env.Id).Error; err != nil {
+			return err
+		}
+		changedURL := env.ApiUrl != "" && strings.TrimRight(env.ApiUrl, "/") != strings.TrimRight(old.ApiUrl, "/")
+		if env.RootToken == "" && changedURL {
+			return errors.New("Root token is required")
+		}
+		if changedURL {
+			if err := tx.Model(&old).Update("pricing_site_id", "").Error; err != nil {
+				return err
+			}
+		}
+		env.UpdatedTime = common.GetTimestamp()
+		return tx.Model(&old).Omit("PricingSiteID").Updates(env).Error
+	})
 }
 
 // Delete 删除同步环境
@@ -93,4 +115,39 @@ func (env *SyncEnvironment) Delete() error {
 // UpdateStatus 更新环境状态
 func (env *SyncEnvironment) UpdateStatus(status int) error {
 	return DB.Model(env).Update("status", status).Error
+}
+
+// PricingTargetIssue returns a displayable reason an environment cannot be selected.
+func (env *SyncEnvironment) PricingTargetIssue() string {
+	if strings.TrimSpace(env.RootToken) == "" {
+		return "Root token is required"
+	}
+	u, err := url.Parse(env.ApiUrl)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "Target HTTPS address is not allowed"
+	}
+	return ""
+}
+
+// BindPricingSite pins the identity returned by the authenticated deployment to this environment.
+func (env *SyncEnvironment) BindPricingSite(ctx context.Context, site string) error {
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current SyncEnvironment
+		if err := lockForUpdate(tx).Select("api_url", "pricing_site_id").First(&current, env.Id).Error; err != nil {
+			return err
+		}
+		if current.ApiUrl != env.ApiUrl || current.PricingSiteID != "" && current.PricingSiteID != site {
+			return ErrPricingIdentityChanged
+		}
+		if current.PricingSiteID == site {
+			return nil
+		}
+		return tx.Model(&SyncEnvironment{}).Where("id = ?", env.Id).Update("pricing_site_id", site).Error
+	})
+}
+
+// SetSyncHeaders supplies the same registered credentials to management and pricing requests.
+func (env *SyncEnvironment) SetSyncHeaders(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+env.RootToken)
+	req.Header.Set("new-api-user", env.NewApiUser)
 }

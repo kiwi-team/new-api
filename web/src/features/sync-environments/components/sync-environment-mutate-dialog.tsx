@@ -87,13 +87,17 @@ export function SyncEnvironmentMutateDialog({
 
   const handleSubmit = async (values: FormValues) => {
     const token = values.root_token.trim()
-    if (!isEdit && !token) {
+    const address = values.api_url.trim().replace(/\/+$/, '')
+    if (
+      !token &&
+      (!currentRow || address !== currentRow.api_url.replace(/\/+$/, ''))
+    ) {
       form.setError('root_token', { message: t('Root token is required') })
       return
     }
     const payload = {
       name: values.name.trim(),
-      api_url: values.api_url.trim().replace(/\/+$/, ''),
+      api_url: address,
       ...(token ? { root_token: token } : {}),
       new_api_user: values.new_api_user.trim(),
       remark: values.remark,

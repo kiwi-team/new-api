@@ -89,7 +89,7 @@ type ChannelMeta struct {
 	ChannelOtherSettings dto.ChannelOtherSettings
 	UpstreamModelName    string
 	IsModelMapped        bool
-	UseDeepSeekReplyID   bool
+	ReplyIDFormat        ReplyIDFormat
 	SupportStreamOptions bool // 是否支持流式选项
 }
 

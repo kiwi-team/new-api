@@ -63,8 +63,8 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
 	}
-	if preview == nil && info.UseDeepSeekReplyID {
-		restoreWriter := normalizeDeepSeekReply(c)
+	if preview == nil && info.ReplyIDFormat != "" {
+		restoreWriter := normalizeModelReply(c, info.ReplyIDFormat)
 		defer restoreWriter()
 	}
 

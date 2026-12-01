@@ -30,6 +30,7 @@ import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 
 import type { ModelPricingConfig } from '../api'
 import { ModelPricingPanel } from '../model-pricing-panel'
+import { usePricePublisher } from '../price-publication'
 import { pricingOptions } from '../pricing'
 
 const originalAdapter = api.defaults.adapter
@@ -55,6 +56,7 @@ it.each([200, 400])(
       'billing_setting.billing_expr': 'tier("standard", p * 1 + c * 2)',
     }
     const snapshot: ModelPricingConfig = {
+      supports_price_publication: status === 400,
       entries: [
         {
           model_name: 'example',
@@ -70,6 +72,18 @@ it.each([200, 400])(
     const notify = vi.spyOn(toast, 'error').mockReturnValue('pricing-error')
     const requests: unknown[] = []
     const adapter: AxiosAdapter = async (config) => {
+      if (config.url === '/api/sync/pricing-targets') {
+        return {
+          data: {
+            success: true,
+            data: [{ id: 8, name: 'Shanghai', ready: true }],
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        }
+      }
       if (
         config.method === 'get' &&
         ['/api/status', '/api/pricing'].includes(config.url ?? '')
@@ -132,6 +146,12 @@ it.each([200, 400])(
     await user.type(price, '3')
     const save = screen.getByRole('button', { name: 'Save model prices' })
     await user.click(save)
+    if (status === 400) {
+      expect(
+        await screen.findByRole('checkbox', { name: 'Shanghai' })
+      ).toBeChecked()
+      await user.click(screen.getByRole('button', { name: /Save and sync/ }))
+    }
     await waitFor(() =>
       expect(notify.mock.calls.map(([text]) => text)).toEqual([message])
     )
@@ -139,6 +159,12 @@ it.each([200, 400])(
     expect(price).toHaveValue('3')
     await waitFor(() => expect(save).toBeEnabled())
     await user.click(save)
+    if (status === 400) {
+      expect(
+        await screen.findByRole('checkbox', { name: 'Shanghai' })
+      ).toBeChecked()
+      await user.click(screen.getByRole('button', { name: /Save and sync/ }))
+    }
     await waitFor(() =>
       expect(notify.mock.calls.map(([text]) => text)).toEqual([
         message,
@@ -147,5 +173,102 @@ it.each([200, 400])(
     )
     expect(requests).toHaveLength(2)
     expect(requests[0]).toContain('p * 3')
+    if (status === 400) {
+      const sent = JSON.parse(String(requests[0]))
+      expect(sent.publish).toEqual({
+        request_id: expect.any(String),
+        environment_ids: [8],
+      })
+      expect(JSON.parse(String(requests[1])).publish).toEqual(sent.publish)
+    }
   }
 )
+
+it('confirms only selected price environments, preserves cancellation and permits local saving after a target lookup failure', async () => {
+  const persist = vi.fn()
+  const user = userEvent.setup()
+  let available = true
+  api.defaults.adapter = async (config) => {
+    expect(config.url).toBe('/api/sync/pricing-targets')
+    return {
+      config,
+      headers: {},
+      status: 200,
+      statusText: 'OK',
+      data: available
+        ? {
+            success: true,
+            data: [
+              { id: 1, name: 'Shanghai', ready: true },
+              { id: 2, name: 'Singapore', ready: true },
+              {
+                id: 3,
+                name: 'Old site',
+                ready: false,
+                reason: 'Target HTTPS address is not allowed',
+              },
+            ],
+          }
+        : { success: false, message: 'Unavailable' },
+    }
+  }
+  function Editor() {
+    const publisher = usePricePublisher()
+    return (
+      <>
+        <button
+          type='button'
+          onClick={async () => {
+            const selection = await publisher.choose({
+              models: ['example'],
+              intent: 'example/v2',
+              deleting: true,
+              confirm: true,
+            })
+            if (selection) persist(selection)
+          }}
+        >
+          Save draft
+        </button>
+        {publisher.dialog}
+      </>
+    )
+  }
+  client = createAppQueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <Editor />
+    </QueryClientProvider>
+  )
+  const save = screen.getByRole('button', { name: 'Save draft' })
+  await user.click(save)
+  expect(
+    await screen.findByRole('checkbox', { name: 'Shanghai' })
+  ).toBeChecked()
+  expect(screen.getByRole('checkbox', { name: 'Singapore' })).toBeChecked()
+  expect(
+    screen.getByRole('checkbox', {
+      name: /Old site.*Target HTTPS address is not allowed/,
+    })
+  ).toHaveAttribute('aria-disabled', 'true')
+  await user.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(persist).not.toHaveBeenCalled()
+  await user.click(save)
+  await user.click(await screen.findByRole('checkbox', { name: 'Shanghai' }))
+  await user.click(screen.getByRole('button', { name: /Delete and sync/ }))
+  expect(persist).toHaveBeenLastCalledWith({
+    environment_ids: [2],
+    request_id: expect.any(String),
+  })
+  available = false
+  await user.click(save)
+  expect(
+    await screen.findByRole('button', { name: /Failed to load environments/ })
+  ).toBeVisible()
+  expect(screen.getByRole('button', { name: /Delete and sync/ })).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: 'Delete locally' }))
+  expect(persist).toHaveBeenLastCalledWith({
+    environment_ids: [],
+    request_id: expect.any(String),
+  })
+})

@@ -68,12 +68,15 @@ func PreviewModelPricing(c *gin.Context) {
 func UpdateModelPricingConfig(c *gin.Context) {
 	var request struct {
 		Changes []model.ModelPricingChange `json:"changes"`
+		Publish *model.PricePublishOptions `json:"publish"`
 	}
-	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
+	if err := common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	if err := model.UpdateModelPricing(request.Changes); err != nil {
+	id, err := model.SavePricingChanges(c.GetInt("id"), request.Changes, request.Publish, c.FullPath() == "/api/sync/price-publications")
+	refreshPending := errors.Is(err, model.ErrPricingRefresh)
+	if err != nil && !refreshPending {
 		status := http.StatusBadRequest
 		if errors.Is(err, model.ErrModelPricingConflict) {
 			status = http.StatusConflict
@@ -85,6 +88,20 @@ func UpdateModelPricingConfig(c *gin.Context) {
 	for _, change := range request.Changes {
 		names = append(names, change.ModelName)
 	}
-	recordManageAudit(c, "model.pricing.update", map[string]any{"models": names})
-	common.ApiSuccess(c, gin.H{"updated_models": names})
+	response := gin.H{"updated_models": names, "publication_id": id}
+	audit := map[string]any{"models": names, "publication_id": id}
+	if id > 0 {
+		audit["environment_ids"] = request.Publish.EnvironmentIDs
+		var deliveries []model.PricingDelivery
+		if err := model.DB.Select("id,environment_id,model_name,operation,status").Where("publication_id = ?", id).Order("environment_id,id").Find(&deliveries).Error; err == nil {
+			response["deliveries"] = deliveries
+		}
+	}
+	recordManageAudit(c, "model.pricing.update", audit)
+	if refreshPending {
+		response["refresh_pending"] = true
+		c.JSON(http.StatusAccepted, gin.H{"success": true, "data": response})
+		return
+	}
+	common.ApiSuccess(c, response)
 }

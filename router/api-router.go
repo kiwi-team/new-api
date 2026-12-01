@@ -232,6 +232,10 @@ func SetApiRouter(router *gin.Engine) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.POST("/records/search", controller.ListStoredOptions)
+			optionRoute.POST("/records", controller.ChangeStoredOption)
+			optionRoute.PUT("/records", controller.ChangeStoredOption)
+			optionRoute.DELETE("/records", controller.ChangeStoredOption)
 			optionRoute.GET("/request_policy", controller.GetRequestPolicy)
 			optionRoute.PATCH("/request_policy", controller.UpdateRequestPolicy)
 			optionRoute.PUT("/", controller.UpdateOption)
@@ -660,6 +664,13 @@ func SetApiRouter(router *gin.Engine) {
 
 			// 模型价格同步
 			syncRoute.POST("/model-prices", controller.SyncModelPrices)
+			syncRoute.GET("/pricing/capabilities", controller.PriceCapabilities)
+			syncRoute.POST("/pricing/apply", controller.ApplyPricingPublication)
+			syncRoute.GET("/pricing-targets", controller.PricingTargets)
+			syncRoute.GET("/price-publications", controller.GetPricingDeliveries)
+			syncRoute.POST("/price-publications", controller.UpdateModelPricingConfig)
+			syncRoute.GET("/price-publications/:id", controller.GetPricingDeliveries)
+			syncRoute.POST("/price-publications/:id/retry", controller.RetryPricingDelivery)
 
 			// 同步历史
 			syncRoute.GET("/logs", controller.GetSyncLogs)

@@ -316,6 +316,15 @@ export function PriceChangesDialog(props: {
       isLoading={props.isLoading}
       handleConfirm={props.onConfirm}
     >
+      <PriceChangeDetails rows={props.rows} />
+    </ConfirmDialog>
+  )
+}
+
+export function PriceChangeDetails(props: { rows: ModelRow[] }) {
+  const { t } = useTranslation()
+  return (
+    <>
       <ul className='max-h-[60dvh] divide-y overflow-y-auto rounded-lg border sm:hidden'>
         {props.rows.map((row) => {
           const kind = getPriceChangeKind(row)
@@ -378,6 +387,6 @@ export function PriceChangesDialog(props: {
           },
         ]}
       />
-    </ConfirmDialog>
+    </>
   )
 }

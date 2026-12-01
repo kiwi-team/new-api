@@ -22,8 +22,8 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable } from '@/components/data-table'
+import { Dialog } from '@/components/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -35,14 +35,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-
 import {
-  deleteModelPricing,
-  getExchangeRate,
-  getPricingOptions,
-  migrateTieredModelPricing,
-  updateModelPricing,
-} from '../api'
+  getModelPricing,
+  submitModelPricing,
+  type ModelPricingChange,
+} from '@/features/model-pricing/api'
+import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
+import { usePricePublisher } from '@/features/model-pricing/price-publication'
+
+import { getExchangeRate, getPricingOptions, updateModelPricing } from '../api'
 import {
   BILLING_MODES,
   DEFAULT_EXCHANGE_RATE,
@@ -57,13 +58,8 @@ export function OfficialPricesTab() {
   const queryClient = useQueryClient()
   const [keyword, setKeyword] = useState('')
   const [newModelName, setNewModelName] = useState('')
-  const [newBillingMode, setNewBillingMode] = useState<BillingMode>('token')
-  const [migrationTarget, setMigrationTarget] =
-    useState<OfficialPriceRow | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<OfficialPriceRow | null>(
-    null
-  )
-
+  const [editingModel, setEditingModel] = useState('')
+  const publisher = usePricePublisher()
   const optionsQuery = useQuery({
     queryKey: ['pricing-center', 'options'],
     queryFn: getPricingOptions,
@@ -130,20 +126,44 @@ export function OfficialPricesTab() {
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const migrateTiers = useMutation({
-    mutationFn: async (modelName: string) => {
-      const res = await migrateTieredModelPricing(modelName)
-      if (!res.success) throw new Error(res.message || t('Operation failed'))
-    },
-    onSuccess: async () => {
-      setMigrationTarget(null)
-      toast.success(t('Legacy tiers migrated successfully'))
+  const changePrice = useMutation({
+    mutationFn: async ({
+      name,
+      operation,
+    }: {
+      name: string
+      operation: 'delete' | 'migrate'
+    }) => {
+      const snapshot = await getModelPricing([name])
+      const entry = snapshot.entries[0]
+      const changes: ModelPricingChange[] = [
+        {
+          model_name: name,
+          expected_version: entry.version,
+          pricing: {},
+          operation,
+        },
+      ]
+      const opts = await publisher.choose({
+        models: [name],
+        deleting: operation === 'delete',
+        confirm: true,
+        intent: JSON.stringify(changes),
+        details:
+          operation === 'migrate'
+            ? t(
+                'This converts the legacy tiers to the active expression billing engine and removes the legacy configuration.'
+              )
+            : undefined,
+      })
+      if (!opts) return
+      publisher.completed(await submitModelPricing(changes, opts))
+      toast.success(t('Saved'))
       await invalidateOptions()
     },
     onError: (error: Error) => toast.error(error.message),
   })
-
-  const isSaving = savePrice.isPending || migrateTiers.isPending
+  const isSaving = savePrice.isPending || changePrice.isPending
 
   // The backend commits the selected normal mode and clears stale pricing
   // shapes in one transaction. Expression and legacy rows stay read-only here.
@@ -161,35 +181,14 @@ export function OfficialPricesTab() {
     await savePrice.mutateAsync({ row, patch: { billingMode: mode } })
   }
 
-  const handleAddModel = async () => {
+  const handleAddModel = () => {
     const name = newModelName.trim()
     if (!name) {
       toast.error(t('Model name is required'))
       return
     }
-    await savePrice.mutateAsync({
-      row: {
-        model: name,
-        billingMode: newBillingMode,
-        inputUSD: 0,
-        outputUSD: 0,
-        perCallUSD: 0,
-        cacheReadUSD: 0,
-        cacheCreateUSD: 0,
-      },
-    })
+    setEditingModel(name)
     setNewModelName('')
-  }
-
-  const handleDeleteModel = async (row: OfficialPriceRow) => {
-    setDeleteTarget(null)
-    const res = await deleteModelPricing(row.model)
-    if (res.success) {
-      toast.success(t('Deleted successfully'))
-      await invalidateOptions()
-      return
-    }
-    toast.error(res.message || t('Operation failed'))
   }
 
   return (
@@ -226,24 +225,6 @@ export function OfficialPricesTab() {
           value={newModelName}
           onChange={(event) => setNewModelName(event.target.value)}
         />
-        <Select
-          items={billingModeItems}
-          value={newBillingMode}
-          onValueChange={(value) => setNewBillingMode(value as BillingMode)}
-        >
-          <SelectTrigger className='w-36'>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectGroup>
-              {BILLING_MODES.map((mode) => (
-                <SelectItem key={mode} value={mode}>
-                  {getBillingModeLabel(mode, t)}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
         <Button
           size='sm'
           onClick={() => void handleAddModel()}
@@ -252,11 +233,6 @@ export function OfficialPricesTab() {
           <Plus className='h-4 w-4' />
           {t('Add')}
         </Button>
-        <span className='text-muted-foreground text-xs'>
-          {t(
-            'Prices can be edited inline after adding; changes apply immediately'
-          )}
-        </span>
       </div>
 
       <div className='min-h-0 flex-1 overflow-auto'>
@@ -314,7 +290,13 @@ export function OfficialPricesTab() {
                     <Button
                       variant='outline'
                       size='sm'
-                      onClick={() => setMigrationTarget(row)}
+                      disabled={changePrice.isPending}
+                      onClick={() =>
+                        changePrice.mutate({
+                          name: row.model,
+                          operation: 'migrate',
+                        })
+                      }
                     >
                       {t('Migrate to expression pricing')}
                     </Button>
@@ -326,7 +308,11 @@ export function OfficialPricesTab() {
                       variant='outline'
                       size='sm'
                       render={
-                        <a href='/system-settings/billing/model-pricing' />
+                        <a
+                          href={`/system-settings/billing/model-pricing?model=${encodeURIComponent(
+                            row.model
+                          )}`}
+                        />
                       }
                     >
                       <ExternalLink className='h-4 w-4' />
@@ -453,7 +439,10 @@ export function OfficialPricesTab() {
                   variant='ghost'
                   size='icon'
                   className='text-destructive'
-                  onClick={() => setDeleteTarget(row)}
+                  disabled={changePrice.isPending}
+                  onClick={() =>
+                    changePrice.mutate({ name: row.model, operation: 'delete' })
+                  }
                 >
                   <Trash2 className='h-4 w-4' />
                 </Button>
@@ -463,27 +452,23 @@ export function OfficialPricesTab() {
         />
       </div>
 
-      <ConfirmDialog
-        open={migrationTarget !== null}
-        onOpenChange={(open) => !open && setMigrationTarget(null)}
-        title={t('Migrate to expression pricing')}
-        desc={t(
-          'This converts the legacy tiers to the active expression billing engine and removes the legacy configuration.'
-        )}
-        handleConfirm={() => {
-          if (migrationTarget) migrateTiers.mutate(migrationTarget.model)
-        }}
-      />
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-        title={t('Delete price')}
-        desc={`${t('Confirm deletion')}: ${deleteTarget?.model ?? ''}`}
-        destructive
-        handleConfirm={() => {
-          if (deleteTarget) void handleDeleteModel(deleteTarget)
-        }}
-      />
+      {editingModel && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) {
+              setEditingModel('')
+              void invalidateOptions()
+            }
+          }}
+          title={t('Advanced pricing')}
+          description={editingModel}
+          contentClassName='sm:max-w-4xl'
+        >
+          <ModelPricingPanel modelName={editingModel} />
+        </Dialog>
+      )}
+      {publisher.dialog}
     </div>
   )
 }

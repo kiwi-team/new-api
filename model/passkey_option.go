@@ -15,6 +15,7 @@ import (
 )
 
 var passkeyOptionMutex sync.Mutex
+var passkeyDomainOptionKeys = []string{"ServerAddress", "passkey.legacy_rp_ids", "passkey.origins", "passkey.rp_id"}
 var errPasskeyDomainPreview = errors.New("passkey domain preview")
 var ErrPasskeyDomainRemovalConfirmation = errors.New("Review the affected Passkeys and confirm the domain removal.")
 
@@ -44,7 +45,7 @@ func (e *PasskeyDomainRemovalError) Unwrap() error { return ErrPasskeyDomainRemo
 
 // ServerAddress and origins participate because either can change an implicit RP ID.
 func IsPasskeyDomainOption(key string) bool {
-	return key == "passkey.rp_id" || key == "passkey.legacy_rp_ids" || key == "passkey.origins" || key == "ServerAddress"
+	return slices.Contains(passkeyDomainOptionKeys, key)
 }
 
 // lockPasskeyDomainSettings serializes trust changes and credential writes across
@@ -258,7 +259,7 @@ func applyPasskeyDomainOptions(values map[string]string) {
 	if common.OptionMap == nil {
 		common.OptionMap = make(map[string]string)
 	}
-	for _, key := range []string{"ServerAddress", "passkey.legacy_rp_ids", "passkey.origins", "passkey.rp_id"} {
+	for _, key := range passkeyDomainOptionKeys {
 		if value, ok := values[key]; ok {
 			common.OptionMap[key] = value
 			if key == "ServerAddress" {

@@ -168,6 +168,11 @@ func UpdateCreateCacheRatioByJSONString(jsonStr string) error {
 func GetCacheRatio(name string) (float64, bool) {
 	name = FormatMatchingModelName(name)
 	ratio, ok := cacheRatioMap.Get(name)
+	return ResolveCacheRatio(name, ratio, ok)
+}
+
+// ResolveCacheRatio applies the relay fallback to a value from a pricing snapshot.
+func ResolveCacheRatio(name string, ratio float64, ok bool) (float64, bool) {
 	if !ok && isGPTImage25Model(name) {
 		return gptImage25CachedInputRatio, true
 	}

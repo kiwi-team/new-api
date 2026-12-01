@@ -2,10 +2,13 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -42,6 +45,14 @@ func AllOption() ([]*Option, error) {
 	err = DB.Find(&options).Error
 	return options, err
 }
+
+// Serialize ordinary option writes with reloads so a stale database snapshot
+// cannot republish a value after its row has been deleted.
+var optionWriteMu sync.Mutex
+
+// Protected by OptionMapRWMutex. Defaults are captured before loading any rows.
+var optionDefaults map[string]string
+var persistedOptionKeys map[string]struct{}
 
 func InitOptionMap() {
 	common.OptionMapRWMutex.Lock()
@@ -211,6 +222,8 @@ func InitOptionMap() {
 	// 自动添加所有注册的模型配置
 	modelConfigs := config.GlobalConfig.ExportAllConfigs()
 	maps.Copy(common.OptionMap, modelConfigs)
+	optionDefaults = maps.Clone(common.OptionMap)
+	persistedOptionKeys = make(map[string]struct{})
 
 	common.OptionMapRWMutex.Unlock()
 	if err := LoadOptionsFromDatabase(); err != nil {
@@ -221,6 +234,10 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	optionWriteMu.Lock()
+	defer optionWriteMu.Unlock()
+	modelPricingMutationMu.Lock()
+	defer modelPricingMutationMu.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
@@ -234,6 +251,20 @@ func LoadOptionsFromDatabase() error {
 			common.SysError(common.LogText("invalid request policy: %s", err.Error()))
 		}
 	}()
+	// Restore removed overrides before applying the surviving rows (some legacy
+	// options and registered settings address the same runtime field).
+	common.OptionMapRWMutex.RLock()
+	removed := maps.Clone(persistedOptionKeys)
+	common.OptionMapRWMutex.RUnlock()
+	for _, option := range options {
+		delete(removed, option.Key)
+	}
+	for key := range removed {
+		if err := resetStoredOption(key); err != nil {
+			return err
+		}
+	}
+	var pricingErr error
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
 		if IsPasskeyDomainOption(option.Key) {
@@ -242,11 +273,14 @@ func LoadOptionsFromDatabase() error {
 		}
 		err := updateOptionMap(option.Key, option.Value)
 		if err != nil {
+			if slices.Contains(pricingStorageKeys, option.Key) {
+				pricingErr = err
+			}
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
-	return nil
+	return pricingErr
 }
 
 func SyncOptions(frequency int) {
@@ -321,6 +355,9 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	if IsPricingSyncOption(key) {
+		return errors.New("Invalid parameters")
+	}
 	if key == "DataExportEnabled" || key == model_setting.GeminiFileRoutingKey || key == model_setting.LargeFileChannelsKey {
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
@@ -331,9 +368,11 @@ func UpdateOption(key string, value string) error {
 		_, err := UpdatePasskeyDomainOptions(map[string]string{key: value}, false, "")
 		return err
 	}
-	if IsModelPricingOption(key) {
+	if IsModelPricingOption(key) || key == "TieredPrice" || key == priceTimestamp {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
+	optionWriteMu.Lock()
+	defer optionWriteMu.Unlock()
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
@@ -342,12 +381,19 @@ func UpdateOption(key string, value string) error {
 		Key: key,
 	}
 	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
+	if err := DB.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+		return err
+	}
+	if IsPricingSyncOption(option.Key) {
+		return errors.New("Invalid parameters")
+	}
 	option.Value = value
 	// Save is a combination function.
 	// If save value does not contain primary key, it will execute Create,
 	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
+	if err := DB.Save(&option).Error; err != nil {
+		return err
+	}
 	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)
@@ -367,11 +413,18 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 		return nil
 	}
 	for key := range values {
+		if IsPricingSyncOption(key) {
+			return errors.New("Invalid parameters")
+		}
+	}
+	for key := range values {
 		if IsPasskeyDomainOption(key) {
 			_, err := UpdatePasskeyDomainOptions(values, false, "")
 			return err
 		}
 	}
+	optionWriteMu.Lock()
+	defer optionWriteMu.Unlock()
 	for key, value := range values {
 		if err := validateOptionValue(key, value); err != nil {
 			return err
@@ -403,6 +456,9 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
 			}
+			if IsPricingSyncOption(option.Key) {
+				return errors.New("Invalid parameters")
+			}
 			if k == "DataExportEnabled" && option.Value != v {
 				if err := saveAlertStatisticsBoundary(tx); err != nil {
 					return err
@@ -431,7 +487,7 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
+	if IsPricingSyncOption(key) || key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
@@ -439,6 +495,13 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if persistedOptionKeys != nil && !IsManagedOption(key) && !IsGroupedOption(key) {
+		persistedOptionKeys[key] = struct{}{}
+	}
+	return applyOptionValueLocked(key, value)
+}
+
+func applyOptionValueLocked(key, value string) (err error) {
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理

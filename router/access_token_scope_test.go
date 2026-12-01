@@ -331,3 +331,206 @@ func TestAlertMutationGuardsRunBeforeHandler(t *testing.T) {
 	}
 	assert.Equal(t, 1, mutations, "only the allowed, bounded request may reach mutation")
 }
+
+func TestPricePublicationRoutesRequireRoot(t *testing.T) {
+	if os.Getenv("TEST_PRICING_AUTH_CHILD") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPricePublicationRoutesRequireRoot$")
+		cmd.Env = append(os.Environ(), "TEST_PRICING_AUTH_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("NODE_TYPE", "master")
+	t.Setenv("SQL_DSN", "local")
+	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "pricing.db"))
+	common.InitEnv()
+	require.NoError(t, model.InitDB())
+	model.LOG_DB = model.DB
+	engine := newAccessTokenScopeTestEngine(t)
+	run := func(method, path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "https://example.org/api/"+path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Origin", "https://example.org")
+		req.Header.Set("X-Pricing-Source", "source")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w
+	}
+	assert.Equal(t, 401, run("POST", "sync/pricing/apply", "old-price-only-token").Code)
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		user := model.User{Username: fmt.Sprintf("price-%d", role), AffCode: fmt.Sprintf("pr-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+		require.NoError(t, model.DB.Create(&user).Error)
+		auth, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+		require.NoError(t, err)
+		got := run("GET", "sync/pricing-targets", auth.AccessToken)
+		if role == common.RoleRootUser {
+			assert.Equal(t, 200, got.Code, got.Body.String())
+			assert.Equal(t, 200, run("GET", "sync/pricing/capabilities", auth.AccessToken).Code)
+			for _, scope := range []string{"option:read", "option:write"} {
+				token := model.AccessTokenPrefix + scope
+				grant := model.UserAccessToken{UserId: user.Id, Name: "root", TokenHash: model.AccessTokenFingerprint(token)}
+				require.NoError(t, grant.SetScopes([]string{scope}))
+				require.NoError(t, model.DB.Create(&grant).Error)
+				if scope == "option:read" {
+					assert.Equal(t, 403, run("GET", "sync/pricing/capabilities", token).Code)
+					assert.Equal(t, 403, run("POST", "sync/pricing/apply", token).Code)
+				} else {
+					assert.Equal(t, 200, run("GET", "sync/pricing/capabilities", token).Code)
+					assert.Equal(t, 403, run("POST", "sync/pricing/apply", token).Code, "empty snapshot has no matching source")
+					require.NoError(t, model.DB.Model(&grant).Update("expires_at", common.GetTimestamp()-1).Error)
+					assert.Equal(t, 401, run("POST", "sync/pricing/apply", token).Code)
+				}
+				require.NoError(t, model.DB.Delete(&grant).Error)
+				assert.Equal(t, 401, run("GET", "sync/pricing/capabilities", token).Code)
+			}
+			continue
+		}
+		assert.Equal(t, 403, got.Code)
+		assert.Equal(t, 403, run("GET", "sync/pricing/capabilities", auth.AccessToken).Code)
+		assert.Equal(t, 403, run("POST", "sync/pricing/apply", auth.AccessToken).Code)
+		assert.Equal(t, 403, run("POST", "sync/price-publications", auth.AccessToken).Code)
+		assert.Equal(t, 403, run("POST", "sync/price-publications/1/retry", auth.AccessToken).Code)
+	}
+}
+
+// OPTIONS_TEST_DSN can point at a disposable MySQL or PostgreSQL database.
+// Run in a child since session keys, configuration and DB handles are process-wide.
+func TestStoredOptionManagement(t *testing.T) {
+	if os.Getenv("OPTIONS_TEST_CHILD") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^TestStoredOptionManagement$")
+		cmd.Env = append(os.Environ(), "OPTIONS_TEST_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if strings.Contains(line, "database version:") {
+				t.Log(line)
+			}
+		}
+		return
+	}
+	t.Chdir(t.TempDir())
+	dsn := os.Getenv("OPTIONS_TEST_DSN")
+	if dsn == "" {
+		dsn = "local"
+	}
+	t.Setenv("SQL_DSN", dsn)
+	t.Setenv("LOG_SQL_DSN", "")
+	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "records.db"))
+	t.Setenv("NODE_TYPE", "master")
+	common.InitEnv()
+	require.NoError(t, model.InitDB())
+	require.NoError(t, model.InitLogDB())
+	model.DB = model.DB.Begin()
+	require.NoError(t, model.DB.Error)
+	defer model.DB.Rollback()
+	model.LOG_DB = model.DB
+	model.InitOptionMap()
+	versionQuery := "SELECT version()"
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	var version string
+	require.NoError(t, model.DB.Raw(versionQuery).Scan(&version).Error)
+	t.Log("database version:", version)
+	engine := newAccessTokenScopeTestEngine(t)
+	call := func(token, method, suffix, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "https://example.org/api/option/records"+suffix, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		req.Header.Set("Origin", "https://example.org")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+	var root string
+	for _, role := range []int{common.RoleGuestUser, common.RoleCommonUser, common.RoleLeaderUser, common.RoleAdminUser, common.RoleRootUser} {
+		token := ""
+		if role != common.RoleGuestUser {
+			user := model.User{Username: fmt.Sprintf("option-%d", role), AffCode: fmt.Sprintf("op-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+			require.NoError(t, model.DB.Create(&user).Error)
+			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+			require.NoError(t, err)
+			token = bundle.AccessToken
+			if role == common.RoleRootUser {
+				root = token
+				token = model.AccessTokenPrefix + strings.Repeat("d", 40)
+				grant := model.UserAccessToken{UserId: user.Id, Name: "options", TokenHash: model.AccessTokenFingerprint(token)}
+				require.NoError(t, grant.SetScopes([]string{"option:read", "option:write"}))
+				require.NoError(t, model.DB.Create(&grant).Error)
+			}
+		}
+		want := http.StatusForbidden
+		if role == common.RoleGuestUser {
+			want = http.StatusUnauthorized
+		}
+		for _, op := range []struct{ method, suffix string }{{"POST", "/search"}, {"POST", ""}, {"PUT", ""}, {"DELETE", ""}} {
+			assert.Equal(t, want, call(token, op.method, op.suffix, "{}").Code, "%d %v", role, op)
+		}
+	}
+	request := func(method, suffix, body string, status int, success bool) []byte {
+		rec := call(root, method, suffix, body)
+		require.Equal(t, status, rec.Code, "%s", rec.Body.Bytes())
+		var result struct{ Success bool }
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+		require.Equal(t, success, result.Success, "%s", rec.Body.Bytes())
+		return rec.Body.Bytes()
+	}
+	const first = `{"key":"option/Foo_1","value":"line 1\nPercent%!_"}`
+	request("POST", "", first, 200, true)
+	request("POST", "", `{"key":"option/Foo_1","value":"replaced"}`, 409, false)
+	request("POST", "", `{"key":"option/Foo_2","value":"another"}`, 200, true)
+	for _, tc := range []struct {
+		keyword string
+		total   int
+		key     string
+	}{
+		{"on/foo_", 2, "option/Foo_1"}, {"percent%!_", 1, "option/Foo_1"}, {"other", 1, "option/Foo_2"},
+	} {
+		raw, err := common.Marshal(map[string]string{"keyword": tc.keyword})
+		require.NoError(t, err)
+		body := request("POST", "/search?page_size=1", string(raw), 200, true)
+		var result struct {
+			Data struct {
+				Items []model.StoredOption
+				Total int
+			}
+		}
+		require.NoError(t, common.Unmarshal(body, &result))
+		require.Len(t, result.Data.Items, 1)
+		assert.Equal(t, tc.total, result.Data.Total)
+		assert.Equal(t, tc.key, result.Data.Items[0].Key)
+	}
+	request("PUT", "", `{"key":"option/Foo_1"}`, 400, false)
+	request("PUT", "", `{"key":"option/Foo_1","value":""}`, 200, true)
+	assert.Contains(t, common.OptionMap, "option/Foo_1")
+	assert.Empty(t, common.OptionMap["option/Foo_1"])
+	request("DELETE", "", first, 200, true)
+	assert.NotContains(t, common.OptionMap, "option/Foo_1")
+	request("PUT", "", first, 404, false)
+	request("DELETE", "", first, 404, false)
+	request("POST", "", `{"key":"   ","value":""}`, 400, false)
+	request("DELETE", "", `{"key":"passkey.rp_id"}`, 400, false)
+	request("POST", "", `{"key":"LegacyAccessTokenRetireAt","value":"0"}`, 400, false)
+	request("POST", "", `{"key":"claude.default_max_tokens","value":"{\"default\":-1}"}`, 200, false)
+	// A coordinated setting still uses its normal write path in the table editor.
+	require.NoError(t, model.UpdateOption("ServerAddress", "https://example.org"))
+	request("PUT", "", `{"key":"ServerAddress","value":"https://other.example.org"}`, 200, true)
+	assert.Equal(t, "https://other.example.org", common.OptionMap["ServerAddress"])
+	request("DELETE", "", `{"key":"ServerAddress"}`, 400, false)
+	request("POST", "", `{"key":"SystemName","value":"option override"}`, 200, true)
+	assert.Equal(t, "option override", common.SystemName)
+	defaultName, _ := model.StoredOptionDefault("SystemName")
+	request("DELETE", "", `{"key":"SystemName"}`, 200, true)
+	assert.Equal(t, defaultName, common.SystemName)
+	// Simulate a different node removing persisted overrides since our last load.
+	request("POST", "", `{"key":"SystemName","value":"remote override"}`, 200, true)
+	require.NoError(t, model.LoadOptionsFromDatabase())
+	require.NoError(t, model.DB.Where(map[string]any{"key": []string{"SystemName", "option/Foo_2"}}).Delete(&model.Option{}).Error)
+	require.NoError(t, model.LoadOptionsFromDatabase())
+	assert.Equal(t, defaultName, common.SystemName)
+	assert.NotContains(t, common.OptionMap, "option/Foo_2")
+}

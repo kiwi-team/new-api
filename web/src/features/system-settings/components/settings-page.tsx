@@ -42,6 +42,7 @@ type SettingsPageProps<
   ) => ReactNode
   getSectionMeta: (sectionId: TSectionId) => {
     titleKey: string
+    requiresSystemOptions?: boolean
   }
   extraArgs?: TExtraArgs
   loadingMessage?: string
@@ -112,11 +113,13 @@ export function SettingsPage<
   resolveSettings,
 }: SettingsPageProps<TSettings, TSectionId, TExtraArgs>) {
   const { t } = useTranslation()
-  const { data, isLoading, isError, refetch } = useSystemOptions()
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const params = useParams({ from: routePath as any })
   const activeSection = (params?.section ?? defaultSection) as TSectionId
   const sectionMeta = getSectionMeta(activeSection)
+  const requiresOptions = sectionMeta.requiresSystemOptions !== false
+  const { data, isLoading, isError, refetch } =
+    useSystemOptions(requiresOptions)
 
   const settings = useMemo(() => {
     const baseSettings = getOptionValue(
@@ -128,7 +131,7 @@ export function SettingsPage<
       : baseSettings
   }, [data?.data, defaultSettings, resolveSettings])
 
-  if (isLoading) {
+  if (requiresOptions && isLoading) {
     return (
       <SettingsPageFrame title={t(sectionMeta.titleKey)}>
         <div className='text-muted-foreground flex min-h-40 items-center justify-center text-sm'>
@@ -138,7 +141,7 @@ export function SettingsPage<
     )
   }
 
-  if (isError && !data) {
+  if (requiresOptions && isError && !data) {
     return (
       <SettingsPageFrame title={t(sectionMeta.titleKey)}>
         <ErrorState

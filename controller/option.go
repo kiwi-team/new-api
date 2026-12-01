@@ -88,7 +88,7 @@ func GetOptions(c *gin.Context) {
 		if slices.Contains([]string{"OnlyTextChannels", "VideoChannels", "OnlyImageChannels", "NoVideoChannels"}, k) {
 			continue
 		}
-		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
+		if model.IsPricingSyncOption(k) || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -193,7 +193,7 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(option.Key), model.AlertPolicyOption) {
+	if model.IsPricingSyncOption(option.Key) || strings.EqualFold(strings.TrimSpace(option.Key), model.AlertPolicyOption) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
@@ -207,159 +207,204 @@ func UpdateOption(c *gin.Context) {
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
 	}
-	switch option.Key {
-	case "QuotaForInviter", "QuotaForInvitee":
-		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
-			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+	if !validateOptionUpdate(c, option.Key, option.Value.(string)) {
+		return
+	}
+	saveOptionUpdate(c, option.Key, option.Value.(string))
+}
+
+func saveOptionUpdate(c *gin.Context, key, value string) {
+	if model.IsPasskeyDomainOption(key) {
+		change, updateErr := model.UpdatePasskeyDomainOptions(map[string]string{key: value}, false, "")
+		if updateErr != nil {
+			writePasskeyDomainSettingsError(c, updateErr)
+			recordPasskeyDomainAudit(c, change, false, updateErr)
 			return
+		}
+		recordPasskeyDomainAudit(c, change, false, nil)
+		common.ApiSuccess(c, change)
+		return
+	}
+	err := model.UpdateOption(key, value)
+	if err != nil {
+		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
+			writeSecurityOperationError(c, err)
+		} else {
+			common.ApiError(c, err)
+		}
+		return
+	}
+	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
+	recordManageAudit(c, "option.update", map[string]any{
+		"key": key,
+	})
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+}
+
+// Shared by the settings forms and the persisted option editor.
+func validateOptionUpdate(c *gin.Context, key, value string) bool {
+	var err error
+	switch key {
+	case "QuotaForInviter", "QuotaForInvitee":
+		if isPositiveOptionValue(value) && !operation_setting.IsPaymentComplianceConfirmed() {
+			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+			return false
 		}
 	default:
-		if isPaymentComplianceOptionKey(option.Key) {
+		if isPaymentComplianceOptionKey(key) {
 			common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
-			return
+			return false
 		}
 		// The request plugin API validates each instance config.
-		if option.Key == request_plugin_setting.InstancesOption {
+		if key == request_plugin_setting.InstancesOption {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
-			return
+			return false
 		}
 	}
-	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
-		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
+	if key == "TaskPublicAddress" && value != "" {
+		if err := service.ValidateTaskArtifactBaseURL(value); err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	}
-	switch option.Key {
+	switch key {
 	case "GitHubOAuthEnabled":
-		if option.Value == "true" && common.GitHubClientId == "" {
+		if value == "true" && common.GitHubClientId == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "GitHub OAuth"})
-			return
+			return false
 		}
 	case "discord.enabled":
-		if option.Value == "true" && system_setting.GetDiscordSettings().ClientId == "" {
+		if value == "true" && system_setting.GetDiscordSettings().ClientId == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "Discord OAuth"})
-			return
+			return false
 		}
 	case "oidc.enabled":
-		if option.Value == "true" && system_setting.GetOIDCSettings().ClientId == "" {
+		if value == "true" && system_setting.GetOIDCSettings().ClientId == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "OIDC"})
-			return
+			return false
 		}
 	case "LinuxDOOAuthEnabled":
-		if option.Value == "true" && common.LinuxDOClientId == "" {
+		if value == "true" && common.LinuxDOClientId == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "LinuxDO OAuth"})
-			return
+			return false
 		}
 	case "EmailDomainRestrictionEnabled":
-		if option.Value == "true" && len(common.EmailDomainWhitelist) == 0 {
+		if value == "true" && len(common.EmailDomainWhitelist) == 0 {
 			common.ApiErrorT(c, "Cannot enable the email domain restriction. Enter the allowed email domains first.")
-			return
+			return false
 		}
 	case "WeChatAuthEnabled":
-		if option.Value == "true" && common.WeChatServerAddress == "" {
+		if value == "true" && common.WeChatServerAddress == "" {
 			common.ApiErrorT(c, "Cannot enable WeChat login. Enter the WeChat login settings first.")
-			return
+			return false
 		}
 	case "TurnstileCheckEnabled":
-		if option.Value == "true" && common.TurnstileSiteKey == "" {
+		if value == "true" && common.TurnstileSiteKey == "" {
 			common.ApiErrorT(c, "Cannot enable Turnstile verification. Enter the Turnstile settings first.")
-			return
+			return false
 		}
 	case "TelegramOAuthEnabled":
-		if option.Value == "true" && !system_setting.GetTelegramSettings().IsConfigured() {
+		if value == "true" && !system_setting.GetTelegramSettings().IsConfigured() {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"code":    "TELEGRAM_OAUTH_NOT_CONFIGURED",
 				"message": "Telegram OAuth is not configured or enabled. Please contact your administrator.",
 			})
-			return
+			return false
 		}
 	case "theme.frontend":
-		if option.Value != "default" {
+		if value != "default" {
 			common.ApiErrorT(c, "The Classic frontend has been removed. The theme can only be set to default")
-			return
+			return false
 		}
 	case "GroupRatio":
-		err = ratio_setting.CheckGroupRatio(option.Value.(string))
+		err = ratio_setting.CheckGroupRatio(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "gemini.safety_settings":
-		err = model_setting.ValidateGeminiSafetySettings(option.Value.(string))
+		err = model_setting.ValidateGeminiSafetySettings(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "claude.default_max_tokens":
-		err = model_setting.ValidateClaudeDefaultMaxTokens(option.Value.(string))
+		err = model_setting.ValidateClaudeDefaultMaxTokens(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case operation_setting.ToolPriceOptionKey:
-		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
+		err = operation_setting.ValidateToolPricesJSON(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "ImageRatio":
-		err = ratio_setting.UpdateImageRatioByJSONString(option.Value.(string))
+		var ratios map[string]float64
+		err = common.UnmarshalJsonStr(value, &ratios)
 		if err != nil {
 			common.ApiErrorT(c, "Failed to set the image ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return false
 		}
 	case "AudioRatio":
-		err = ratio_setting.UpdateAudioRatioByJSONString(option.Value.(string))
+		var ratios map[string]float64
+		err = common.UnmarshalJsonStr(value, &ratios)
 		if err != nil {
 			common.ApiErrorT(c, "Failed to set the audio ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return false
 		}
 	case "AudioCompletionRatio":
-		err = ratio_setting.UpdateAudioCompletionRatioByJSONString(option.Value.(string))
+		var ratios map[string]float64
+		err = common.UnmarshalJsonStr(value, &ratios)
 		if err != nil {
 			common.ApiErrorT(c, "Failed to set the audio completion ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return false
 		}
 	case "VideoRatio":
-		err = ratio_setting.UpdateVideoRatioByJSONString(option.Value.(string))
+		var ratios map[string]float64
+		err = common.UnmarshalJsonStr(value, &ratios)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": "视频倍率设置失败: " + err.Error(),
 			})
-			return
+			return false
 		}
 	case "CreateCacheRatio":
-		err = ratio_setting.UpdateCreateCacheRatioByJSONString(option.Value.(string))
+		var ratios map[string]float64
+		err = common.UnmarshalJsonStr(value, &ratios)
 		if err != nil {
 			common.ApiErrorT(c, "Failed to set the cache creation ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return false
 		}
 	case "ModelRequestRateLimitGroup":
-		err = setting.CheckModelRequestRateLimitGroup(option.Value.(string))
+		err = setting.CheckModelRequestRateLimitGroup(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "AutomaticDisableStatusCodes":
-		_, err = operation_setting.ParseHTTPStatusCodeRanges(option.Value.(string))
+		_, err = operation_setting.ParseHTTPStatusCodeRanges(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "AutomaticRetryStatusCodes":
-		_, err = operation_setting.ParseHTTPStatusCodeRanges(option.Value.(string))
+		_, err = operation_setting.ParseHTTPStatusCodeRanges(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "billing_setting.billing_expr":
 		expressions := make(map[string]string)
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil {
+		if err = common.UnmarshalJsonStr(value, &expressions); err != nil {
 			common.ApiErrorT(c, "Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return false
 		}
 		models := make([]string, 0, len(expressions))
 		for modelName := range expressions {
@@ -380,79 +425,52 @@ func UpdateOption(c *gin.Context) {
 			})
 			if err != nil {
 				common.ApiErrorT(c, "Invalid billing expression for model {{model}}: {{error}}", map[string]any{"model": modelName, "error": err.Error()})
-				return
+				return false
 			}
 		}
 	case billing_setting.PluginBillingExprOption:
 		var expressions map[string]string
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil || expressions == nil {
+		if err = common.UnmarshalJsonStr(value, &expressions); err != nil || expressions == nil {
 			common.ApiErrorMsg(c, "plugin billing expressions must be a JSON object")
-			return
+			return false
 		}
 		for key, expression := range expressions {
 			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(key)
 			if !valid {
 				common.ApiErrorMsg(c, "invalid plugin billing expression key: "+key)
-				return
+				return false
 			}
 			if err = model.ValidateModelPricing(name, model.PricingValues{
 				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
 			}); err != nil {
 				common.ApiError(c, err)
-				return
+				return false
 			}
 		}
 	case "console_setting.api_info":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "ApiInfo")
+		err = console_setting.ValidateConsoleSettings(value, "ApiInfo")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "console_setting.announcements":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "Announcements")
+		err = console_setting.ValidateConsoleSettings(value, "Announcements")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "console_setting.faq":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "FAQ")
+		err = console_setting.ValidateConsoleSettings(value, "FAQ")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	case "console_setting.uptime_kuma_groups":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "UptimeKumaGroups")
+		err = console_setting.ValidateConsoleSettings(value, "UptimeKumaGroups")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return false
 		}
 	}
-	if model.IsPasskeyDomainOption(option.Key) {
-		change, updateErr := model.UpdatePasskeyDomainOptions(map[string]string{option.Key: option.Value.(string)}, false, "")
-		if updateErr != nil {
-			writePasskeyDomainSettingsError(c, updateErr)
-			recordPasskeyDomainAudit(c, change, false, updateErr)
-			return
-		}
-		recordPasskeyDomainAudit(c, change, false, nil)
-		common.ApiSuccess(c, change)
-		return
-	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
-	if err != nil {
-		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
-			writeSecurityOperationError(c, err)
-		} else {
-			common.ApiError(c, err)
-		}
-		return
-	}
-	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
-	recordManageAudit(c, "option.update", map[string]any{
-		"key": option.Key,
-	})
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	return true
 }

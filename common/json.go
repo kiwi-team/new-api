@@ -67,7 +67,17 @@ func DecodeJson(reader io.Reader, v any) error {
 // DecodeJsonBody reads one JSON value and requires EOF after trailing whitespace.
 // Seekable readers let the decoder process large values through a bounded window.
 func DecodeJsonBody(reader io.Reader, v any) error {
+	return decodeSingleJSON(reader, v, false)
+}
+
+// DecodeStrictJsonBody rejects fields outside a versioned wire protocol.
+func DecodeStrictJsonBody(reader io.Reader, v any) error { return decodeSingleJSON(reader, v, true) }
+
+func decodeSingleJSON(reader io.Reader, v any, strict bool) error {
 	decoder := json.NewDecoder(reader)
+	if strict {
+		decoder.DisallowUnknownFields()
+	}
 	if err := decoder.Decode(v); err != nil {
 		return err
 	}

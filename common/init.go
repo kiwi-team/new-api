@@ -148,6 +148,7 @@ func InitEnv() {
 	DeleteErrorLogsEnabled = GetEnvOrDefaultBool("DELETE_ERROR_LOGS_ENABLED", false)
 	ErrorLogBatchSize = GetEnvOrDefault("ERROR_LOG_BATCH_SIZE", 1)
 	SaveErrorLog = GetEnvOrDefaultBool("SAVE_ERROR_LOG", false)
+	SaveRequestHeaders = GetEnvOrDefaultBool("SAVE_REQUEST_HEADERS", true)
 	GlobalStaticRateLimitEnable = GetEnvOrDefaultBool("GLOBAL_STATIC_RATE_LIMIT_ENABLE", false)
 	GlobalStaticRateLimitNum = GetEnvOrDefault("GLOBAL_STATIC_RATE_LIMIT", 1000)
 	GlobalStaticRateLimitDuration = int64(GetEnvOrDefault("GLOBAL_STATIC_RATE_LIMIT_DURATION", 180))
