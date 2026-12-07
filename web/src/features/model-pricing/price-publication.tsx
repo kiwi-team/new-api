@@ -189,7 +189,7 @@ export function usePricePublisher() {
                 />
                 {env.name}
                 {!env.ready &&
-                  ` · ${t(env.reason || 'Root token is required')}`}
+                  ` · ${t(env.reason || 'Generate a price sync token for this environment')}`}
               </label>
             ))}
           </div>

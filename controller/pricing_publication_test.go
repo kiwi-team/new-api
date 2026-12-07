@@ -2,9 +2,9 @@ package controller
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"github.com/QuantumNous/new-api/middleware"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -57,13 +58,8 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 			tables := []any{&model.SyncEnvironment{}, &model.SystemTask{}, &model.PricingPublication{}, &model.PricingDelivery{}, &model.PricingReceipt{}}
 			require.NoError(t, target.AutoMigrate(tables...))
 			t.Setenv("PRICING_SYNC_SITE_ID", "")
-			token := model.AccessTokenPrefix + strings.Repeat("a", 40)
-			root := model.User{Username: "pricing-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AffCode: "pr-root"}
-			require.NoError(t, target.Create(&root).Error)
-			require.NoError(t, target.AutoMigrate(&model.UserAccessToken{}))
-			grant := model.UserAccessToken{UserId: root.Id, Name: "pricing", TokenHash: model.AccessTokenFingerprint(token)}
-			require.NoError(t, grant.SetScopes([]string{"option:write"}))
-			require.NoError(t, target.Create(&grant).Error)
+			t.Setenv("TRUSTED_PROXIES", "none")
+			t.Setenv("CRYPTO_SECRET", "stable matrix deployment encryption secret")
 			targetSite, err := model.PricingSiteID()
 			require.NoError(t, err)
 			require.NotEmpty(t, targetSite)
@@ -79,7 +75,8 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEqual(t, sourceSite, targetSite)
 			receiver := gin.New()
-			receiver.Use(middleware.RootAuth())
+			require.NoError(t, receiver.SetTrustedProxies(nil))
+			receiver.Use(middleware.PricingSyncAuth)
 			receiver.GET("/api/sync/pricing/capabilities", PriceCapabilities)
 			receiver.POST("/api/sync/pricing/apply", ApplyPricingPublication)
 			offline := true
@@ -103,12 +100,90 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			t.Cleanup(health.Close)
-			issue, err := service.TestEnvironmentConnection(t.Context(), &model.SyncEnvironment{ApiUrl: health.URL, RootToken: token})
+			issue, err := service.TestEnvironmentConnection(t.Context(), &model.SyncEnvironment{ApiUrl: health.URL})
 			require.NoError(t, err)
 			assert.Equal(t, "Target HTTPS address is not allowed", issue)
-			env := model.SyncEnvironment{Name: "Target", ApiUrl: remote.URL, RootToken: token, NewApiUser: strconv.Itoa(root.Id), Status: 1}
-			require.NoError(t, source.Create(&env).Error)
-			ignored := model.SyncEnvironment{Name: "Unselected", ApiUrl: "https://other.example.com", Status: 1}
+			env := model.SyncEnvironment{Name: "Target", ApiUrl: remote.URL, Status: 1}
+			require.NoError(t, env.Insert())
+			firstVersion := env.PricingTokenVersion()
+			require.NoError(t, env.GeneratePricingToken(t.Context(), firstVersion))
+			require.ErrorIs(t, env.GeneratePricingToken(t.Context(), firstVersion), model.ErrPricingGrantConflict)
+			token, err := env.PricingToken()
+			require.NoError(t, err)
+			assert.NotContains(t, env.PricingTokenCiphertext, token)
+			t.Run("target availability reflects the deployment encryption key", func(t *testing.T) {
+				t.Setenv("CRYPTO_SECRET", "a different deployment key")
+				assert.Equal(t, model.ErrPricingTokenOpen.Error(), env.PricingTargetIssue())
+				t.Setenv("CRYPTO_SECRET", "")
+				t.Setenv("SESSION_SECRET", "")
+				assert.Equal(t, model.ErrPricingTokenKey.Error(), env.PricingTargetIssue())
+			})
+			grant, err := env.PricingRegistration(sourceSite)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(token))), grant.Digest)
+			grant.IPs = []string{"127.0.0.1"}
+			writeGrants := func(grants []model.PricingGrant) {
+				model.DB = target
+				defer func() { model.DB = source }()
+				raw, e := model.PricingGrantConfig(t.Context())
+				require.NoError(t, e)
+				data, e := common.Marshal(grants)
+				require.NoError(t, e)
+				require.NoError(t, model.SavePricingGrants(t.Context(), string(data), fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))))
+			}
+			// An imported option with a different spelling does not confer access,
+			// including on case-insensitive databases before the canonical row exists.
+			registration, err := common.Marshal([]model.PricingGrant{*grant})
+			require.NoError(t, err)
+			require.NoError(t, target.Create(&model.Option{Key: strings.ToLower(model.PricingTokensOption), Value: string(registration)}).Error)
+			model.DB = target
+			authorized, err := model.AuthorizePriceSync(t.Context(), token, sourceSite, "127.0.0.1")
+			require.NoError(t, err)
+			assert.False(t, authorized)
+			model.DB = source
+			writeGrants([]model.PricingGrant{*grant})
+			t.Run("receiver matches a single grant and checks the proxy chain", func(t *testing.T) {
+				model.DB = target
+				defer func() { model.DB = source }()
+				probe := func(sourceID, peer, forwarded string) int {
+					r := httptest.NewRequest(http.MethodGet, "/api/sync/pricing/capabilities", nil)
+					r.RemoteAddr = peer
+					r.Header.Set("Authorization", "Bearer "+token)
+					r.Header.Set("X-Pricing-Source", sourceID)
+					r.Header.Set("X-Forwarded-For", forwarded)
+					w := httptest.NewRecorder()
+					receiver.ServeHTTP(w, r)
+					return w.Code
+				}
+				t.Setenv("TRUSTED_PROXIES", "")
+				require.NoError(t, middleware.ConfigureTrustedProxies(receiver))
+				assert.Equal(t, 200, probe(sourceSite, "127.0.0.1:4100", ""))
+				assert.Equal(t, 401, probe("another-source", "127.0.0.1:4100", ""))
+				assert.Equal(t, 401, probe(sourceSite, "10.1.1.5:4100", "127.0.0.1"))
+				t.Setenv("TRUSTED_PROXIES", "10.1.1.5")
+				require.NoError(t, middleware.ConfigureTrustedProxies(receiver))
+				defer func() { require.NoError(t, receiver.SetTrustedProxies(nil)) }()
+				assert.Equal(t, 200, probe(sourceSite, "10.1.1.5:4100", "127.0.0.1"))
+				assert.Equal(t, 401, probe(sourceSite, "10.1.1.6:4100", "127.0.0.1"))
+
+				raw, err := model.PricingGrantConfig(t.Context())
+				require.NoError(t, err)
+				version := fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
+				assert.ErrorIs(t, model.SavePricingGrants(t.Context(), "[]", empty), model.ErrPricingGrantConflict)
+				for _, invalid := range []model.PricingGrant{
+					{Source: sourceSite, Digest: grant.Digest, Scope: "option:write", IPs: grant.IPs},
+					{Source: sourceSite, Digest: grant.Digest, Scope: "price", IPs: []string{"0.0.0.0/0"}},
+					{Source: sourceSite, Digest: token, Scope: "price", IPs: grant.IPs},
+				} {
+					data, err := common.Marshal([]model.PricingGrant{invalid})
+					require.NoError(t, err)
+					assert.ErrorIs(t, model.SavePricingGrants(t.Context(), string(data), version), model.ErrPricingGrantsInvalid)
+				}
+				require.NoError(t, target.Model(&model.Option{}).Where(&model.Option{Key: model.PricingTokensOption}).Update("value", "invalid").Error)
+				assert.Equal(t, 503, probe(sourceSite, "127.0.0.1:4100", ""))
+				require.NoError(t, target.Model(&model.Option{}).Where(&model.Option{Key: model.PricingTokensOption}).Update("value", raw).Error)
+			})
+			ignored := model.SyncEnvironment{Name: "Unselected", ApiUrl: "https://other.example.com", RootToken: "channel-only", NewApiUser: "1", Status: 1}
 			require.NoError(t, source.Create(&ignored).Error)
 			admin := gin.New()
 			admin.Use(func(c *gin.Context) { c.Set("id", 7); c.Next() })
@@ -139,7 +214,7 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 			for _, choice := range choices.Data {
 				assert.Equal(t, choice.ID == env.Id, choice.Ready)
 				if choice.ID == ignored.Id {
-					assert.Equal(t, "Root token is required", choice.Reason)
+					assert.Equal(t, model.ErrPricingTokenMissing.Error(), choice.Reason)
 				}
 			}
 			expression := `tier("base", p * 2 + c * 8)`
@@ -363,34 +438,43 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, `tier("free",0)`, entry.Configured["billing_setting.billing_expr"])
 			}
 
-			// Revoking the environment's root token stops previously enqueued work.
-			require.NoError(t, target.Delete(&grant).Error)
+			// Receiver revocation applies to already queued deliveries.
+			writeGrants([]model.PricingGrant{})
 			require.NoError(t, service.DispatchPricingDeliveries(t.Context(), remote.Client()))
 			var revoked model.PricingDelivery
 			require.NoError(t, source.Where("model_name = ?", "writer-0").First(&revoked).Error)
 			assert.Equal(t, "blocked", revoked.Status)
-			assert.Equal(t, "The target rejected the Root token or its price write permission", revoked.Message)
+			assert.Equal(t, "The target rejected the price sync token, source site or IP address", revoked.Message)
 
 			// A retry uses the replacement on the existing environment immediately.
-			rotated := model.AccessTokenPrefix + strings.Repeat("b", 40)
-			replacement := model.UserAccessToken{UserId: root.Id, Name: "rotated", TokenHash: model.AccessTokenFingerprint(rotated), Scopes: grant.Scopes}
-			require.NoError(t, target.Create(&replacement).Error)
-			require.NoError(t, (&model.SyncEnvironment{Id: env.Id, RootToken: rotated}).Update())
+			require.NoError(t, env.GeneratePricingToken(t.Context(), env.PricingTokenVersion()))
+			replacement, err := env.PricingRegistration(sourceSite)
+			require.NoError(t, err)
+			require.NotEqual(t, grant.Digest, replacement.Digest)
+			replacement.IPs = grant.IPs
+			writeGrants([]model.PricingGrant{*replacement})
 			status, data = request("POST", fmt.Sprintf("/api/sync/price-publications/%d/retry", revoked.PublicationID), gin.H{"delivery_id": revoked.ID})
 			require.Equal(t, http.StatusOK, status, string(data))
 			require.NoError(t, service.DispatchPricingDeliveries(t.Context(), remote.Client()))
 			require.NoError(t, source.First(&revoked, revoked.ID).Error)
 			require.Equal(t, "applied", revoked.Status, revoked.Message)
-			// An edit cannot transfer an existing Root token to another address.
+			// Removing previously shared channel credentials preserves the price token.
+			channelCredentials := model.SyncEnvironment{Id: env.Id, RootToken: "channel-only", NewApiUser: "1"}
+			require.NoError(t, channelCredentials.Update())
+			channelCredentials = model.SyncEnvironment{Id: env.Id, ClearRootToken: true}
+			require.NoError(t, channelCredentials.Update())
+			current, err := model.GetSyncEnvironmentById(env.Id)
+			require.NoError(t, err)
+			assert.Empty(t, current.RootToken)
+			assert.Empty(t, current.NewApiUser)
+			require.Equal(t, env.PricingTokenCiphertext, current.PricingTokenCiphertext)
+			// Rebinding a price-only environment invalidates its encrypted credential.
 			moved := model.SyncEnvironment{Id: env.Id, ApiUrl: "https://replacement.example"}
-			require.EqualError(t, moved.Update(), "Root token is required")
-			require.NoError(t, source.First(&pinned, env.Id).Error)
-			assert.Equal(t, remote.URL, pinned.ApiUrl)
-			moved.RootToken = model.AccessTokenPrefix + "replacement"
 			require.NoError(t, moved.Update())
 			pinned = model.SyncEnvironment{}
 			require.NoError(t, source.First(&pinned, env.Id).Error)
 			assert.Empty(t, pinned.PricingSiteID)
+			assert.Empty(t, pinned.PricingTokenCiphertext)
 			require.NoError(t, source.Model(&revoked).Updates(map[string]any{"status": "pending", "next_attempt": 0}).Error)
 			require.NoError(t, service.DispatchPricingDeliveries(t.Context(), remote.Client()))
 			require.NoError(t, source.First(&revoked, revoked.ID).Error)

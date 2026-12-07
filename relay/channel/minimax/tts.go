@@ -149,7 +149,7 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 
 	if strings.HasPrefix(minimaxResp.Data.Audio, "http") {
 		c.Redirect(http.StatusFound, minimaxResp.Data.Audio)
-		audioUrl, err := service.SimpleUploadToS3(c, minimaxResp.Data.Audio)
+		audioUrl, err := service.UploadMedia(c, minimaxResp.Data.Audio)
 		if err != nil {
 			audioUrl = minimaxResp.Data.Audio
 		}
@@ -166,7 +166,7 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 			)
 		}
 		base64Audio := base64.StdEncoding.EncodeToString(audioData)
-		audioUrl, err := service.SimpleUploadToS3(c, base64Audio)
+		audioUrl, err := service.UploadMedia(c, base64Audio)
 		if err != nil {
 			audioUrl = base64Audio
 		}

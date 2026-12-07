@@ -230,7 +230,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 				ti.Url = v
 				return ti, nil
 			}
-			if file, err := service.SimpleUploadToS3(context.Background(), op.VideoURL); err == nil {
+			if file, err := service.UploadMedia(context.Background(), op.VideoURL); err == nil {
 				ti.Url = file
 				taskcommon.FinishedTaskCache.Set(op.ID, file)
 			}
@@ -241,7 +241,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 			if !ok {
 				return nil, fmt.Errorf("invalid detail type")
 			}
-			if file, err := service.SimpleUploadToS3(context.Background(), detail["url"].(string)); err == nil {
+			if file, err := service.UploadMedia(context.Background(), detail["url"].(string)); err == nil {
 				ti.Url = file
 				taskcommon.FinishedTaskCache.Set(op.ID, file)
 			}

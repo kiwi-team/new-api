@@ -37,7 +37,7 @@ func priceEndpoint(env *model.SyncEnvironment, path string) (string, error) {
 var (
 	errPricePeerUnreachable = errors.New("Target environment is unreachable")
 	errPricePeerTemporary   = errors.New("Target temporarily unavailable")
-	errPriceCredential      = errors.New("The target rejected the Root token or its price write permission")
+	errPriceCredential      = errors.New("The target rejected the price sync token, source site or IP address")
 	errPriceCapabilities    = errors.New("The target does not support price sync")
 )
 
@@ -46,14 +46,20 @@ func pricePeerIdentity(ctx context.Context, env *model.SyncEnvironment, client *
 	if err != nil {
 		return "", err
 	}
-	if env.RootToken == "" {
-		return "", errors.New("Root token is required")
+	token, err := env.PricingToken()
+	if err != nil {
+		return "", err
+	}
+	source, err := model.PricingSiteID()
+	if err != nil {
+		return "", errors.New("Cannot load target environment")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", errors.New("Invalid target address")
 	}
-	env.SetSyncHeaders(req)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Pricing-Source", source)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", errPricePeerUnreachable
@@ -84,7 +90,7 @@ func TestEnvironmentConnection(ctx context.Context, env *model.SyncEnvironment) 
 	defer client.CloseIdleConnections()
 	remote, err := pricePeerIdentity(ctx, env, client)
 	if err != nil {
-		if !errors.Is(err, errPriceCapabilities) && !strings.HasPrefix(strings.ToLower(env.ApiUrl), "http://") {
+		if !errors.Is(err, model.ErrPricingTokenMissing) && !errors.Is(err, errPriceCapabilities) && !strings.HasPrefix(strings.ToLower(env.ApiUrl), "http://") {
 			return "", err
 		}
 		if err := testEnvironmentStatus(ctx, client, env.ApiUrl); err != nil {
@@ -178,11 +184,11 @@ func deliverPrice(ctx context.Context, job model.PricingDelivery, client *http.C
 	case env.Status != 1:
 		return "paused", model.PriceReply{Message: "Target environment is disabled"}
 	}
-	if issue := env.PricingTargetIssue(); issue != "" {
-		return "blocked", model.PriceReply{Message: issue}
-	}
 	if job.TargetURL != "" && job.TargetURL != strings.TrimRight(env.ApiUrl, "/") {
 		return "blocked", model.PriceReply{Message: model.ErrPricingIdentityChanged.Error()}
+	}
+	if issue := env.PricingTargetIssue(); issue != "" {
+		return "blocked", model.PriceReply{Message: issue}
 	}
 	endpoint, err := priceEndpoint(&env, "/api/sync/pricing/apply")
 	if err != nil {
@@ -242,7 +248,11 @@ func deliverPrice(ctx context.Context, job model.PricingDelivery, client *http.C
 		return "blocked", model.PriceReply{Message: "Invalid target address"}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	env.SetSyncHeaders(req)
+	token, err := env.PricingToken()
+	if err != nil {
+		return "blocked", model.PriceReply{Message: err.Error()}
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Pricing-Source", snapshot.Source)
 	response, err := client.Do(req)
 	if err != nil {

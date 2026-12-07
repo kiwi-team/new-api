@@ -222,6 +222,16 @@ export function alertLabel(value: string, t: TFunction): string {
       return t('Total duration')
     case 'mean':
       return t('Mean')
+    case 'min':
+      return t('Minimum')
+    case 'max':
+      return t('Maximum')
+    case 'p50':
+    case 'p75':
+    case 'p90':
+    case 'p95':
+    case 'p99':
+      return value.toUpperCase()
     case 'complete':
       return t('Complete')
     case 'error':

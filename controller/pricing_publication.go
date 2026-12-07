@@ -21,7 +21,7 @@ func PriceCapabilities(c *gin.Context) {
 }
 
 func ApplyPricingPublication(c *gin.Context) {
-	source := c.GetHeader("X-Pricing-Source")
+	source := c.GetString("pricing_source")
 	var req model.PriceApplyRequest
 	if err := common.DecodeStrictJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), &req); err != nil {
 		c.AbortWithStatus(http.StatusBadRequest)

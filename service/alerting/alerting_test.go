@@ -23,9 +23,15 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/controller"
+	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/alerting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -294,6 +300,8 @@ func TestAlertingDatabaseMatrix(t *testing.T) {
 				}))
 			})
 			t.Run("replicated daily window", testReplicatedAlertWindow)
+			t.Run("upstream rejections trigger channel success rate", testUpstreamChannelSuccessRate)
+			t.Run("streaming first output latency aggregations", testAlertFirstOutputAggregations)
 		})
 	}
 }
@@ -1157,6 +1165,72 @@ func TestAlertFeishuCardUnitsAndObjects(t *testing.T) {
 	}
 }
 
+func TestAlertFeishuCardRuleConditions(t *testing.T) {
+	vault, err := alerting.NewTargetVault("cards", map[string]string{"cards": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("c", 32)))})
+	require.NoError(t, err)
+	sealed, err := vault.Seal(1, "feishu", alerting.TargetSecret{Address: "https://1.1.1.1/fixture"})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, kind, mode, language string
+		condition                  model.AlertCondition
+		value                      int64
+		want, omit                 []string
+	}{
+		{
+			"slow count below trigger on reminder", "unacknowledged", "incident", "zh-CN",
+			model.AlertCondition{Metric: "slow_request_count", Operator: "gt", ThresholdCount: 5, SlowThresholdMS: 3000, RecoveryThresholdCount: 0}, 5,
+			[]string{"慢请求数量\n5", "告警阈值\n> 5", "恢复条件\n≤ 0", "单次慢请求耗时门槛\n> 3 秒", "本次提醒时的评估值"}, nil,
+		},
+		{
+			"first output between thresholds", "repeat", "incident", "zh-CN",
+			model.AlertCondition{Metric: "ttft_ms", Operator: "gte", ThresholdMS: 10000, RecoveryThresholdMS: 5000, RecoverySeconds: 30}, 8275,
+			[]string{"首个有效输出延迟\n8275 ms", "告警阈值\n≥ 10000 ms", "恢复条件\n≤ 5000 ms，持续 30 秒"}, []string{"单次慢请求耗时门槛"},
+		},
+		{
+			"slow ratio recovery", "recovery", "incident", "zh-TW",
+			model.AlertCondition{Metric: "slow_request_rate", Operator: "gt", SlowThresholdMS: 3125, ThresholdBPS: 2000, HoldSeconds: 15, RecoveryThresholdBPS: 250}, 200,
+			[]string{"告警閾值\n> 20%，持續 15 秒", "恢復條件\n≤ 2.5%", "單次慢請求耗時門檻\n> 3.125 秒"}, nil,
+		},
+		{
+			"lower-bound incident", "trigger", "incident", "en",
+			model.AlertCondition{Metric: "success_rate", Operator: "lte", ThresholdBPS: 9500, RecoveryThresholdBPS: 9900, RecoverySeconds: 60}, 9000,
+			[]string{"Alert threshold\n≤ 95%", "Recovery condition\n≥ 99% for 60 s"}, nil,
+		},
+		{
+			"one-shot overdue tasks", "escalation", "once", "en",
+			model.AlertCondition{Metric: "task_overdue", Operator: "gte", ThresholdCount: 1, DeadlineMS: 60000}, 1,
+			[]string{"Alert threshold\n≥ 1", "Age of an unfinished task\n≥ 60 s"}, []string{"Recovery condition", "Duration of a single slow request"},
+		},
+		{
+			"milestone ignores incident timers", "milestone", "milestone", "en",
+			model.AlertCondition{Metric: "spend_net", Operator: "gte", ThresholdUSD: "100", HoldSeconds: 30}, 0,
+			[]string{"Alert threshold\n≥ 100 USD"}, []string{"Recovery condition", "for 30 s"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := common.Marshal(model.AlertRuleSpec{Condition: tc.condition, Trigger: model.AlertTrigger{Mode: tc.mode}})
+			require.NoError(t, err)
+			evidence, err := common.Marshal(map[string]any{"measurement": alerting.Measurement{Value: tc.value, Samples: 35, Status: "complete"}})
+			require.NoError(t, err)
+			event := model.AlertEvent{Kind: tc.kind, RuleConfig: string(config), Evidence: string(evidence)}
+			vault.Client = &http.Client{Transport: alertHTTPTransport{send: func(request *http.Request) (*http.Response, error) {
+				var payload map[string]any
+				require.NoError(t, common.DecodeJson(request.Body, &payload))
+				text := feishuCardContents(payload["card"])
+				for _, want := range tc.want {
+					assert.Contains(t, text, want)
+				}
+				for _, omit := range tc.omit {
+					assert.NotContains(t, text, omit)
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"code":0}`))}, nil
+			}}}
+			_, err = vault.Deliver(t.Context(), model.AlertTarget{OwnerUserID: 1, Type: "feishu", KeyID: "cards", Ciphertext: sealed, Language: tc.language}, event)
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestAlertFeishuCardDetailsAndBounds(t *testing.T) {
 	vault, err := alerting.NewTargetVault("cards", map[string]string{"cards": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("c", 32)))})
 	require.NoError(t, err)
@@ -1513,6 +1587,158 @@ func TestAlertLifecycleWithoutDebugTiming(t *testing.T) {
 	assert.NotNil(t, events[0].TTFTMS)
 }
 
+func TestAlertUpstreamErrors(t *testing.T) {
+	ctx := t.Context()
+	disconnected, cancel := context.WithCancel(ctx)
+	cancel()
+	info := &relaycommon.RelayInfo{}
+	for _, tc := range []struct {
+		status     int
+		body, want string
+	}{
+		{400, `{"error":{"type":"invalid_request_error"}}`, "failure"},
+		{402, `{"error":{"code":"insufficient_balance"}}`, "failure"},
+		{422, `{"error":{"type":"invalid_request_error","message":"invalid thinking.type"}}`, "failure"},
+		{429, `{"error":{"code":"rate_limit_exceeded"}}`, "failure"},
+		{502, "Bad Gateway", "failure"},
+		{504, "Gateway Timeout", "timeout"},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			resp := &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}
+			apiErr := service.RelayErrorHandler(ctx, resp, false)
+			service.ResetStatusCode(apiErr, fmt.Sprintf(`{"%d":400}`, tc.status))
+			wrapped := types.NewErrorWithStatusCode(apiErr, types.ErrorCodeInvalidRequest, 400)
+			assert.Equal(t, tc.want, service.AlertRelayOutcome(ctx, info, wrapped))
+			assert.Equal(t, tc.want, service.AlertRelayOutcome(disconnected, info, wrapped))
+		})
+	}
+	for _, code := range []types.ErrorCode{types.ErrorCodeInvalidRequest, types.ErrorCodeInsufficientUserQuota} {
+		local := types.NewErrorWithStatusCode(errors.New("rejected before upstream"), code, 400)
+		assert.Equal(t, "ignored", service.AlertRelayOutcome(ctx, info, local))
+	}
+	override := relaycommon.NewAPIErrorFromParamOverride(&relaycommon.ParamOverrideReturnError{StatusCode: 422})
+	assert.Equal(t, "ignored", service.AlertRelayOutcome(ctx, info, override))
+	assert.Equal(t, "ignored", service.AlertRelayOutcome(disconnected, info, types.NewError(context.Canceled, types.ErrorCodeDoRequestFailed)))
+
+	t.Run("Responses JSON with HTTP 200", func(t *testing.T) {
+		for _, tc := range []struct{ body, outcome string }{
+			{`{"status":"failed","error":{"code":"insufficient_quota"}}`, "failure"},
+			{`{"status":"failed","error":null}`, "failure"},
+			{`{"status":"completed","error":null}`, "success"},
+		} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-flash"}}
+			resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			_, apiErr := openai.OaiResponsesHandler(c, info, resp)
+			assert.Equal(t, tc.outcome, service.AlertRelayOutcome(ctx, info, apiErr))
+		}
+	})
+
+	t.Run("stream terminal reason", func(t *testing.T) {
+		for reason, outcome := range map[string]string{"content_filter": "failure", "max_output_tokens": "success"} {
+			stream := relaycommon.NewStreamStatus()
+			stream.MarkIncomplete(reason)
+			assert.Equal(t, outcome, service.AlertRelayOutcome(ctx, &relaycommon.RelayInfo{StreamStatus: stream}, nil))
+		}
+	})
+
+	t.Run("error frame followed by DONE", func(t *testing.T) {
+		old := constant.StreamingTimeout
+		constant.StreamingTimeout = 30
+		t.Cleanup(func() { constant.StreamingTimeout = old })
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{IsStream: true, StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-flash"}, RelayFormat: types.RelayFormatOpenAI}
+		resp := &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"error\":{\"type\":\"invalid_request_error\"}}\n\ndata: [DONE]\n\n"))}
+		_, apiErr := openai.OaiStreamHandler(c, info, resp)
+		assert.Equal(t, "failure", service.AlertRelayOutcome(ctx, info, apiErr))
+	})
+
+	t.Run("disconnect after provider rejection", func(t *testing.T) {
+		old := common.AlertingEnabled
+		common.AlertingEnabled = true
+		t.Cleanup(func() { common.AlertingEnabled = old; common.SetAlertHealthSink(nil) })
+		var outcome string
+		common.SetAlertHealthSink(func(_ context.Context, event common.AlertHealthEvent) error {
+			if event.Kind == "finished" {
+				outcome = event.Outcome
+			}
+			return nil
+		})
+		router := gin.New()
+		router.POST("/", middleware.AlertLifecycle(), func(c *gin.Context) {
+			c.Set("id", 1)
+			resp := &http.Response{StatusCode: 422, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error"}}`))}
+			apiErr := service.RelayErrorHandler(c.Request.Context(), resp, false)
+			c.Set("alert_outcome", service.AlertRelayOutcome(c.Request.Context(), info, apiErr))
+		})
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(disconnected, http.MethodPost, "/", nil))
+		assert.Equal(t, "failure", outcome)
+	})
+
+	t.Run("task rejection", func(t *testing.T) {
+		assert.Equal(t, "ignored", service.AlertTaskOutcome(info, &taskdto.TaskError{LocalError: true, StatusCode: 422}))
+		assert.Equal(t, "failure", service.AlertTaskOutcome(info, &taskdto.TaskError{StatusCode: 422}))
+		assert.Equal(t, "timeout", service.AlertTaskOutcome(info, &taskdto.TaskError{StatusCode: 504}))
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		for _, status := range []int{200, 422, 502} {
+			response := &taskdto.MidjourneyResponseWithStatusCode{StatusCode: status, Response: taskdto.MidjourneyResponse{Code: 4}}
+			assert.False(t, service.FinishMidjourneyAttempt(c, nil, response, nil))
+			assert.Equal(t, "failure", c.GetString("alert_outcome"))
+		}
+	})
+}
+
+func testUpstreamChannelSuccessRate(t *testing.T) {
+	ctx := t.Context()
+	channel := model.Channel{Id: 60, Name: "DeepSeek", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeDeepSeek, Models: "deepseek-flash", Group: "default"}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	target := model.AlertTarget{Name: "Test destination", Type: "email", Enabled: true, Revision: 1}
+	require.NoError(t, model.DB.Create(&target).Error)
+	spec := model.AlertRuleSpec{
+		Name: "Channel success rate", Category: "health", Severity: "P1", Enabled: true, ManagementMode: "platform_enforced",
+		Scope:     model.AlertScope{Type: "channel", Selector: "ids", ChannelIDs: []int{60}, GroupMode: "per_entity"},
+		Condition: model.AlertCondition{Metric: "success_rate", Operator: "lt", ThresholdBPS: 9500, RecoveryThresholdBPS: 9900, MinSamples: 5, HoldSeconds: 30, Window: model.AlertWindow{Type: "rolling", DurationSeconds: 300}},
+		Trigger:   model.AlertTrigger{Mode: "incident", RepeatSeconds: 1800}, Notify: model.AlertNotify{TargetIDs: []int64{target.ID}}, Recovery: model.AlertRecovery{Mode: "manual"},
+	}
+	rule, err := alerting.SaveRule(ctx, alerting.Actor{ID: 3, Role: common.RoleRootUser}, 0, 0, 0, spec)
+	require.NoError(t, err)
+	spec, err = model.AlertRuleConfig(*rule)
+	require.NoError(t, err)
+	end := time.Now().Truncate(time.Minute)
+	rule.EffectiveAt = end.Add(-10 * time.Minute).UnixMilli()
+	require.NoError(t, model.DB.Model(rule).Update("effective_at", rule.EffectiveAt).Error)
+	monitored, err := alerting.ResolveTargets(ctx, *rule, spec)
+	require.NoError(t, err)
+	require.Len(t, monitored, 1)
+	key, _, version := model.ResolveChannelModelIdentity(&channel, "deepseek-flash")
+	var facts []model.AlertObservation
+	for i := range 5 {
+		resp := &http.Response{StatusCode: 422, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"Invalid thinking.type","type":"invalid_request_error"}}`))}
+		outcome := service.AlertRelayOutcome(ctx, &relaycommon.RelayInfo{}, service.RelayErrorHandler(ctx, resp, false))
+		at := end.Add(-time.Duration(i+1) * time.Second).UnixMilli()
+		facts = append(facts, model.AlertObservation{ID: model.AlertIdentity("deepseek-422", i), SourceID: model.AlertIdentity("deepseek-attempt", i), Namespace: "health", Kind: "finished", Layer: "channel_attempt", Sequence: 1, OccurredAt: at, StartedAt: at - 10, ChannelID: channel.Id, ModelKey: key, ConfigVersion: version, UserID: 1, TokenID: 11, SampleClass: "production", Outcome: outcome, AttributionCovered: true})
+	}
+	testAlertFeedMinutes(t, end.Add(-5*time.Minute), end, facts)
+	now := end.Add(36 * time.Second)
+	m, err := alerting.Measure(ctx, *rule, spec, monitored[0], now)
+	require.NoError(t, err)
+	require.Equal(t, "complete", m.Status)
+	assert.EqualValues(t, 5, m.Samples)
+	assert.Zero(t, m.Value)
+	engine := alerting.Engine{}
+	require.NoError(t, engine.ApplyMeasurement(ctx, *rule, spec, monitored[0], m, now))
+	var state model.AlertRuleState
+	require.NoError(t, model.DB.Where("rule_id = ?", rule.ID).First(&state).Error)
+	assert.Equal(t, "pending", state.Status)
+	require.NoError(t, engine.ApplyMeasurement(ctx, *rule, spec, monitored[0], m, now.Add(30*time.Second)))
+	var event model.AlertEvent
+	require.NoError(t, model.DB.Where("rule_id = ? AND kind = ?", rule.ID, "trigger").First(&event).Error)
+	assert.Equal(t, now.Add(30*time.Second).UnixMilli(), event.ConditionSatisfiedAt)
+}
+
 func alertRuleFixture(t *testing.T, metric string) (model.AlertRule, model.AlertRuleSpec, alerting.MonitoredTarget) {
 	t.Helper()
 	now := time.Now()
@@ -1801,6 +2027,13 @@ func testAlertRealtimeCoverage(t *testing.T) {
 	assert.Equal(t, "success", terminal.Outcome)
 	assert.Equal(t, channel.Id, terminal.ChannelID)
 	assert.Equal(t, token.Id, terminal.TokenID)
+	require.NoError(t, tracker.AdmitEvent(ctx, "response.create", "inference-2"))
+	tracker.ObserveError(ctx, "session-update")
+	assert.Equal(t, "success", terminal.Outcome)
+	tracker.ObserveError(ctx, "inference-2")
+	assert.Equal(t, "failure", terminal.Outcome)
+	tracker.Observe(ctx, "response.done", "completed", false)
+	assert.Equal(t, "failure", terminal.Outcome)
 	_, _, initialVersion := model.ResolveChannelModelIdentity(&channel, "gpt-realtime")
 	require.NoError(t, model.DB.Model(&channel).Update("base_url", "https://replacement.example.com").Error)
 	assert.ErrorContains(t, tracker.Admit(ctx, "response.create"), "reconnect")
@@ -2954,6 +3187,59 @@ func testAlertWatchdog(t *testing.T) {
 	assert.True(t, jobs[0].Platform)
 }
 
+func testAlertFirstOutputAggregations(t *testing.T) {
+	ctx := t.Context()
+	row, spec, target := alertRuleFixture(t, "ttft_ms")
+	spec.Condition.Stream = new(true)
+	spec.Condition.Aggregation = "max"
+	spec.Condition.ThresholdMS, spec.Condition.RecoveryThresholdMS = 3000, 100
+	spec.Condition.MinSamples, spec.Condition.Window.DurationSeconds = 1, 120
+	actor := alerting.Actor{ID: 3, Role: common.RoleRootUser}
+	saved, err := alerting.SaveRule(ctx, actor, 1, row.ID, row.Revision, spec)
+	require.NoError(t, err)
+	spec, err = model.AlertRuleConfig(*saved)
+	require.NoError(t, err)
+	require.Equal(t, "max", spec.Condition.Aggregation)
+
+	start := time.Now().Truncate(time.Minute).Add(time.Minute)
+	end := start.Add(2 * time.Minute)
+	now := end.Add(36 * time.Second)
+	sample := model.AlertObservation{Namespace: "health", Kind: "finished", Layer: "request", Stream: true, UserID: 1, TokenID: 11, SampleClass: "production", Outcome: "success", AttributionCovered: true, DurationMS: new(int64(12000)), OccurredAt: start.UnixMilli()}
+	facts := []model.AlertObservation{sample} // A finished stream with no observed output.
+	for _, group := range []struct{ ms, count int }{{500, 1}, {501, 1}, {750, 8}, {1000, 5}, {1500, 3}, {3000, 1}, {3001, 1}} {
+		for range group.count {
+			sample.OccurredAt = start.Add(time.Duration(len(facts)%2) * time.Minute).UnixMilli()
+			sample.TTFTMS = new(int64(group.ms))
+			facts = append(facts, sample)
+		}
+	}
+	testAlertFeedMinutes(t, start, end, facts)
+	for _, tc := range []struct {
+		aggregation string
+		value       int64
+	}{{"min", 500}, {"p50", 750}, {"p75", 1000}, {"p90", 1500}, {"max", 3001}} {
+		spec.Condition.Aggregation = tc.aggregation
+		require.NoError(t, alerting.Validate(ctx, actor, 1, &spec))
+		m, err := alerting.Measure(ctx, *saved, spec, target, now)
+		require.NoError(t, err)
+		require.Equal(t, "complete", m.Status, "%s: %s", tc.aggregation, m.Reason)
+		assert.Equal(t, tc.value, m.Value, tc.aggregation)
+		assert.EqualValues(t, 20, m.Samples)
+		assert.EqualValues(t, 1, m.Missing)
+		points, err := alerting.ReplayRule(ctx, *saved, spec, start.UnixMilli(), end.UnixMilli(), 1, now)
+		require.NoError(t, err)
+		require.Len(t, points, 1)
+		assert.Equal(t, tc.value, points[0].Measurement.Value)
+		assert.Equal(t, tc.aggregation == "max", points[0].Matched)
+	}
+	// 3000 and 3001 share a histogram bin. One slow stream still triggers max.
+	engine := alerting.Engine{BootID: "test-worker"}
+	require.NoError(t, engine.Evaluate(ctx, now))
+	var triggers int64
+	require.NoError(t, model.DB.Model(&model.AlertEvent{}).Where("rule_id = ? AND kind = ?", saved.ID, "trigger").Count(&triggers).Error)
+	assert.EqualValues(t, 1, triggers)
+}
+
 func testAlertSlowChannelCalibration(t *testing.T) {
 	ctx := context.Background()
 	end := time.Now().Truncate(time.Minute)
@@ -3003,7 +3289,11 @@ func testAlertSlowChannelCalibration(t *testing.T) {
 		for _, aggregation := range []struct {
 			name string
 			want int64
-		}{{"mean", tc.mean}, {"p95", tc.p95}, {"p99", tc.p99}} {
+		}{
+			{"mean", tc.mean}, {"p95", tc.p95}, {"p99", tc.p99},
+			{"min", int64(tc.distribution[0][1])},
+			{"max", int64(tc.distribution[len(tc.distribution)-1][1])},
+		} {
 			spec.Condition.Aggregation = aggregation.name
 			m, err := alerting.Measure(ctx, rule, spec, targets[0], now)
 			require.NoError(t, err)

@@ -44,8 +44,16 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // Casbin-guarded routes declare themselves through
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
-	"GET /api/sync/pricing/capabilities":           accessTokenScopeRule("option:write"),
-	"POST /api/sync/pricing/apply":                 accessTokenScopeRule("option:write"),
+	"GET /api/option/object_storage":           accessTokenSessionRule,
+	"PUT /api/option/object_storage":           accessTokenSessionRule,
+	"POST /api/option/object_storage/test":     accessTokenSessionRule,
+	"POST /api/option/object_storage/activate": accessTokenSessionRule,
+	"POST /api/option/object_storage/disable":  accessTokenSessionRule,
+
+	"GET /api/sync/environments/:id/price-token":   accessTokenSessionRule,
+	"POST /api/sync/environments/:id/price-token":  accessTokenSessionRule,
+	"GET /api/sync/price-authorizations":           accessTokenSessionRule,
+	"PUT /api/sync/price-authorizations":           accessTokenSessionRule,
 	"GET /api/sync/pricing-targets":                accessTokenScopeRule("option:read"),
 	"GET /api/sync/price-publications":             accessTokenScopeRule("option:read"),
 	"GET /api/sync/price-publications/:id":         accessTokenScopeRule("option:read"),
@@ -193,7 +201,6 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/sync/channels/preview":                            accessTokenLegacyRule,
 	"POST /api/sync/environments":                                accessTokenLegacyRule,
 	"POST /api/sync/environments/:id/test":                       accessTokenLegacyRule,
-	"POST /api/sync/model-prices":                                accessTokenLegacyRule,
 	"POST /api/token/batch/group":                                accessTokenLegacyRule,
 	"POST /api/token/batch/models":                               accessTokenLegacyRule,
 	"POST /api/user/batch/delete":                                accessTokenLegacyRule,

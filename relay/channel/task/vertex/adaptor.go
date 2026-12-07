@@ -451,7 +451,7 @@ func (a *TaskAdaptor) FetchTask(baseUrl, key string, body map[string]any, proxy 
 
 func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
 	// Omni interactions API has a different response shape. ParseOmniTaskResult already
-	// uploads the generated video to S3 and sets ti.Url to the S3 address on success.
+	// uploads the generated video to object storage and sets ti.Url to its delivery address on success.
 	if geminitask.IsOmniResponseBody(respBody) {
 		return geminitask.ParseOmniTaskResult(respBody)
 	}
@@ -489,7 +489,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 				}
 			}
 			ti.Url = "data:" + mime + ";base64," + v0.BytesBase64Encoded
-			file, err := service.SimpleUploadToS3(context.Background(), ti.Url)
+			file, err := service.UploadMedia(context.Background(), ti.Url)
 			if err == nil {
 				ti.Url = file
 			}
@@ -506,7 +506,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 			mime = "video/" + enc
 		}
 		ti.Url = "data:" + mime + ";base64," + op.Response.BytesBase64Encoded
-		file, err := service.SimpleUploadToS3(context.Background(), ti.Url)
+		file, err := service.UploadMedia(context.Background(), ti.Url)
 		if err == nil {
 			ti.Url = file
 		}
@@ -522,7 +522,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 			mime = "video/" + enc
 		}
 		ti.Url = "data:" + mime + ";base64," + op.Response.Video
-		if file, err := service.SimpleUploadToS3(context.Background(), ti.Url); err == nil {
+		if file, err := service.UploadMedia(context.Background(), ti.Url); err == nil {
 			ti.Url = file
 		}
 		return ti, nil

@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,12 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 )
 
 const (
-	SyncTypeChannel    = "channel"
-	SyncTypeModelPrice = "model_price"
+	SyncTypeChannel = "channel"
 
 	SyncStatusSuccess = 1
 	SyncStatusFailed  = 2
@@ -59,12 +58,15 @@ func NewSyncClient(env *model.SyncEnvironment) *SyncClient {
 }
 
 // doRequest 发送HTTP请求到目标环境
-func (c *SyncClient) doRequest(method, path string, body interface{}) ([]byte, error) {
+func (c *SyncClient) doRequest(method, path string, body any) ([]byte, error) {
+	if c.env.RootToken == "" {
+		return nil, errors.New("Root token is required")
+	}
 	url := strings.TrimRight(c.env.ApiUrl, "/") + path
 
 	var reqBody io.Reader
 	if body != nil {
-		jsonData, err := json.Marshal(body)
+		jsonData, err := common.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("序列化请求体失败: %v", err)
 		}
@@ -149,7 +151,7 @@ func (c *SyncClient) SearchChannelByKeyAndType(key string, channelType int) (*mo
 			Total int              `json:"total"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
+	if err := common.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("解析响应失败: %v", err)
 	}
 
@@ -182,7 +184,7 @@ func (c *SyncClient) SearchAllChannelsByKeyAndType(key string, channelType int) 
 			Total int              `json:"total"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
+	if err := common.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("解析响应失败: %v", err)
 	}
 
@@ -223,7 +225,7 @@ func (c *SyncClient) CreateChannel(channel *model.Channel) error {
 		Success bool   `json:"success"`
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
+	if err := common.Unmarshal(respBody, &result); err != nil {
 		return fmt.Errorf("解析响应失败: %v", err)
 	}
 
@@ -245,7 +247,7 @@ func (c *SyncClient) UpdateChannel(channel *model.Channel) error {
 		Success bool   `json:"success"`
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
+	if err := common.Unmarshal(respBody, &result); err != nil {
 		return fmt.Errorf("解析响应失败: %v", err)
 	}
 
@@ -449,180 +451,4 @@ func SyncChannelsToEnvironment(channels []*model.Channel, env *model.SyncEnviron
 	}
 
 	return result
-}
-
-// UpdateOption 更新目标环境的配置项
-func (c *SyncClient) UpdateOption(key string, value string) error {
-	req := map[string]interface{}{
-		"key":   key,
-		"value": value,
-	}
-
-	respBody, err := c.doRequest("PUT", "/api/option/", req)
-	if err != nil {
-		return err
-	}
-
-	var result struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return fmt.Errorf("解析响应失败: %v", err)
-	}
-
-	if !result.Success {
-		return fmt.Errorf("更新配置失败: %s", result.Message)
-	}
-
-	return nil
-}
-
-// SyncModelPricesToEnvironment 同步模型价格到指定环境
-func SyncModelPricesToEnvironment(modelRatio, modelPrice, completionRatio string, env *model.SyncEnvironment) *SyncResult {
-	result := &SyncResult{
-		EnvironmentId:   env.Id,
-		EnvironmentName: env.Name,
-		Success:         true,
-	}
-
-	client := NewSyncClient(env)
-
-	// 同步ModelRatio
-	if modelRatio != "" {
-		if err := client.UpdateOption("ModelRatio", modelRatio); err != nil {
-			result.Success = false
-			result.Error = fmt.Sprintf("同步ModelRatio失败: %v", err)
-			return result
-		}
-	}
-
-	// 同步ModelPrice
-	if modelPrice != "" {
-		if err := client.UpdateOption("ModelPrice", modelPrice); err != nil {
-			result.Success = false
-			result.Error = fmt.Sprintf("同步ModelPrice失败: %v", err)
-			return result
-		}
-	}
-
-	// 同步CompletionRatio
-	if completionRatio != "" {
-		if err := client.UpdateOption("CompletionRatio", completionRatio); err != nil {
-			result.Success = false
-			result.Error = fmt.Sprintf("同步CompletionRatio失败: %v", err)
-			return result
-		}
-	}
-
-	return result
-}
-
-// GetOption 获取目标环境的配置项
-func (c *SyncClient) GetOption(key string) (string, error) {
-	respBody, err := c.doRequest("GET", "/api/option/", nil)
-	if err != nil {
-		return "", err
-	}
-
-	var result struct {
-		Success bool `json:"success"`
-		Data    []struct {
-			Key   string `json:"key"`
-			Value string `json:"value"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return "", fmt.Errorf("解析响应失败: %v", err)
-	}
-
-	if !result.Success {
-		return "", fmt.Errorf("获取配置失败")
-	}
-
-	for _, opt := range result.Data {
-		if opt.Key == key {
-			return opt.Value, nil
-		}
-	}
-
-	return "", nil
-}
-
-// SyncModelPricesIncrementalToEnvironment 增量同步模型价格到指定环境（合并模式）
-func SyncModelPricesIncrementalToEnvironment(modelRatio, modelPrice, completionRatio string, env *model.SyncEnvironment) *SyncResult {
-	result := &SyncResult{
-		EnvironmentId:   env.Id,
-		EnvironmentName: env.Name,
-		Success:         true,
-	}
-
-	client := NewSyncClient(env)
-
-	// 增量同步 ModelRatio
-	if modelRatio != "" {
-		if err := mergeAndUpdateOption(client, "ModelRatio", modelRatio); err != nil {
-			result.Success = false
-			result.Error = fmt.Sprintf("同步ModelRatio失败: %v", err)
-			return result
-		}
-	}
-
-	// 增量同步 ModelPrice
-	if modelPrice != "" {
-		if err := mergeAndUpdateOption(client, "ModelPrice", modelPrice); err != nil {
-			result.Success = false
-			result.Error = fmt.Sprintf("同步ModelPrice失败: %v", err)
-			return result
-		}
-	}
-
-	// 增量同步 CompletionRatio
-	if completionRatio != "" {
-		if err := mergeAndUpdateOption(client, "CompletionRatio", completionRatio); err != nil {
-			result.Success = false
-			result.Error = fmt.Sprintf("同步CompletionRatio失败: %v", err)
-			return result
-		}
-	}
-
-	return result
-}
-
-// mergeAndUpdateOption 合并并更新配置项
-func mergeAndUpdateOption(client *SyncClient, key string, newValue string) error {
-	// 获取目标环境的当前配置
-	existingValue, err := client.GetOption(key)
-	if err != nil {
-		return fmt.Errorf("获取目标环境配置失败: %v", err)
-	}
-
-	// 解析现有配置
-	existingMap := make(map[string]float64)
-	if existingValue != "" {
-		if err := json.Unmarshal([]byte(existingValue), &existingMap); err != nil {
-			// 如果解析失败，使用空map
-			existingMap = make(map[string]float64)
-		}
-	}
-
-	// 解析新配置
-	newMap := make(map[string]float64)
-	if err := json.Unmarshal([]byte(newValue), &newMap); err != nil {
-		return fmt.Errorf("解析新配置失败: %v", err)
-	}
-
-	// 合并配置（新值覆盖旧值）
-	for k, v := range newMap {
-		existingMap[k] = v
-	}
-
-	// 序列化合并后的配置
-	mergedBytes, err := json.Marshal(existingMap)
-	if err != nil {
-		return fmt.Errorf("序列化合并配置失败: %v", err)
-	}
-
-	// 更新配置
-	return client.UpdateOption(key, string(mergedBytes))
 }

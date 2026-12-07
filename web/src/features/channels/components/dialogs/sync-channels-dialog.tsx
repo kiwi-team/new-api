@@ -34,7 +34,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-
 import { getEnabledSyncEnvironments } from '@/features/sync-environments/api'
 
 import {
@@ -81,6 +80,8 @@ export function SyncChannelsDialog({
   const environmentsQuery = useQuery({
     queryKey: ['channels', 'sync-environments'],
     queryFn: getEnabledSyncEnvironments,
+    select: (environments) =>
+      environments.filter((env) => env.has_root_token !== false),
     enabled: open,
   })
 

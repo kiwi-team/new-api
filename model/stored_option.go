@@ -34,7 +34,7 @@ func IsGroupedOption(key string) bool {
 
 func IsManagedOption(key string) bool {
 	trimmed := strings.TrimSpace(key)
-	if IsPricingSyncOption(trimmed) || strings.HasPrefix(strings.ToLower(trimmed), "payment_setting.compliance_") {
+	if IsStorageOption(trimmed) || IsPricingSyncOption(trimmed) || strings.HasPrefix(strings.ToLower(trimmed), "payment_setting.compliance_") {
 		return true
 	}
 	// Preserve dedicated writers even on case-insensitive database collations.
@@ -53,8 +53,20 @@ func IsManagedOption(key string) bool {
 }
 
 func SearchStoredOptions(ctx context.Context, keyword string, page *common.PageInfo) error {
-	q := DB.WithContext(ctx).Model(&Option{}).
-		Where("LOWER(TRIM("+commonKeyCol+")) NOT IN ?", []string{strings.ToLower(syncSiteIdentity), "pricing_sync_site_id", "pricing_sync_targets"})
+	// SQL TRIM has different whitespace semantics from Go across the three
+	// engines. Identify historical spellings by key before searching values,
+	// so neither result rows nor their counts can disclose a protected value.
+	db := DB.WithContext(ctx).Model(&Option{}).Session(&gorm.Session{})
+	var candidates []string
+	if err := db.Where("LOWER("+commonKeyCol+") LIKE ? OR LOWER("+commonKeyCol+") LIKE ?", "%s3%", "%"+ObjectStorageOption+"%").Pluck("key", &candidates).Error; err != nil {
+		return err
+	}
+	hidden := slices.DeleteFunc(candidates, func(k string) bool { return !IsStorageOption(k) })
+	q := db.Where("LOWER(TRIM("+commonKeyCol+")) NOT IN ?", storageOptionKeys).
+		Where("LOWER(TRIM("+commonKeyCol+")) NOT IN ?", []string{strings.ToLower(syncSiteIdentity), strings.ToLower(PricingTokensOption), "pricing_sync_site_id", "pricing_sync_targets"})
+	if len(hidden) > 0 {
+		q = q.Where(commonKeyCol+" NOT IN ?", hidden)
+	}
 	if keyword != "" {
 		pattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(keyword) + "%"
 		q = q.Where("(LOWER("+commonKeyCol+") LIKE LOWER(?) ESCAPE '!' OR LOWER(value) LIKE LOWER(?) ESCAPE '!')", pattern, pattern)

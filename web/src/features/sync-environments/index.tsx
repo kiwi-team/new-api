@@ -45,6 +45,7 @@ import {
   getSyncEnvironments,
   testSyncEnvironment,
 } from './api'
+import { PriceCredentialsDialog } from './components/price-credentials-dialog'
 import { SyncEnvironmentMutateDialog } from './components/sync-environment-mutate-dialog'
 import { SyncLogsTab } from './components/sync-logs-tab'
 import { SYNC_ENVIRONMENT_STATUS, type SyncEnvironment } from './types'
@@ -61,6 +62,9 @@ export function SyncEnvironmentsPage() {
     currentRow?: SyncEnvironment
   } | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<SyncEnvironment | null>(null)
+  const [credentials, setCredentials] = useState<
+    SyncEnvironment | 'incoming' | null
+  >(null)
   const [testingId, setTestingId] = useState<number | null>(null)
 
   const environmentsQuery = useQuery({
@@ -116,6 +120,13 @@ export function SyncEnvironmentsPage() {
             >
               <RefreshCw className='h-4 w-4' />
               {t('Refresh')}
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => setCredentials('incoming')}
+            >
+              {t('Incoming price authorizations')}
             </Button>
             <Button size='sm' onClick={() => setMutateState({})}>
               <Plus className='h-4 w-4' />
@@ -219,6 +230,13 @@ export function SyncEnvironmentsPage() {
                           <Button
                             variant='outline'
                             size='sm'
+                            onClick={() => setCredentials(environment)}
+                          >
+                            {t('Price sync token')}
+                          </Button>
+                          <Button
+                            variant='outline'
+                            size='sm'
                             disabled={testingId === environment.id}
                             onClick={() => void handleTest(environment)}
                           >
@@ -253,6 +271,13 @@ export function SyncEnvironmentsPage() {
           </div>
         </SectionPageLayout.Content>
       </SectionPageLayout>
+
+      {credentials !== null && (
+        <PriceCredentialsDialog
+          environment={credentials === 'incoming' ? undefined : credentials}
+          onClose={() => setCredentials(null)}
+        />
+      )}
 
       {mutateState !== null && (
         <SyncEnvironmentMutateDialog

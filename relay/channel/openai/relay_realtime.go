@@ -133,7 +133,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					}
 				}
 
-				if err := tracker.Admit(c.Request.Context(), realtimeEvent.Type); err != nil {
+				if err := tracker.AdmitEvent(c.Request.Context(), realtimeEvent.Type, realtimeEvent.EventId); err != nil {
 					errChan <- err
 					return
 				}
@@ -193,7 +193,11 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					return
 				}
 
-				tracker.Observe(c.Request.Context(), realtimeEvent.Type, gjson.GetBytes(message, "response.status").String(), realtimeEvent.Delta != "")
+				if realtimeEvent.Type == dto.RealtimeEventTypeError {
+					tracker.ObserveError(c.Request.Context(), gjson.GetBytes(message, "error.event_id").String())
+				} else {
+					tracker.Observe(c.Request.Context(), realtimeEvent.Type, gjson.GetBytes(message, "response.status").String(), realtimeEvent.Delta != "")
+				}
 				// quota is what a response.done was charged.
 				quota := 0
 				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {

@@ -24,6 +24,7 @@ func GetSyncEnvironments(c *gin.Context) {
 
 	// 隐藏敏感信息
 	for _, env := range environments {
+		env.HasRootToken = env.RootToken != ""
 		env.RootToken = ""
 	}
 
@@ -46,6 +47,7 @@ func GetEnabledSyncEnvironments(c *gin.Context) {
 
 	// 隐藏敏感信息
 	for _, env := range environments {
+		env.HasRootToken = env.RootToken != ""
 		env.RootToken = ""
 	}
 

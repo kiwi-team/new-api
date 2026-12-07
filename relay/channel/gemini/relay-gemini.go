@@ -1370,7 +1370,7 @@ func responseGeminiChat2OpenAI(c *gin.Context, response *dto.GeminiChatResponse)
 					// 	texts = append(texts, fmt.Sprintf("[media](data:%s;base64,%s)", part.InlineData.MimeType, part.InlineData.Data))
 					// }
 					if strings.HasPrefix(part.InlineData.MimeType, "image") {
-						url, err := service.SimpleUploadToS3(c.Request.Context(), part.InlineData.Data)
+						url, err := service.UploadMedia(c.Request.Context(), part.InlineData.Data)
 						if err != nil {
 							fmt.Printf("upload image to s3 failed url: %s, err: %v\n", url, err)
 							image = &dto.MessageImageUrl{
@@ -1410,7 +1410,7 @@ func responseGeminiChat2OpenAI(c *gin.Context, response *dto.GeminiChatResponse)
 									texts = append(texts, txt)
 								}
 								if imgUrl != "" {
-									imgUrl1, err := service.SimpleUploadToS3(c.Request.Context(), imgUrl)
+									imgUrl1, err := service.UploadMedia(c.Request.Context(), imgUrl)
 									if err == nil {
 										imgUrl = imgUrl1
 									}

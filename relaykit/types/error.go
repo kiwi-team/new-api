@@ -110,6 +110,11 @@ type NewAPIError struct {
 	errorCode      ErrorCode
 	StatusCode     int
 	Metadata       json.RawMessage
+	// UpstreamStatusCode is the original HTTP status of a rejected provider
+	// response, before any channel status mapping. Zero means unspecified.
+	UpstreamStatusCode int `json:"-"`
+	// LocalError identifies gateway-generated errors presented in a provider's wire format.
+	LocalError bool `json:"-"`
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.

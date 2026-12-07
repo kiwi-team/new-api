@@ -355,7 +355,7 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
-	if IsPricingSyncOption(key) {
+	if IsPricingSyncOption(key) || IsStorageOption(key) {
 		return errors.New("Invalid parameters")
 	}
 	if key == "DataExportEnabled" || key == model_setting.GeminiFileRoutingKey || key == model_setting.LargeFileChannelsKey {
@@ -384,7 +384,7 @@ func UpdateOption(key string, value string) error {
 	if err := DB.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
 		return err
 	}
-	if IsPricingSyncOption(option.Key) {
+	if IsPricingSyncOption(option.Key) || IsStorageOption(option.Key) {
 		return errors.New("Invalid parameters")
 	}
 	option.Value = value
@@ -413,7 +413,7 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 		return nil
 	}
 	for key := range values {
-		if IsPricingSyncOption(key) {
+		if IsPricingSyncOption(key) || IsStorageOption(key) {
 			return errors.New("Invalid parameters")
 		}
 	}
@@ -456,7 +456,7 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
 			}
-			if IsPricingSyncOption(option.Key) {
+			if IsPricingSyncOption(option.Key) || IsStorageOption(option.Key) {
 				return errors.New("Invalid parameters")
 			}
 			if k == "DataExportEnabled" && option.Value != v {
@@ -487,7 +487,7 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 }
 
 func updateOptionMap(key string, value string) (err error) {
-	if IsPricingSyncOption(key) || key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
+	if strings.EqualFold(strings.TrimSpace(key), ObjectStorageOption) || IsPricingSyncOption(key) || key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
 		common.OptionMapRWMutex.Unlock()
@@ -495,7 +495,7 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
-	if persistedOptionKeys != nil && !IsManagedOption(key) && !IsGroupedOption(key) {
+	if persistedOptionKeys != nil && (!IsManagedOption(key) || IsStorageOption(key)) && !IsGroupedOption(key) {
 		persistedOptionKeys[key] = struct{}{}
 	}
 	return applyOptionValueLocked(key, value)

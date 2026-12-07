@@ -49,9 +49,9 @@ func aliAudioHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rela
 			http.StatusInternalServerError,
 		), nil
 	}
-	s3Url, err := service.SimpleUploadToS3(c, audioURL)
+	storedURL, err := service.UploadMedia(c, audioURL)
 	if err == nil {
-		audioURL = s3Url
+		audioURL = storedURL
 	}
 	common.SetContextKey(c, constant.ContextKeyAudioUrl, audioURL)
 	common.ApiSuccess(c, gin.H{

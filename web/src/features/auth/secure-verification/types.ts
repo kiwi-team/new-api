@@ -25,6 +25,8 @@ export type VerificationMethod =
   | 'oauth'
   | 'session'
 export type SecurityProofScope =
+  | 'object_storage.manage'
+  | 'pricing.credential.manage'
   | 'alert.manage'
   | 'channel.key.read'
   | 'passkey.register'
@@ -63,6 +65,11 @@ export type VerificationOperation =
         operation: 'save' | 'release'
       }
     }
+  | {
+      scope: 'pricing.credential.manage'
+      context: { environment_id: number; change_hash: string }
+    }
+  | { scope: 'object_storage.manage'; context: { change_hash: string } }
   | { scope: 'channel.key.read'; context: { channel_id: number } }
   | {
       scope: 'account.binding.bind'
@@ -104,6 +111,8 @@ export type VerificationOperation =
   | {
       scope: Exclude<
         SecurityProofScope,
+        | 'object_storage.manage'
+        | 'pricing.credential.manage'
         | 'alert.manage'
         | 'channel.key.read'
         | 'account.binding.bind'

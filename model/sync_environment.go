@@ -14,16 +14,19 @@ import (
 
 // SyncEnvironment 同步环境配置
 type SyncEnvironment struct {
-	Id            int    `json:"id"`
-	Name          string `json:"name" gorm:"type:varchar(128);not null"`
-	ApiUrl        string `json:"api_url" gorm:"type:varchar(512);not null"`
-	RootToken     string `json:"root_token,omitempty" gorm:"type:varchar(512);not null"`
-	NewApiUser    string `json:"new_api_user" gorm:"type:varchar(256);not null"`
-	PricingSiteID string `json:"-" gorm:"size:128"`
-	Status        int    `json:"status" gorm:"default:1"` // 1=启用, 2=禁用
-	Remark        string `json:"remark" gorm:"type:varchar(512)"`
-	CreatedTime   int64  `json:"created_time" gorm:"bigint"`
-	UpdatedTime   int64  `json:"updated_time" gorm:"bigint"`
+	Id                     int    `json:"id"`
+	Name                   string `json:"name" gorm:"type:varchar(128);not null"`
+	ApiUrl                 string `json:"api_url" gorm:"type:varchar(512);not null"`
+	RootToken              string `json:"root_token,omitempty" gorm:"type:varchar(512);not null"`
+	NewApiUser             string `json:"new_api_user" gorm:"type:varchar(256);not null"`
+	ClearRootToken         bool   `json:"clear_root_token,omitempty" gorm:"-"`
+	HasRootToken           bool   `json:"has_root_token" gorm:"-"`
+	PricingTokenCiphertext string `json:"-" gorm:"type:text"`
+	PricingSiteID          string `json:"-" gorm:"size:128"`
+	Status                 int    `json:"status" gorm:"default:1"` // 1=启用, 2=禁用
+	Remark                 string `json:"remark" gorm:"type:varchar(512)"`
+	CreatedTime            int64  `json:"created_time" gorm:"bigint"`
+	UpdatedTime            int64  `json:"updated_time" gorm:"bigint"`
 }
 
 func (SyncEnvironment) TableName() string {
@@ -69,10 +72,7 @@ func (env *SyncEnvironment) Insert() error {
 	if env.ApiUrl == "" {
 		return errors.New("API地址不能为空")
 	}
-	if env.RootToken == "" {
-		return errors.New("Root Token不能为空")
-	}
-	if env.NewApiUser == "" {
+	if env.RootToken != "" && env.NewApiUser == "" {
 		return errors.New("new-api-user不能为空")
 	}
 	env.CreatedTime = common.GetTimestamp()
@@ -91,16 +91,28 @@ func (env *SyncEnvironment) Update() error {
 			return err
 		}
 		changedURL := env.ApiUrl != "" && strings.TrimRight(env.ApiUrl, "/") != strings.TrimRight(old.ApiUrl, "/")
-		if env.RootToken == "" && changedURL {
+		if env.ClearRootToken {
+			if env.RootToken != "" {
+				return errors.New("Invalid parameters")
+			}
+			env.NewApiUser = ""
+			if err := tx.Model(&old).Updates(map[string]any{"root_token": "", "new_api_user": ""}).Error; err != nil {
+				return err
+			}
+		}
+		if env.RootToken != "" && old.NewApiUser == "" && env.NewApiUser == "" {
+			return errors.New("new-api-user不能为空")
+		}
+		if !env.ClearRootToken && env.RootToken == "" && old.RootToken != "" && changedURL {
 			return errors.New("Root token is required")
 		}
 		if changedURL {
-			if err := tx.Model(&old).Update("pricing_site_id", "").Error; err != nil {
+			if err := tx.Model(&old).Updates(map[string]any{"pricing_site_id": "", "pricing_token_ciphertext": ""}).Error; err != nil {
 				return err
 			}
 		}
 		env.UpdatedTime = common.GetTimestamp()
-		return tx.Model(&old).Omit("PricingSiteID").Updates(env).Error
+		return tx.Model(&old).Omit("PricingSiteID", "PricingTokenCiphertext").Updates(env).Error
 	})
 }
 
@@ -119,14 +131,23 @@ func (env *SyncEnvironment) UpdateStatus(status int) error {
 
 // PricingTargetIssue returns a displayable reason an environment cannot be selected.
 func (env *SyncEnvironment) PricingTargetIssue() string {
-	if strings.TrimSpace(env.RootToken) == "" {
-		return "Root token is required"
+	if err := env.validatePricingAddress(); err != nil {
+		return err.Error()
 	}
-	u, err := url.Parse(env.ApiUrl)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "Target HTTPS address is not allowed"
+	if _, err := env.PricingToken(); err != nil {
+		return err.Error()
 	}
 	return ""
+}
+
+var ErrPricingAddress = errors.New("Target HTTPS address is not allowed")
+
+func (env *SyncEnvironment) validatePricingAddress() error {
+	u, err := url.Parse(env.ApiUrl)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ErrPricingAddress
+	}
+	return nil
 }
 
 // BindPricingSite pins the identity returned by the authenticated deployment to this environment.
@@ -146,7 +167,7 @@ func (env *SyncEnvironment) BindPricingSite(ctx context.Context, site string) er
 	})
 }
 
-// SetSyncHeaders supplies the same registered credentials to management and pricing requests.
+// SetSyncHeaders supplies the registered Root credentials to channel-management requests.
 func (env *SyncEnvironment) SetSyncHeaders(req *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+env.RootToken)
 	req.Header.Set("new-api-user", env.NewApiUser)

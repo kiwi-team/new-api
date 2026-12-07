@@ -1116,7 +1116,7 @@ export function RuleEditor(props: Props) {
                   select(
                     'aggregation',
                     'Aggregation',
-                    ['mean', 'p95', 'p99'].map((value) => ({
+                    props.catalog.aggregations.map((value) => ({
                       value,
                       label: value,
                     }))

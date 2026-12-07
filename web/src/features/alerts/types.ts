@@ -231,6 +231,7 @@ export type Catalog = {
   shadow_mode?: boolean
   scopes: AlertScope[]
   metrics: string[]
+  aggregations: string[]
   target_types: string[]
   enabled: boolean
   actions_enabled: boolean

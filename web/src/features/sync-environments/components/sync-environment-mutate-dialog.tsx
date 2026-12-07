@@ -38,6 +38,7 @@ type FormValues = {
   root_token: string
   new_api_user: string
   remark: string
+  clear_root_token: boolean
   enabled: boolean
 }
 
@@ -63,6 +64,7 @@ export function SyncEnvironmentMutateDialog({
       name: '',
       api_url: '',
       root_token: '',
+      clear_root_token: false,
       new_api_user: '',
       remark: '',
       enabled: true,
@@ -77,6 +79,7 @@ export function SyncEnvironmentMutateDialog({
       // The API never returns the stored token, so editing starts blank and
       // an empty value means "keep the existing one".
       root_token: '',
+      clear_root_token: false,
       new_api_user: currentRow?.new_api_user ?? '',
       remark: currentRow?.remark ?? '',
       enabled: currentRow
@@ -86,19 +89,13 @@ export function SyncEnvironmentMutateDialog({
   }, [currentRow, form, open])
 
   const handleSubmit = async (values: FormValues) => {
-    const token = values.root_token.trim()
+    const token = values.clear_root_token ? '' : values.root_token.trim()
     const address = values.api_url.trim().replace(/\/+$/, '')
-    if (
-      !token &&
-      (!currentRow || address !== currentRow.api_url.replace(/\/+$/, ''))
-    ) {
-      form.setError('root_token', { message: t('Root token is required') })
-      return
-    }
     const payload = {
       name: values.name.trim(),
       api_url: address,
       ...(token ? { root_token: token } : {}),
+      ...(values.clear_root_token ? { clear_root_token: true } : {}),
       new_api_user: values.new_api_user.trim(),
       remark: values.remark,
       status: values.enabled
@@ -168,33 +165,45 @@ export function SyncEnvironmentMutateDialog({
           />
         </div>
         <div className='grid gap-1.5'>
-          <Label htmlFor='env-token'>
-            {t('Root token')} {isEdit ? '' : '*'}
-          </Label>
+          <Label htmlFor='env-token'>{t('Root token')}</Label>
           <Input
             id='env-token'
             type='password'
+            disabled={form.watch('clear_root_token')}
             autoComplete='new-password'
             placeholder={
               isEdit ? t('Leave empty to keep the current token') : undefined
             }
             {...form.register('root_token')}
           />
-          {form.formState.errors.root_token?.message && (
-            <p className='text-destructive text-xs'>
-              {form.formState.errors.root_token.message}
-            </p>
+          {currentRow?.has_root_token && (
+            <div className='flex items-center gap-2'>
+              <Switch
+                id='remove-env-root'
+                checked={form.watch('clear_root_token')}
+                onCheckedChange={(v) => form.setValue('clear_root_token', v)}
+              />
+              <Label htmlFor='remove-env-root'>
+                {t('Remove stored Root token')}
+              </Label>
+            </div>
           )}
         </div>
         <div className='grid gap-1.5'>
-          <Label htmlFor='env-user'>{t('New-API user ID')} *</Label>
+          <Label htmlFor='env-user'>{t('New-API user ID')}</Label>
           <Input
             id='env-user'
             placeholder='1'
-            {...form.register('new_api_user', { required: true })}
+            {...form.register('new_api_user', {
+              required:
+                !form.watch('clear_root_token') &&
+                !!form.watch('root_token').trim(),
+            })}
           />
           <p className='text-muted-foreground text-xs'>
-            {t('Sent as the New-API-User header on the target deployment')}
+            {t(
+              'Root credentials are only needed for channel sync. For prices, save the environment and generate a price sync token.'
+            )}
           </p>
         </div>
         <div className='grid gap-1.5'>

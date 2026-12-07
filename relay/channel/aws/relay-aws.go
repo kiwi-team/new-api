@@ -33,17 +33,6 @@ import (
 
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
 
-// getAwsErrorStatusCode extracts HTTP status code from AWS SDK error
-func getAwsErrorStatusCode(err error) int {
-	// Check for HTTP response error which contains status code
-	var httpErr interface{ HTTPStatusCode() int }
-	if errors.As(err, &httpErr) {
-		return httpErr.HTTPStatusCode()
-	}
-	// Default to 500 if we can't determine the status code
-	return http.StatusInternalServerError
-}
-
 func newAwsInvokeContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if common.RelayTimeout <= 0 {
 		return context.WithCancel(parent)
@@ -56,12 +45,23 @@ func newAwsInvokeError(requestContext context.Context, err error, operation stri
 	if requestContext.Err() != nil {
 		options = append(options, types.ErrOptionWithSkipRetry())
 	}
-	return types.NewOpenAIError(
+	status := http.StatusInternalServerError
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) {
+		status = httpErr.HTTPStatusCode()
+	}
+	apiErr := types.NewOpenAIError(
 		errors.Wrap(err, operation),
 		types.ErrorCodeAwsInvokeError,
-		getAwsErrorStatusCode(err),
+		status,
 		options...,
 	)
+	if httpErr != nil && status >= 400 {
+		apiErr.UpstreamStatusCode = status
+	} else if errors.Is(err, context.Canceled) {
+		apiErr.LocalError = true
+	}
+	return apiErr
 }
 
 func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.Client, error) {

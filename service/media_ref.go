@@ -162,9 +162,9 @@ func InlineOpenAIChatMediaURLs(c *gin.Context, request *dto.GeneralOpenAIRequest
 
 // ResolveRemoteMediaRef 返回一个上游可直接拉取的远程地址。
 //
-// 已经是 http(s):// / gs:// / oss:// 的原样返回；data URI 与裸 base64 会先上传到 S3
-// 再返回 S3 地址。用于只接受远程地址的上游（如阿里 wan2.7 的参考视频）。
-// 未配置 S3 时上传会失败，此时返回错误，由调用方转成 400 提示用户改传 URL。
+// 已经是 http(s):// / gs:// / oss:// 的原样返回；data URI 与裸 base64 会先上传到当前对象存储
+// 再返回供上游读取的地址。用于只接受远程地址的上游（如阿里 wan2.7 的参考视频）。
+// 未配置对象存储时上传会失败，此时返回错误，由调用方转成 400 提示用户改传 URL。
 func ResolveRemoteMediaRef(ctx context.Context, ref string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	switch ClassifyMediaRef(ref) {
@@ -173,7 +173,7 @@ func ResolveRemoteMediaRef(ctx context.Context, ref string) (string, error) {
 	case MediaRefHTTPURL, MediaRefGSURL, MediaRefOSSURL:
 		return ref, nil
 	}
-	url, err := UploadOnceToS3(ctx, ref)
+	url, err := uploadMedia(ctx, ref, 1, upstreamMediaExpiry())
 	if err != nil {
 		return "", fmt.Errorf("upload inline media to storage failed (pass a public url instead): %w", err)
 	}

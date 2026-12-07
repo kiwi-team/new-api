@@ -413,12 +413,15 @@ func GeminiFileUpstreamError(c *gin.Context, response *http.Response) *types.New
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
 	const message = "upstream rejected the Gemini file request"
-	if len(GetChannelRetryPlan(c).ChannelIds) == 0 {
-		return FileRoutingError("file_inference_failed", message, response.StatusCode)
-	}
 	// A received HTTP rejection can fall through to another explicit channel.
 	// Transport failures still use FileRoutingError to prohibit replay.
-	return types.NewErrorWithStatusCode(fmt.Errorf("%s", message), "file_inference_failed", response.StatusCode)
+	var opts []types.NewAPIErrorOptions
+	if len(GetChannelRetryPlan(c).ChannelIds) == 0 {
+		opts = append(opts, types.ErrOptionWithSkipRetry())
+	}
+	apiErr := types.NewErrorWithStatusCode(fmt.Errorf("%s", message), "file_inference_failed", response.StatusCode, opts...)
+	apiErr.UpstreamStatusCode = response.StatusCode
+	return apiErr
 }
 
 func ValidateGeminiFileForwardingHeaders(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {

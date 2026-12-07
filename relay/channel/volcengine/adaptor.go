@@ -320,6 +320,18 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, err
 	}
 
+	// Ark requires an explicit object schema for parameterless function tools.
+	for i := range request.Tools {
+		tool := &request.Tools[i]
+		if tool.Type != "function" {
+			continue
+		}
+		fields, ok := bytes.CutPrefix(bytes.TrimSpace(tool.Function.Parameters), []byte("{"))
+		if ok && bytes.Equal(bytes.TrimSpace(fields), []byte("}")) {
+			tool.Function.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+	}
+
 	if !model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) &&
 		!model_setting.ShouldPreserveThinkingSuffix(info.UpstreamModelName) &&
 		strings.HasSuffix(info.UpstreamModelName, "-thinking") &&

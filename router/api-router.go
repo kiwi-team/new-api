@@ -16,6 +16,12 @@ import (
 )
 
 func SetApiRouter(router *gin.Engine) {
+	pricing := router.Group("/api/sync/pricing", middleware.RouteTag("api"), middleware.GlobalAPIRateLimit(), middleware.PricingSyncAuth)
+	pricing.GET("/capabilities", controller.PriceCapabilities)
+	pricing.POST("/apply", controller.ApplyPricingPublication)
+	media := router.Group("/api/storage/media", middleware.RouteTag("api"), middleware.GlobalAPIRateLimit())
+	media.GET("/:target/*key", controller.ObjectStorageMedia)
+	media.HEAD("/:target/*key", controller.ObjectStorageMedia)
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
@@ -232,6 +238,11 @@ func SetApiRouter(router *gin.Engine) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.GET("/object_storage", controller.GetObjectStorage)
+			optionRoute.PUT("/object_storage", controller.ManageObjectStorage("save"))
+			optionRoute.POST("/object_storage/test", controller.ManageObjectStorage("test"))
+			optionRoute.POST("/object_storage/activate", controller.ManageObjectStorage("activate"))
+			optionRoute.POST("/object_storage/disable", controller.ManageObjectStorage("disable"))
 			optionRoute.POST("/records/search", controller.ListStoredOptions)
 			optionRoute.POST("/records", controller.ChangeStoredOption)
 			optionRoute.PUT("/records", controller.ChangeStoredOption)
@@ -663,9 +674,10 @@ func SetApiRouter(router *gin.Engine) {
 			syncRoute.POST("/channels", controller.SyncChannels)
 
 			// 模型价格同步
-			syncRoute.POST("/model-prices", controller.SyncModelPrices)
-			syncRoute.GET("/pricing/capabilities", controller.PriceCapabilities)
-			syncRoute.POST("/pricing/apply", controller.ApplyPricingPublication)
+			syncRoute.GET("/environments/:id/price-token", controller.ManageEnvironmentPriceToken)
+			syncRoute.POST("/environments/:id/price-token", middleware.SessionCookieOriginGuard(), controller.ManageEnvironmentPriceToken)
+			syncRoute.GET("/price-authorizations", controller.ManagePriceAuthorizations)
+			syncRoute.PUT("/price-authorizations", middleware.SessionCookieOriginGuard(), controller.ManagePriceAuthorizations)
 			syncRoute.GET("/pricing-targets", controller.PricingTargets)
 			syncRoute.GET("/price-publications", controller.GetPricingDeliveries)
 			syncRoute.POST("/price-publications", controller.UpdateModelPricingConfig)

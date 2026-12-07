@@ -194,7 +194,7 @@ func (a *Adaptor) doGeminiResponse(c *gin.Context, ppioResp ImageResponse) (any,
 
 	for _, rawURL := range ppioResp.ImageURLs {
 		url := rawURL
-		if uploaded, uploadErr := service.SimpleUploadToS3(context.Background(), url); uploadErr == nil {
+		if uploaded, uploadErr := service.UploadMedia(context.Background(), url); uploadErr == nil {
 			url = uploaded
 		}
 
@@ -269,7 +269,7 @@ func (a *Adaptor) doOpenAIImageResponse(c *gin.Context, info *relaycommon.RelayI
 
 	for _, rawURL := range ppioResp.ImageURLs {
 		url := rawURL
-		if uploaded, uploadErr := service.SimpleUploadToS3(context.Background(), url); uploadErr == nil {
+		if uploaded, uploadErr := service.UploadMedia(context.Background(), url); uploadErr == nil {
 			url = uploaded
 		}
 

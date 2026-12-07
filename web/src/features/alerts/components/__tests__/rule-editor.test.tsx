@@ -32,6 +32,7 @@ import { ReplayResults } from '../rule-replay'
 const catalog: Catalog = {
   scopes: ['account', 'api_key'],
   metrics: ['duration_ms', 'spend_net'],
+  aggregations: ['mean', 'min', 'max', 'p50', 'p75', 'p90', 'p95', 'p99'],
   target_types: ['email'],
   enabled: true,
   actions_enabled: false,
@@ -730,7 +731,7 @@ it('keeps the comparison controls adjacent and previews the condition with its c
   await user.type(threshold, '45000')
   await user.clear(condition.getByLabelText('Recovery threshold'))
   await user.type(condition.getByLabelText('Recovery threshold'), '15000')
-  await user.selectOptions(calculation.getByLabelText('Aggregation'), 'p99')
+  await user.selectOptions(calculation.getByLabelText('Aggregation'), 'max')
   await user.clear(calculation.getByLabelText('Window (minutes)'))
   await user.type(calculation.getByLabelText('Window (minutes)'), '10')
   await user.clear(calculation.getByLabelText('Minimum valid samples'))
@@ -748,7 +749,7 @@ it('keeps the comparison controls adjacent and previews the condition with its c
             operator: 'gte',
             threshold_ms: 45000,
             recovery_threshold_ms: 15000,
-            aggregation: 'p99',
+            aggregation: 'max',
             min_samples: 50,
             window: expect.objectContaining({
               type: 'rolling',
@@ -846,7 +847,21 @@ it('updates percentage units and hides unused aggregation when the metric change
     expect(screen.queryByLabelText('Aggregation')).not.toBeInTheDocument()
   }
   await user.selectOptions(metric, 'ttft_ms')
-  expect(screen.getByLabelText('Aggregation')).toBeVisible()
+  const aggregation = screen.getByLabelText('Aggregation')
+  expect(aggregation).toBeVisible()
+  for (const name of [
+    'Minimum',
+    'Maximum',
+    'P50',
+    'P75',
+    'P90',
+    'P95',
+    'P99',
+  ]) {
+    expect(
+      within(aggregation).getByRole('option', { name })
+    ).toBeInTheDocument()
+  }
   expect(screen.queryByText('%')).not.toBeInTheDocument()
   client.clear()
 })

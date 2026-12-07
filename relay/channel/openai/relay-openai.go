@@ -143,9 +143,6 @@ func remapResponseModelName(info *relaycommon.RelayInfo, model string) string {
 	if strings.Contains(normalizedModel, "glm-4.7") {
 		return "glm-4.7"
 	}
-	if strings.Contains(normalizedModel, "glm-5") && !strings.Contains(normalizedModel, "glm-5.") {
-		return "glm-5"
-	}
 	return model
 }
 
@@ -404,9 +401,15 @@ func ParseTextAndImageURL(input string) (text string, imageURL string, err error
 // observeStreamChoices collects billable function call names and records the
 // finish reason facts used by health sampling from one parsed chunk.
 func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[string]struct{}, names *[]string) {
-	var streamResponse dto.ChatCompletionsStreamResponse
+	var streamResponse struct {
+		dto.ChatCompletionsStreamResponse
+		Error any `json:"error"`
+	}
 	if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 		return
+	}
+	if streamResponse.Error != nil {
+		info.AlertUpstreamErrorStatus = http.StatusOK
 	}
 	for _, choice := range streamResponse.Choices {
 		common.ObserveTimingProtocol(info.RequestTimingContext(), "", false, false)
@@ -423,6 +426,9 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			}
 		}
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
+			if constant.ErrorFinishReasons[*choice.FinishReason] {
+				info.AlertUpstreamErrorStatus = http.StatusOK
+			}
 			if *choice.FinishReason == constant.FinishReasonContentFilter {
 				info.PerformanceBusinessRejection = true
 			}
@@ -464,6 +470,20 @@ func observeStreamChoices(info *relaycommon.RelayInfo, data string, seen map[str
 			*names = append(*names, name)
 		}
 	}
+}
+
+// openAIResponseError records the error envelope even when a provider omits
+// its type and the existing client response path forwards the body verbatim.
+func openAIResponseError(info *relaycommon.RelayInfo, field any, status int) *types.NewAPIError {
+	providerErr := dto.GetOpenAIError(field)
+	if providerErr == nil {
+		return nil
+	}
+	info.AlertUpstreamErrorStatus = status
+	if providerErr.Type == "" {
+		return nil
+	}
+	return types.WithOpenAIError(*providerErr, status)
 }
 
 func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -520,7 +540,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 				if err1 != nil {
 					continue
 				}
-				imgUrl, err1 = service.SimpleUploadToS3(c.Request.Context(), imgUrl)
+				imgUrl, err1 = service.UploadMedia(c.Request.Context(), imgUrl)
 				if err1 != nil {
 					continue
 				}
@@ -555,11 +575,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	}
-	//	if simpleResponse.Error != nil && simpleResponse.Error.Type != "" {
-	//	return nil, types.WithOpenAIError(*simpleResponse.Error, resp.StatusCode)
-
-	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if apiErr := openAIResponseError(info, simpleResponse.Error, resp.StatusCode); apiErr != nil {
+		return nil, apiErr
 	}
 
 	info.ObserveResponseModel(simpleResponse.Model)

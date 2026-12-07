@@ -80,6 +80,36 @@ func TestVolcengineMessagesRouting(t *testing.T) {
 	}
 }
 
+func TestVolcengineChatEmptyToolParameters(t *testing.T) {
+	const body = `{"model":"deepseek-v4-1-flash-261017","messages":[{"role":"user","content":"hello"}],"tools":[
+		{"type":"function","function":{"name":"browser_state","parameters":{}}},
+		{"type":"function","function":{"name":"browser_navigate","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
+		{"type":"function","function":{"name":"browser_snapshot","parameters":{ }}},
+		{"type":"function","function":{"name":"omitted"}}
+	]}`
+	const objectSchema = `"parameters":{"type":"object","properties":{}}`
+	for _, tc := range []struct {
+		name    string
+		apiType int
+		want    string
+	}{
+		{"Ark", relayconstant.APITypeVolcEngine, strings.NewReplacer(`"parameters":{}`, objectSchema, `"parameters":{ }`, objectSchema).Replace(body)},
+		{"DeepSeek", relayconstant.APITypeDeepSeek, body},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req dto.GeneralOpenAIRequest
+			require.NoError(t, common.UnmarshalJsonStr(body, &req))
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: req.Model}, RelayMode: relayconstant.RelayModeChatCompletions}
+			converted, err := GetAdaptor(tc.apiType).ConvertOpenAIRequest(c, info, &req)
+			require.NoError(t, err)
+			wire, err := common.Marshal(converted)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(wire))
+		})
+	}
+}
+
 func TestVolcengineMessagesNativeParameters(t *testing.T) {
 	for _, tc := range []struct{ name, controls string }{
 		{name: "omitted"},

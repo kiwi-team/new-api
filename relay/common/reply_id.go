@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -15,6 +16,7 @@ type ReplyIDFormat string
 const (
 	ReplyIDDeepSeek ReplyIDFormat = "DeepSeek"
 	ReplyIDKimi     ReplyIDFormat = "Kimi"
+	ReplyIDGLM      ReplyIDFormat = "GLM"
 )
 
 func ModelReplyIDFormat(name string) ReplyIDFormat {
@@ -26,6 +28,8 @@ func ModelReplyIDFormat(name string) ReplyIDFormat {
 		return ReplyIDDeepSeek
 	case name == "kimi" || strings.HasPrefix(name, "kimi-"):
 		return ReplyIDKimi
+	case name == "glm" || strings.HasPrefix(name, "glm-"):
+		return ReplyIDGLM
 	default:
 		return ""
 	}
@@ -49,6 +53,19 @@ func (format ReplyIDFormat) Normalize(id string) string {
 		}
 		rand.Read(suffix[:])
 		return prefix + hex.EncodeToString(suffix[:])
+	case ReplyIDGLM:
+		const timestampLayout = "20060102150405"
+		var suffix [8]byte
+		if len(id) == len(timestampLayout)+hex.EncodedLen(len(suffix)) {
+			timestamp := id[:len(timestampLayout)]
+			_, timeErr := time.Parse(timestampLayout, timestamp)
+			_, hexErr := hex.Decode(suffix[:], []byte(id[len(timestampLayout):]))
+			if timeErr == nil && hexErr == nil {
+				return timestamp + hex.EncodeToString(suffix[:])
+			}
+		}
+		rand.Read(suffix[:])
+		return time.Now().Format(timestampLayout) + hex.EncodeToString(suffix[:])
 	default:
 		return id
 	}

@@ -21,6 +21,7 @@ type RealtimeAlertTracker struct {
 	outputContext       context.Context
 	inputAdmitted       bool
 	nativeStartExpected bool
+	inferenceEventID    string
 	unverified          bool
 }
 
@@ -30,6 +31,10 @@ func NewRealtimeAlertTracker(metadata common.AlertHealthEvent) *RealtimeAlertTra
 }
 
 func (t *RealtimeAlertTracker) Admit(ctx context.Context, kind string) error {
+	return t.AdmitEvent(ctx, kind, "")
+}
+
+func (t *RealtimeAlertTracker) AdmitEvent(ctx context.Context, kind, eventID string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	inference := kind == "response.create" || kind == "input_audio_buffer.commit" || kind == "input_audio_buffer.append" && !t.inputAdmitted
@@ -53,6 +58,7 @@ func (t *RealtimeAlertTracker) Admit(ctx context.Context, kind string) error {
 	}
 	t.inputAdmitted = true
 	if kind == "response.create" || kind == "input_audio_buffer.commit" {
+		t.inferenceEventID = eventID
 		t.nativeStartExpected = true
 		if t.attempt != nil {
 			t.unverified = true
@@ -91,7 +97,9 @@ func (t *RealtimeAlertTracker) Observe(ctx context.Context, kind, status string,
 	if hasOutput && strings.HasPrefix(kind, "response.") && strings.HasSuffix(kind, ".delta") {
 		common.ObserveAlertOutput(t.outputContext)
 	}
-	if kind == "response.done" {
+	if kind == "response.failed" {
+		t.finish(ctx, "failure")
+	} else if kind == "response.done" {
 		outcome := "success"
 		if status == "failed" {
 			outcome = "failure"
@@ -103,11 +111,22 @@ func (t *RealtimeAlertTracker) Observe(ctx context.Context, kind, status string,
 	}
 }
 
+// ObserveError ignores errors for unrelated client events, such as a session
+// update rejected while the provider is still generating a response.
+func (t *RealtimeAlertTracker) ObserveError(ctx context.Context, eventID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.attempt != nil && (eventID == "" || eventID == t.inferenceEventID) {
+		t.finish(ctx, "failure")
+	}
+}
+
 func (t *RealtimeAlertTracker) finish(ctx context.Context, outcome string) {
 	t.attempt.End(ctx, outcome)
 	t.request.End(ctx, outcome)
 	t.attempt, t.request, t.inputAdmitted = nil, nil, false
 	t.nativeStartExpected = false
+	t.inferenceEventID = ""
 }
 
 func (t *RealtimeAlertTracker) Close(ctx context.Context) {

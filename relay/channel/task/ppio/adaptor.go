@@ -168,7 +168,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 				return ti, nil
 			}
 		}
-		if file, err := service.SimpleUploadToS3(context.Background(), imageUrl); err == nil {
+		if file, err := service.UploadMedia(context.Background(), imageUrl); err == nil {
 			ti.Url = file
 			taskcommon.FinishedTaskCache.Set(taskId, file)
 		} else {
@@ -190,7 +190,7 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 				return ti, nil
 			}
 		}
-		if file, err := service.SimpleUploadToS3(context.Background(), vidoeUrl); err == nil {
+		if file, err := service.UploadMedia(context.Background(), vidoeUrl); err == nil {
 			ti.Url = file
 			taskcommon.FinishedTaskCache.Set(taskId, file)
 		} else {

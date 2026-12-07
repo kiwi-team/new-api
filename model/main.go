@@ -457,6 +457,9 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	if err := MigrateStorageOption(DB); err != nil {
+		return err
+	}
 	if err := MigrateHappyOysterModels(DB); err != nil {
 		return err
 	}

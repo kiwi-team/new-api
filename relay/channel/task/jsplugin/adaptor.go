@@ -287,7 +287,7 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		}
 	}
 	if a.RequiresStoredVideo() {
-		if err := service.CheckTaskVideoStorage(); err != nil {
+		if err := service.CheckTaskVideoStorage(c.Request.Context()); err != nil {
 			return service.TaskErrorWrapperLocal(err, "video_storage_unavailable", http.StatusServiceUnavailable)
 		}
 	}
@@ -1319,7 +1319,10 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			if task == nil || resp == nil || resp.StatusCode/100 != 2 {
 				return nil, fmt.Errorf("successful video poll requires a task and a successful response")
 			}
-			result.Url, err = service.StoreTaskVideo(a.RequestTimingContext(), task.TaskID, parsed.URL, maxInlineFileBytes())
+			result.Url = taskcommon.ExternalResultURL(task)
+			if result.Url == "" {
+				result.Url, err = service.ArchiveTaskVideo(a.RequestTimingContext(), task, parsed.URL, maxInlineFileBytes())
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1369,7 +1372,7 @@ func (a *TaskAdaptor) optionalStoredVideoURL(task *model.Task, source, fallback 
 		return fallback
 	}
 	ctx := a.RequestTimingContext()
-	stored, err := service.StoreTaskVideo(ctx, task.TaskID, source, maxInlineFileBytes())
+	stored, err := service.ArchiveTaskVideo(ctx, task, source, maxInlineFileBytes())
 	if err == nil {
 		return stored
 	}

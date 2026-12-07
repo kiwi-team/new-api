@@ -269,6 +269,9 @@ type RelayInfo struct {
 	// the request boundary, independently of billing success or failure.
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
+	// AlertUpstreamErrorStatus records an error in a provider reply even when
+	// the adaptor forwards it without returning a Go error. Reset per attempt.
+	AlertUpstreamErrorStatus int `json:"-"`
 
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options

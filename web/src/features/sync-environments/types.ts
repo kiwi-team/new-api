@@ -16,12 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-
 /** A remote deployment this instance can push channels and prices to. */
 export type SyncEnvironment = {
   id: number
   name: string
   api_url: string
+  has_root_token?: boolean
   /** Write-only: the API never returns the stored token */
   root_token?: string
   new_api_user: string
@@ -33,6 +33,7 @@ export type SyncEnvironment = {
 }
 
 export type SyncEnvironmentPayload = {
+  clear_root_token?: boolean
   name: string
   api_url: string
   root_token?: string

@@ -23,6 +23,8 @@ const (
 	VerificationMethodOAuth              = "oauth"
 	VerificationMethodSession            = "session"
 	VerificationScopeChannelKeyRead      = "channel.key.read"
+	VerificationScopeStorage             = "object_storage.manage"
+	VerificationScopePricingCredential   = "pricing.credential.manage"
 	VerificationScopeAlertManage         = "alert.manage"
 	VerificationScopePasskeyRegister     = "passkey.register"
 	VerificationScopePasskeyDelete       = "passkey.delete"
@@ -69,6 +71,11 @@ var (
 type VerificationOperation struct {
 	Scope   string          `json:"scope"`
 	Context json.RawMessage `json:"context,omitempty"`
+}
+
+type PricingCredentialContext struct {
+	EnvironmentID int    `json:"environment_id"`
+	ChangeHash    string `json:"change_hash"`
 }
 
 type ChannelKeyReadContext struct {
@@ -180,6 +187,26 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	}
 	var normalized any
 	switch operation.Scope {
+	case VerificationScopeStorage:
+		var binding struct {
+			ChangeHash string `json:"change_hash"`
+		}
+		if len(fields) != 1 || common.Unmarshal(operation.Context, &binding) != nil || len(binding.ChangeHash) != 64 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		if _, err := hex.DecodeString(binding.ChangeHash); err != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = binding
+	case VerificationScopePricingCredential:
+		var context PricingCredentialContext
+		if len(fields) != 2 || string(fields["environment_id"]) == "null" || common.Unmarshal(fields["environment_id"], &context.EnvironmentID) != nil || common.Unmarshal(fields["change_hash"], &context.ChangeHash) != nil || context.EnvironmentID < 0 || len(context.ChangeHash) != 64 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		if _, err := hex.DecodeString(context.ChangeHash); err != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
 	case VerificationScopeAlertManage:
 		var context AlertManageContext
 		if len(fields) != 5 || common.Unmarshal(operation.Context, &context) != nil || context.RuleID < 0 || context.OwnerUserID < 0 || context.ExpectedRevision < 0 || len(context.ConfigHash) != 64 || !slices.Contains([]string{"save", "release"}, context.Operation) {
@@ -364,13 +391,16 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 			return nil, model.ErrTwoFANotEnabled
 		}
 	case VerificationScopePasskeyRegister, VerificationScopeTwoFASetup,
-		VerificationScopeAlertManage,
+		VerificationScopeAlertManage, VerificationScopePricingCredential, VerificationScopeStorage,
 		VerificationScopeAccessTokenGenerate, VerificationScopeAccessTokenUpdate, VerificationScopeAccessTokenRevoke,
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete, VerificationScopeAdminUserBatchDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+		if (scope == VerificationScopePricingCredential || scope == VerificationScopeStorage) && state.Role != common.RoleRootUser {
+			return nil, ErrVerificationForbidden
+		}
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -436,7 +466,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
-				VerificationScopeAlertManage,
+				VerificationScopeAlertManage, VerificationScopePricingCredential, VerificationScopeStorage,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete, VerificationScopeAdminUserBatchDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:

@@ -205,7 +205,7 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 	}
 
 	audioStr := base64.StdEncoding.EncodeToString(audioData)
-	audioUrl, err1 := service.SimpleUploadToS3(c, audioStr)
+	audioUrl, err1 := service.UploadMedia(c, audioStr)
 	if err1 != nil {
 		audioUrl = audioStr
 	}
@@ -312,7 +312,7 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 					)
 				}
 				base64Audio := base64.StdEncoding.EncodeToString(audio)
-				audioUrl, err1 := service.SimpleUploadToS3(c, base64Audio)
+				audioUrl, err1 := service.UploadMedia(c, base64Audio)
 				if err1 != nil {
 					audioUrl = base64Audio
 				}
@@ -337,7 +337,7 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 		)
 	}
 	base64Audio := base64.StdEncoding.EncodeToString(audio)
-	audioUrl, err1 := service.SimpleUploadToS3(c, base64Audio)
+	audioUrl, err1 := service.UploadMedia(c, base64Audio)
 	if err1 != nil {
 		audioUrl = base64Audio
 	}
@@ -519,7 +519,7 @@ func handleTTSWebSocketResponse2(c *gin.Context, requestURL string, volcRequest 
 		)
 	}
 	base64Audio := base64.StdEncoding.EncodeToString(audio)
-	audioUrl, err1 := service.SimpleUploadToS3(c, base64Audio)
+	audioUrl, err1 := service.UploadMedia(c, base64Audio)
 	if err1 != nil {
 		audioUrl = base64Audio
 	}

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -421,6 +422,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmit
 	// Any 2xx is a successful submission: task APIs commonly answer 201 Created
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
+		info.AlertUpstreamErrorStatus = resp.StatusCode
 		responseBody, readErr := io.ReadAll(resp.Body)
 		taskErr := service.TaskErrorWrapper(errors.New(string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 		if policy, ok := adaptor.(interface{ PassthroughSubmitErrors() bool }); ok && policy.PassthroughSubmitErrors() && readErr == nil {
@@ -433,6 +435,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmit
 	// task barrier and billing settlement.
 	parsed, taskErr := adaptor.ParseResponse(c, resp, info)
 	if taskErr != nil {
+		if !taskErr.LocalError && !errors.Is(taskErr.Error, context.Canceled) {
+			info.AlertUpstreamErrorStatus = resp.StatusCode
+		}
 		return nil, taskErr
 	}
 	if parsed == nil {
@@ -442,6 +447,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmit
 	// 12. 提交后计费调整：让适配器根据上游实际返回调整 OtherRatios
 	finalQuota := info.PriceData.Quota
 	if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusFailure {
+		info.AlertUpstreamErrorStatus = resp.StatusCode
 		finalQuota = 0
 	} else if snap := info.TieredBillingSnapshot; snap != nil {
 		if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusSuccess && len(parsed.Immediate.UsageFacts) > 0 {
@@ -776,7 +782,7 @@ func tryRealtimeFetch(c *gin.Context, task *model.Task, renderInCaller bool) (re
 		if videoKey == "" {
 			videoKey = channelModel.Key
 		}
-		ti.Url = service.MaterializeRemoteTaskVideo(c, ti.RemoteUrl, videoKey)
+		ti.Url = service.MaterializeRemoteTaskVideo(c, task, ti.RemoteUrl, channelModel.GetBaseURL(), videoKey)
 	}
 	if strings.HasPrefix(ti.Url, "data:") {
 		// data: URI（如 Vertex 转存 S3 失败时的内联视频）留在 Data 里，

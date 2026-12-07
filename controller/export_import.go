@@ -243,6 +243,9 @@ func ExportOptionsCSV(c *gin.Context) {
 	w := csv.NewWriter(c.Writer)
 	w.Write([]string{"key", "value"})
 	for _, opt := range options {
+		if model.IsStorageOption(opt.Key) {
+			continue
+		}
 		w.Write([]string{opt.Key, opt.Value})
 	}
 	w.Flush()
@@ -289,7 +292,7 @@ func ImportOptionsCSV(c *gin.Context) {
 		}
 		key := strings.TrimSpace(record[kIdx])
 		value := record[vIdx]
-		if key == "" {
+		if key == "" || model.IsStorageOption(key) {
 			continue
 		}
 		var exists model.Option

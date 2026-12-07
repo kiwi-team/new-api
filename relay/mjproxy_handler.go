@@ -240,15 +240,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}
 	defer span.End(c.Request.Context(), "ignored")
 	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
-	accepted := service.RecordMidjourneyPolicyResponse(c, mjResp, err)
-	outcome := "failure"
-	if accepted {
-		outcome = "success"
-	} else if c.Request.Context().Err() != nil || mjResp.StatusCode > 0 && mjResp.StatusCode < 500 {
-		outcome = "ignored"
-	}
-	span.End(c.Request.Context(), outcome)
-	c.Set("alert_outcome", outcome)
+	accepted := service.FinishMidjourneyAttempt(c, span, mjResp, err)
 
 	if err != nil {
 		return &mjResp.Response
@@ -614,15 +606,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 	defer span.End(c.Request.Context(), "ignored")
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
-	accepted := service.RecordMidjourneyPolicyResponse(c, midjResponseWithStatus, err)
-	outcome := "failure"
-	if accepted {
-		outcome = "success"
-	} else if c.Request.Context().Err() != nil || midjResponseWithStatus.StatusCode > 0 && midjResponseWithStatus.StatusCode < 500 {
-		outcome = "ignored"
-	}
-	span.End(c.Request.Context(), outcome)
-	c.Set("alert_outcome", outcome)
+	accepted := service.FinishMidjourneyAttempt(c, span, midjResponseWithStatus, err)
 
 	if err != nil {
 		return &midjResponseWithStatus.Response

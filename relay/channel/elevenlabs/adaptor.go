@@ -138,10 +138,10 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 		)
 	}
 
-	audioUrl, err1 := service.UploadIOReaderToS3(c, resp)
+	audioUrl, err1 := service.UploadMediaResponse(c, resp)
 	if err1 != nil {
 		return nil, types.NewErrorWithStatusCode(
-			fmt.Errorf("failed to upload audio to S3: %w", err1),
+			fmt.Errorf("failed to upload audio to object storage: %w", err1),
 			types.ErrorCodeBadResponse,
 			http.StatusBadRequest,
 		)

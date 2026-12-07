@@ -10,6 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+
+	"github.com/shopspring/decimal"
 )
 
 // renderFeishuCard uses immutable evidence and plain text for untrusted names.
@@ -124,18 +126,32 @@ func renderFeishuCard(language string, event model.AlertEvent) map[string]any {
 	default:
 		if structured {
 			measurement := evidence.Measurement
-			value, threshold := notificationMetricValues(spec, measurement, event.Kind == "recovery")
+			value, threshold := notificationMetricValues(spec, measurement, false)
 			metrics := []map[string]any{feishuField("📊 "+notificationMetricName(language, spec.Condition), value)}
 			if event.Kind != "report" && event.Kind != "report_revision" && event.Kind != "report_data_gap" {
-				label := "alert.card.threshold"
-				operator := map[string]string{"gt": ">", "gte": "≥", "lt": "<", "lte": "≤", "eq": "="}[spec.Condition.Operator]
-				if event.Kind == "recovery" {
-					label, operator = "alert.card.recovery_threshold", "≤"
-					if spec.Condition.Operator == "lt" || spec.Condition.Operator == "lte" {
-						operator = "≥"
-					}
+				c := spec.Condition
+				operator := map[string]string{"gt": ">", "gte": "≥", "lt": "<", "lte": "≤", "eq": "="}[c.Operator]
+				holdSeconds := c.HoldSeconds
+				if event.Kind == "milestone" {
+					holdSeconds = 0 // Spending milestones trigger as soon as the next step is reached.
 				}
-				metrics = append(metrics, feishuField("🎯 "+i18n.Translate(language, label), strings.TrimSpace(operator+" "+threshold)))
+				triggerCondition := feishuConditionText(language, operator, threshold, holdSeconds)
+				metrics = append(metrics, feishuField("🎯 "+i18n.Translate(language, i18n.MsgAlertCardThreshold), triggerCondition))
+				if event.Kind != "milestone" && (spec.Trigger.Mode == "incident" || spec.Trigger.Mode == "") {
+					_, recovery := notificationMetricValues(spec, measurement, true)
+					recoveryOperator := "≤"
+					if c.Operator == "lt" || c.Operator == "lte" {
+						recoveryOperator = "≥"
+					}
+					recoveryCondition := feishuConditionText(language, recoveryOperator, recovery, c.RecoverySeconds)
+					metrics = append(metrics, feishuField("↩️ "+i18n.Translate(language, i18n.MsgAlertCardRecoveryThreshold), recoveryCondition))
+				}
+				switch {
+				case (c.Metric == "slow_request_count" || c.Metric == "slow_request_rate") && c.SlowThresholdMS > 0:
+					metrics = append(metrics, feishuDurationField(language, i18n.MsgAlertCardSlowRequestDuration, ">", c.SlowThresholdMS))
+				case c.Metric == "task_overdue" && c.DeadlineMS > 0:
+					metrics = append(metrics, feishuDurationField(language, i18n.MsgAlertCardTaskDeadline, "≥", c.DeadlineMS))
+				}
 			}
 			coverage := i18n.Translate(language, "alert.card.coverage."+measurement.Status)
 			if coverage == "alert.card.coverage."+measurement.Status {
@@ -197,4 +213,18 @@ func feishuParagraph(content string) map[string]any {
 
 func feishuField(label, value string) map[string]any {
 	return map[string]any{"is_short": true, "text": feishuPlainText(label+"\n"+value, 400)}
+}
+
+func feishuConditionText(language, operator, threshold string, holdSeconds int64) string {
+	condition := strings.TrimSpace(operator + " " + threshold)
+	if holdSeconds <= 0 {
+		return condition
+	}
+	return i18n.Translate(language, i18n.MsgAlertCardConditionDuration, map[string]any{"Condition": condition, "Seconds": holdSeconds})
+}
+
+func feishuDurationField(language, label, operator string, milliseconds int64) map[string]any {
+	seconds := decimal.NewFromInt(milliseconds).Shift(-3).String()
+	duration := i18n.Translate(language, i18n.MsgAlertCardSeconds, map[string]any{"Seconds": seconds})
+	return feishuField("⏱ "+i18n.Translate(language, label), operator+" "+duration)
 }

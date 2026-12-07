@@ -709,9 +709,9 @@ func ParseOmniTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
 		if uri != "" {
 			ti.RemoteUrl = uri
 		}
-		// 上传到 S3 并直接暴露 S3 地址；上传重试后仍失败时，uploadOmniVideoToS3 会退回
+		// 上传到对象存储并返回对外地址；上传重试后仍失败时，storeOmniVideo 会退回
 		// base64 字符串（内联数据）或原始 uri，而不是拼接 content 代理地址。
-		if url := uploadOmniVideoToS3(uri, mimeType, b64); url != "" {
+		if url := storeOmniVideo(uri, mimeType, b64); url != "" {
 			ti.Url = url
 		} else if uri != "" {
 			// 仅有 gs:// 等非 http uri、且无内联数据：原样返回该 uri。
@@ -734,26 +734,22 @@ func ParseOmniTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
 	}
 }
 
-// uploadOmniVideoToS3 uploads a generated Omni video to S3 and returns the S3 url.
-// It retries up to omniS3UploadAttempts times and logs the failure reason each time.
-// On persistent failure it falls back to the raw base64 string (for inline data) or the
-// original http(s) uri, so the video is never lost. Returns "" only when there is no
-// directly usable video source (e.g. a gs:// uri with no inline data).
-func uploadOmniVideoToS3(uri, mimeType, base64Data string) string {
+// storeOmniVideo preserves the original media when both upload attempts fail.
+func storeOmniVideo(uri, mimeType, base64Data string) string {
 	if base64Data != "" {
 		mime := strings.TrimSpace(mimeType)
 		if mime == "" {
 			mime = "video/mp4"
 		}
 		dataURI := "data:" + mime + ";base64," + base64Data
-		if url := uploadOmniToS3WithRetry(dataURI); url != "" {
+		if url := storeOmniSource(dataURI); url != "" {
 			return url
 		}
-		// S3 上传重试后仍失败：直接返回 base64 字符串（不拼接 content 代理地址）。
+		// 对象存储上传重试后仍失败：直接返回 base64 字符串（不拼接 content 代理地址）。
 		return base64Data
 	}
 	if strings.HasPrefix(uri, "http://") || strings.HasPrefix(uri, "https://") {
-		if url := uploadOmniToS3WithRetry(uri); url != "" {
+		if url := storeOmniSource(uri); url != "" {
 			return url
 		}
 		// 上传失败：退回原始 uri。
@@ -762,19 +758,13 @@ func uploadOmniVideoToS3(uri, mimeType, base64Data string) string {
 	return ""
 }
 
-const omniS3UploadAttempts = 2
-
-// uploadOmniToS3WithRetry uploads to S3 up to omniS3UploadAttempts times, logging the
-// underlying error on each failure. Returns the S3 url on success, or "" if all attempts fail.
-func uploadOmniToS3WithRetry(data string) string {
-	for i := 0; i < omniS3UploadAttempts; i++ {
-		file, err := service.UploadOnceToS3(context.Background(), data)
-		if err == nil {
-			return file
-		}
-		common.SysError(fmt.Sprintf("omni video upload to S3 failed (attempt %d/%d): %s", i+1, omniS3UploadAttempts, err.Error()))
+func storeOmniSource(data string) string {
+	file, err := service.UploadMediaAttempts(context.Background(), data, 2)
+	if err != nil {
+		common.SysError(fmt.Sprintf("Omni video upload failed: %s", err))
+		return ""
 	}
-	return ""
+	return file
 }
 
 // ExtractOmniVideo extracts the generated video from an Omni interaction response.

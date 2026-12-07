@@ -169,7 +169,7 @@ func (o *output) finish() error {
 			if _, err := o.file.Seek(0, io.SeekStart); err != nil {
 				return err
 			}
-			url, err := service.UploadReaderToS3(o.c.Request.Context(), o.file, o.bytes, o.contentType(), "."+o.r.ResponseFormat)
+			url, err := service.UploadAudio(o.c.Request.Context(), o.file, o.bytes, o.contentType(), "."+o.r.ResponseFormat)
 			if err != nil {
 				return fmt.Errorf("speech archive failed: %w", err)
 			}

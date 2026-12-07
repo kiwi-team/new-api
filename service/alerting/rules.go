@@ -51,6 +51,8 @@ func (a Actor) Root() bool { return a.Role == common.RoleRootUser }
 
 var Metrics = []string{"spend_net", "request_count", "request_started_count", "request_volume_change", "input_tokens", "output_tokens", "cached_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "success_rate", "failure_rate", "timeout_rate", "timeout_count", "consecutive_failures", "ttft_ms", "duration_ms", "slow_request_count", "slow_request_rate", "task_failure_count", "task_overdue", "evaluation_lag", "source_lag", "delivery_backlog", "balance_remaining", "budget_remaining_ratio"}
 
+var LatencyAggregations = []string{"mean", "min", "max", "p50", "p75", "p90", "p95", "p99"}
+
 func USDQuota(value string) (int64, error) {
 	return usdQuota(value, int64(common.QuotaPerUnit))
 }
@@ -400,7 +402,7 @@ func validate(ctx context.Context, db *gorm.DB, actor Actor, owner int, spec *mo
 		if c.Aggregation == "" {
 			c.Aggregation = "p95"
 		}
-		if !slices.Contains([]string{"mean", "p95", "p99"}, c.Aggregation) || c.ThresholdMS <= 0 || c.ThresholdMS > 86400000 {
+		if !slices.Contains(LatencyAggregations, c.Aggregation) || c.ThresholdMS <= 0 || c.ThresholdMS > 86400000 {
 			return ErrInvalid
 		}
 	}

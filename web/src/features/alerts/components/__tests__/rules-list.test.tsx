@@ -161,6 +161,7 @@ function pageFixture(readAll: boolean, rowCount = 0) {
         data = {
           scopes: ['account', 'channel'],
           metrics: ['success_rate'],
+          aggregations: ['mean', 'p95', 'p99'],
           target_types: [],
           enabled: true,
           encryption_configured: true,

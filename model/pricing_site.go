@@ -13,10 +13,10 @@ const syncSiteIdentity = "SyncEnvironmentIdentity"
 
 var ErrPricingIdentityChanged = errors.New("Price publication site identity changed")
 
-// Keep the retired secrets and the machine-managed identity out of the generic options API.
+// Price grants and site identities have dedicated management paths.
 func IsPricingSyncOption(key string) bool {
 	key = strings.TrimSpace(key)
-	return strings.EqualFold(key, syncSiteIdentity) || strings.EqualFold(key, "PRICING_SYNC_SITE_ID") || strings.EqualFold(key, "PRICING_SYNC_TARGETS")
+	return strings.EqualFold(key, PricingTokensOption) || strings.EqualFold(key, syncSiteIdentity) || strings.EqualFold(key, "PRICING_SYNC_SITE_ID") || strings.EqualFold(key, "PRICING_SYNC_TARGETS")
 }
 
 // PricingSiteID gives replicas sharing a database one stable identity. Adopt the

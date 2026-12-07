@@ -308,6 +308,11 @@ func TestKimiReplyIDs(t *testing.T) {
 		"chatcmpl-01a22a5e35fa7383b5d6d163", `^chatcmpl-[0-9a-f]{24}$`)
 }
 
+func TestGLMReplyIDs(t *testing.T) {
+	testModelReplyIDs(t, "glm-4", "zai-org/GLM-4.7", constant.ChannelTypeZhipu_v4,
+		"20261202155128de827fe72f764b08", `^[0-9]{14}[0-9a-f]{16}$`)
+}
+
 func testModelReplyIDs(t *testing.T, modelName, namespaced string, channelType int, official, idPattern string) {
 	t.Helper()
 	const (
@@ -328,7 +333,7 @@ func testModelReplyIDs(t *testing.T, modelName, namespaced string, channelType i
 	}{
 		{"official ID", chat, modelName, "", strings.Replace(chatReply, "chatcmpl-1", official, 1), official, "", channelType},
 		{"Ark endpoint", chat, modelName, fmt.Sprintf(`{%q:"ep-123"}`, modelName), strings.Replace(chatWithTool, "chatcmpl-1", ark, 1), "", "choices.0.message.tool_calls.0.id", constant.ChannelTypeVolcEngine},
-		{"invalid hex suffix", chat, modelName, "", strings.Replace(chatReply, "chatcmpl-1", "chatcmpl-01a22a5e35fa7383b5d6d16z", 1), "", "", constant.ChannelTypeOpenAI},
+		{"invalid hex suffix", chat, modelName, "", strings.Replace(chatReply, "chatcmpl-1", official[:len(official)-1]+"z", 1), "", "", constant.ChannelTypeOpenAI},
 		{"missing ID", chat, modelName, "", strings.Replace(chatReply, `"id":"chatcmpl-1",`, "", 1), "", "", constant.ChannelTypeOpenAI},
 		{"messages alias chain", messages, relayTestModel, fmt.Sprintf(`{%q:%q,%q:"ep-123"}`, relayTestModel, namespaced, namespaced), message, "", "content.1.id", constant.ChannelTypeVolcEngine},
 		{"converted messages", messages, modelName, "", strings.Replace(chatWithTool, "chatcmpl-1", official, 1), official, "content.0.id", constant.ChannelTypeOpenAI},

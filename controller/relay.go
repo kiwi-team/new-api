@@ -264,6 +264,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		c.Set(common.UpstreamRequestIdKey, "")
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
+		relayInfo.AlertUpstreamErrorStatus = 0
 		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
@@ -793,7 +794,7 @@ func executeTaskSubmissionWith(
 	c *gin.Context,
 	relayInfo *relaycommon.RelayInfo,
 	submit taskSubmitAttempt,
-) (*taskSubmissionOutcome, *taskdto.TaskError) {
+) (_ *taskSubmissionOutcome, returnedErr *taskdto.TaskError) {
 	policy := service.RequestPolicy(c)
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	diagnostics.start(relayInfo)
@@ -808,12 +809,13 @@ func executeTaskSubmissionWith(
 			diagnostics.refund(stage)
 			relayInfo.Billing.Refund(c)
 		}
-		outcome := "success"
-		if !durable {
-			outcome = "failure"
-			if taskErr != nil && taskErr.LocalError {
-				outcome = "ignored"
-			}
+		alertErr := returnedErr
+		if durable {
+			alertErr = nil
+		}
+		outcome := service.AlertTaskOutcome(relayInfo, alertErr)
+		if !durable && returnedErr == nil && outcome == "success" {
+			outcome = "failure" // The submission panicked before returning.
 		}
 		c.Set("alert_outcome", outcome)
 	}()
@@ -866,6 +868,7 @@ func executeTaskSubmissionWith(
 
 	for ; retryParam.GetRetry() <= retryPlan.MaxRetries; retryParam.IncreaseRetry() {
 		stage = "select_channel"
+		relayInfo.AlertUpstreamErrorStatus = 0
 		c.Set(common.UpstreamRequestIdKey, "")
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
@@ -934,14 +937,7 @@ func executeTaskSubmissionWith(
 		c.Request = c.Request.WithContext(alertContext)
 		relayInfo.TimingContext = alertContext
 		result, taskErr = submit(c, relayInfo)
-		outcome := "success"
-		if taskErr != nil {
-			outcome = "failure"
-			if taskErr.LocalError {
-				outcome = "ignored"
-			}
-		}
-		span.End(alertContext, outcome)
+		span.End(alertContext, service.AlertTaskOutcome(relayInfo, taskErr))
 		c.Request = c.Request.WithContext(timingContext)
 		relayInfo.TimingContext = timingContext
 		common.AnnotateTimingAttempt(timingContext, c.GetString(common.UpstreamRequestIdKey), c.GetString(common.KeyChannelRaceResult))

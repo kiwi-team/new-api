@@ -6,6 +6,7 @@ go 1.26.10
 require (
 	cloud.google.com/go/storage v1.43.0
 	github.com/Calcium-Ion/go-epay v0.0.6
+	github.com/aliyun/alibabacloud-oss-go-sdk-v2 v1.6.2
 	github.com/abema/go-mp4 v1.4.1
 	github.com/andybalholm/brotli v1.2.0
 	github.com/anknown/ahocorasick v0.0.0-20190904063843-d75dbd5169c0

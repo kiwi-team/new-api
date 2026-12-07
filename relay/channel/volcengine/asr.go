@@ -218,9 +218,9 @@ func convertSeedASRRequest(c *gin.Context, request dto.AudioRequest) (io.Reader,
 			if audioFormat != "raw" && audioFormat != "wav" && audioFormat != "mp3" && audioFormat != "ogg" {
 				return nil, fmt.Errorf("unsupported or unknown audio format %q", audioFormat)
 			}
-			audioURL, err = service.UploadReaderToS3(c.Request.Context(), audioFile, fileHeader.Size, contentType, filepath.Ext(fileHeader.Filename))
+			audioURL, err = service.UploadUpstreamAudio(c.Request.Context(), audioFile, fileHeader.Size, contentType, filepath.Ext(fileHeader.Filename))
 			if err != nil {
-				return nil, fmt.Errorf("upload audio file (configure S3 or pass audio_url): %w", err)
+				return nil, fmt.Errorf("upload audio file (configure object storage or pass audio_url): %w", err)
 			}
 			c.Set(contextKeyASRAudioURL, audioURL)
 		}

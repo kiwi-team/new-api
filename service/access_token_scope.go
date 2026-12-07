@@ -105,8 +105,8 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenEdit("Create, edit, and delete prefill groups."),
 	}},
 	{Resource: "option", LabelKey: "System settings", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
-		accessTokenView("View system settings, custom OAuth providers, and price sync sources."),
-		accessTokenEdit("Change system settings and custom OAuth providers, and sync prices."),
+		accessTokenView("View system settings, custom OAuth providers, and price publication history."),
+		accessTokenEdit("Change system settings and custom OAuth providers, and publish model prices from this site."),
 	}},
 	{Resource: "plugin", LabelKey: "Task plugins", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View installed task plugins and their settings."),
@@ -241,6 +241,8 @@ var accessTokenVerificationScopes = map[string]string{
 	VerificationScopeAccountBind:           "account_security:write",
 	VerificationScopeAccountUnbind:         "account_security:write",
 	VerificationScopeAccountDelete:         "account_security:write",
+	VerificationScopePricingCredential:     "",
+	VerificationScopeStorage:               "",
 	VerificationScopeAccessTokenGenerate:   "",
 	VerificationScopeAccessTokenUpdate:     "",
 	VerificationScopeAccessTokenRevoke:     "",

@@ -88,7 +88,7 @@ func GetOptions(c *gin.Context) {
 		if slices.Contains([]string{"OnlyTextChannels", "VideoChannels", "OnlyImageChannels", "NoVideoChannels"}, k) {
 			continue
 		}
-		if model.IsPricingSyncOption(k) || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
+		if model.IsStorageOption(k) || model.IsPricingSyncOption(k) || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -193,7 +193,7 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if model.IsPricingSyncOption(option.Key) || strings.EqualFold(strings.TrimSpace(option.Key), model.AlertPolicyOption) {
+	if model.IsStorageOption(option.Key) || model.IsPricingSyncOption(option.Key) || strings.EqualFold(strings.TrimSpace(option.Key), model.AlertPolicyOption) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}

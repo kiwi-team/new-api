@@ -32,8 +32,11 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	common.ObserveTimingProtocol(c.Request.Context(), "response_parsed_at_ms", false, false)
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if apiErr := openAIResponseError(info, responsesResponse.Error, resp.StatusCode); apiErr != nil {
+		return nil, apiErr
+	}
+	if string(responsesResponse.Status) == `"failed"` {
+		info.AlertUpstreamErrorStatus = resp.StatusCode
 	}
 
 	info.ObserveResponseModel(responsesResponse.Model)

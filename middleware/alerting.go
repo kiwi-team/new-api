@@ -30,12 +30,9 @@ func AlertLifecycle() gin.HandlerFunc {
 			outcome := c.GetString("alert_outcome")
 			if outcome == "" {
 				outcome = "ignored"
-				if c.GetInt("id") > 0 && c.Writer.Status() >= 500 {
+				if c.GetInt("id") > 0 && c.Writer.Status() >= 500 && c.Request.Context().Err() != context.Canceled {
 					outcome = "failure"
 				}
-			}
-			if c.Request.Context().Err() == context.Canceled && outcome != "success" {
-				outcome = "ignored"
 			}
 			span.End(c.Request.Context(), outcome)
 		}()

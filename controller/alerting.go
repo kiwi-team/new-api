@@ -293,7 +293,7 @@ func AlertCatalog(c *gin.Context) {
 	for _, subscription := range subscriptions {
 		subscriptionOptions = append(subscriptionOptions, map[string]any{"id": subscription.Id, "name": planNames[subscription.PlanId], "start_time": subscription.StartTime, "end_time": subscription.EndTime})
 	}
-	alertOK(c, gin.H{"subscriptions": subscriptionOptions, "scopes": scopes, "metrics": alerting.Metrics, "target_types": []string{"email", "feishu", "wecom", "webhook_v1", "webhook_v2", "bark", "gotify"}, "aggregations": []string{"mean", "p95", "p99"}, "enabled": common.AlertCollectionEnabled(), "actions_enabled": common.AlertActionsAllowed(), "encryption_configured": service.AlertTargetVault != nil, "read_all": actor.ReadAll || actor.Root(), "manage_platform": actor.Root(), "read_engine_health": authz.Can(actor.ID, actor.Role, authz.AlertEngineRead), "api_keys": keys, "budget_options": budgetOptions, "shadow_mode": !common.AlertNotificationsEnabled()})
+	alertOK(c, gin.H{"subscriptions": subscriptionOptions, "scopes": scopes, "metrics": alerting.Metrics, "target_types": []string{"email", "feishu", "wecom", "webhook_v1", "webhook_v2", "bark", "gotify"}, "aggregations": alerting.LatencyAggregations, "enabled": common.AlertCollectionEnabled(), "actions_enabled": common.AlertActionsAllowed(), "encryption_configured": service.AlertTargetVault != nil, "read_all": actor.ReadAll || actor.Root(), "manage_platform": actor.Root(), "read_engine_health": authz.Can(actor.ID, actor.Role, authz.AlertEngineRead), "api_keys": keys, "budget_options": budgetOptions, "shadow_mode": !common.AlertNotificationsEnabled()})
 }
 
 // alertRuleList applies configuration filters before pagination. Config is TEXT

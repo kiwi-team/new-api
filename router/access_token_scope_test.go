@@ -1,6 +1,7 @@
 package router
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -28,6 +29,10 @@ import (
 // accessTokenExemptRoutes are /api routes that never reach dashboard
 // authentication, so a personal access token has no rule to satisfy there.
 var accessTokenExemptRoutes = []string{
+	"GET /api/storage/media/:target/*key",
+	"HEAD /api/storage/media/:target/*key",
+	"GET /api/sync/pricing/capabilities",
+	"POST /api/sync/pricing/apply",
 	// Anonymous pages and setup.
 	"GET /api/setup",
 	"POST /api/setup",
@@ -344,13 +349,15 @@ func TestPricePublicationRoutesRequireRoot(t *testing.T) {
 	t.Setenv("NODE_TYPE", "master")
 	t.Setenv("SQL_DSN", "local")
 	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "pricing.db"))
+	t.Setenv("CRYPTO_SECRET", "pricing session test key")
 	common.InitEnv()
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
 	engine := newAccessTokenScopeTestEngine(t)
-	run := func(method, path, token string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "https://example.org/api/"+path, strings.NewReader("{}"))
+	send := func(method, path, token, body, proof string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "https://example.org/api/"+path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Security-Proof", proof)
 		req.Header.Set("Origin", "https://example.org")
 		req.Header.Set("X-Pricing-Source", "source")
 		req.Header.Set("Content-Type", "application/json")
@@ -358,38 +365,82 @@ func TestPricePublicationRoutesRequireRoot(t *testing.T) {
 		engine.ServeHTTP(w, req)
 		return w
 	}
+	run := func(method, path, token string) *httptest.ResponseRecorder {
+		return send(method, path, token, "{}", "")
+	}
 	assert.Equal(t, 401, run("POST", "sync/pricing/apply", "old-price-only-token").Code)
 	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
-		user := model.User{Username: fmt.Sprintf("price-%d", role), AffCode: fmt.Sprintf("pr-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+		user := model.User{Username: fmt.Sprintf("price-%d", role), AffCode: fmt.Sprintf("pr-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Password: "test-password-hash"}
 		require.NoError(t, model.DB.Create(&user).Error)
 		auth, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
 		require.NoError(t, err)
 		got := run("GET", "sync/pricing-targets", auth.AccessToken)
 		if role == common.RoleRootUser {
 			assert.Equal(t, 200, got.Code, got.Body.String())
-			assert.Equal(t, 200, run("GET", "sync/pricing/capabilities", auth.AccessToken).Code)
-			for _, scope := range []string{"option:read", "option:write"} {
-				token := model.AccessTokenPrefix + scope
-				grant := model.UserAccessToken{UserId: user.Id, Name: "root", TokenHash: model.AccessTokenFingerprint(token)}
-				require.NoError(t, grant.SetScopes([]string{scope}))
-				require.NoError(t, model.DB.Create(&grant).Error)
-				if scope == "option:read" {
-					assert.Equal(t, 403, run("GET", "sync/pricing/capabilities", token).Code)
-					assert.Equal(t, 403, run("POST", "sync/pricing/apply", token).Code)
-				} else {
-					assert.Equal(t, 200, run("GET", "sync/pricing/capabilities", token).Code)
-					assert.Equal(t, 403, run("POST", "sync/pricing/apply", token).Code, "empty snapshot has no matching source")
-					require.NoError(t, model.DB.Model(&grant).Update("expires_at", common.GetTimestamp()-1).Error)
-					assert.Equal(t, 401, run("POST", "sync/pricing/apply", token).Code)
-				}
-				require.NoError(t, model.DB.Delete(&grant).Error)
-				assert.Equal(t, 401, run("GET", "sync/pricing/capabilities", token).Code)
+			assert.Equal(t, http.StatusNotFound, run("POST", "sync/model-prices", auth.AccessToken).Code)
+			assert.Equal(t, 401, run("GET", "sync/pricing/capabilities", auth.AccessToken).Code)
+			assert.Equal(t, 401, run("POST", "sync/pricing/apply", auth.AccessToken).Code)
+			assert.Equal(t, 200, run("GET", "sync/price-authorizations", auth.AccessToken).Code)
+			token := model.AccessTokenPrefix + "option-write"
+			grant := model.UserAccessToken{UserId: user.Id, Name: "root", TokenHash: model.AccessTokenFingerprint(token)}
+			require.NoError(t, grant.SetScopes([]string{"option:write"}))
+			require.NoError(t, model.DB.Create(&grant).Error)
+			assert.Equal(t, 401, run("POST", "sync/pricing/apply", token).Code)
+			assert.Equal(t, 403, run("GET", "sync/price-authorizations", token).Code)
+			assert.Equal(t, 403, run("PUT", "sync/price-authorizations", token).Code)
+			assert.Equal(t, 403, run("POST", "sync/environments/1/price-token", token).Code)
+			env := model.SyncEnvironment{Name: "Price-only target", ApiUrl: "https://target.example", Status: 1}
+			require.NoError(t, env.Insert())
+			issueProof := func(id int, hash string) string {
+				identity, err := service.ParseAccessToken(auth.AccessToken)
+				require.NoError(t, err)
+				ctx, err := common.Marshal(service.PricingCredentialContext{EnvironmentID: id, ChangeHash: hash})
+				require.NoError(t, err)
+				binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopePricingCredential, Context: ctx})
+				require.NoError(t, err)
+				proof, _, err := service.IssueSecurityProof(identity, service.VerificationMethodPassword, binding)
+				require.NoError(t, err)
+				return proof
 			}
+			path := fmt.Sprintf("sync/environments/%d/price-token", env.Id)
+			version := env.PricingTokenVersion()
+			body := fmt.Sprintf(`{"version":"%s"}`, version)
+			assert.Equal(t, 403, send("POST", path, auth.AccessToken, body, "").Code)
+			res := send("POST", path, auth.AccessToken, body, issueProof(env.Id, version))
+			require.Equal(t, 200, res.Code, res.Body.String())
+			saved, err := model.GetSyncEnvironmentById(env.Id)
+			require.NoError(t, err)
+			bearer, err := saved.PricingToken()
+			require.NoError(t, err)
+			assert.NotContains(t, res.Body.String(), bearer)
+			assert.NotContains(t, res.Body.String(), saved.PricingTokenCiphertext)
+			assert.Contains(t, res.Body.String(), fmt.Sprintf("%x", sha256.Sum256([]byte(bearer))))
+			assert.NotEqual(t, 200, run("GET", "sync/environments", bearer).Code)
+			version = fmt.Sprintf("%x", sha256.Sum256([]byte("[]")))
+			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(version+"\n[]")))
+			body = fmt.Sprintf(`{"version":"%s","contents":"[]"}`, version)
+			proof := issueProof(0, hash)
+			assert.Equal(t, 403, send("PUT", "sync/price-authorizations", auth.AccessToken, body, "").Code)
+			assert.Equal(t, 403, send("PUT", "sync/price-authorizations", auth.AccessToken, strings.Replace(body, "[]", "[ ]", 1), proof).Code)
+			res = send("PUT", "sync/price-authorizations", auth.AccessToken, body, proof)
+			require.Equal(t, 200, res.Code, res.Body.String())
+			res = send("PUT", "sync/price-authorizations", auth.AccessToken, body, proof)
+			assert.Equal(t, 403, res.Code)
+			assert.Contains(t, res.Body.String(), "SECURITY_PROOF_CONSUMED")
+			// A legacy configuration containing a bearer is repairable without
+			// returning that bearer to the browser.
+			require.NoError(t, model.DB.Model(&model.Option{}).Where(&model.Option{Key: model.PricingTokensOption}).Update("value", fmt.Sprintf(`[{"token":"%s"}]`, bearer)).Error)
+			res = run("GET", "sync/price-authorizations", auth.AccessToken)
+			require.Equal(t, 200, res.Code)
+			assert.NotContains(t, res.Body.String(), bearer)
+			assert.Contains(t, res.Body.String(), model.ErrPricingGrantsInvalid.Error())
+			assert.Equal(t, 400, send("PUT", "option/", auth.AccessToken, `{"key":"PRICING_SYNC_TOKENS","value":"[]"}`, "").Code)
+
 			continue
 		}
 		assert.Equal(t, 403, got.Code)
-		assert.Equal(t, 403, run("GET", "sync/pricing/capabilities", auth.AccessToken).Code)
-		assert.Equal(t, 403, run("POST", "sync/pricing/apply", auth.AccessToken).Code)
+		assert.Equal(t, 401, run("GET", "sync/pricing/capabilities", auth.AccessToken).Code)
+		assert.Equal(t, 401, run("POST", "sync/pricing/apply", auth.AccessToken).Code)
 		assert.Equal(t, 403, run("POST", "sync/price-publications", auth.AccessToken).Code)
 		assert.Equal(t, 403, run("POST", "sync/price-publications/1/retry", auth.AccessToken).Code)
 	}
@@ -427,6 +478,7 @@ func TestStoredOptionManagement(t *testing.T) {
 	defer model.DB.Rollback()
 	model.LOG_DB = model.DB
 	model.InitOptionMap()
+	t.Setenv("CRYPTO_SECRET", "dedicated storage test key")
 	versionQuery := "SELECT version()"
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		versionQuery = "SELECT sqlite_version()"
@@ -435,10 +487,17 @@ func TestStoredOptionManagement(t *testing.T) {
 	require.NoError(t, model.DB.Raw(versionQuery).Scan(&version).Error)
 	t.Log("database version:", version)
 	engine := newAccessTokenScopeTestEngine(t)
-	call := func(token, method, suffix, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "https://example.org/api/option/records"+suffix, strings.NewReader(body))
+	call := func(token, method, suffix, body string, proof ...string) *httptest.ResponseRecorder {
+		path := "records" + suffix
+		if strings.HasPrefix(suffix, "object_storage") || suffix == "export" {
+			path = suffix
+		}
+		req := httptest.NewRequest(method, "https://example.org/api/option/"+path, strings.NewReader(body))
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if len(proof) > 0 {
+			req.Header.Set("X-Security-Proof", proof[0])
 		}
 		req.Header.Set("Origin", "https://example.org")
 		req.Header.Set("Content-Type", "application/json")
@@ -450,7 +509,7 @@ func TestStoredOptionManagement(t *testing.T) {
 	for _, role := range []int{common.RoleGuestUser, common.RoleCommonUser, common.RoleLeaderUser, common.RoleAdminUser, common.RoleRootUser} {
 		token := ""
 		if role != common.RoleGuestUser {
-			user := model.User{Username: fmt.Sprintf("option-%d", role), AffCode: fmt.Sprintf("op-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+			user := model.User{Username: fmt.Sprintf("option-%d", role), AffCode: fmt.Sprintf("op-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Password: "test-password-hash"}
 			require.NoError(t, model.DB.Create(&user).Error)
 			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
 			require.NoError(t, err)
@@ -467,7 +526,7 @@ func TestStoredOptionManagement(t *testing.T) {
 		if role == common.RoleGuestUser {
 			want = http.StatusUnauthorized
 		}
-		for _, op := range []struct{ method, suffix string }{{"POST", "/search"}, {"POST", ""}, {"PUT", ""}, {"DELETE", ""}} {
+		for _, op := range []struct{ method, suffix string }{{"POST", "/search"}, {"POST", ""}, {"PUT", ""}, {"DELETE", ""}, {"GET", "object_storage"}, {"PUT", "object_storage"}, {"POST", "object_storage/activate"}, {"POST", "object_storage/test"}, {"POST", "object_storage/disable"}} {
 			assert.Equal(t, want, call(token, op.method, op.suffix, "{}").Code, "%d %v", role, op)
 		}
 	}
@@ -479,6 +538,38 @@ func TestStoredOptionManagement(t *testing.T) {
 		require.Equal(t, success, result.Success, "%s", rec.Body.Bytes())
 		return rec.Body.Bytes()
 	}
+	request("GET", "object_storage", "", 200, true)
+	request("PUT", "object_storage", "{}", 400, false)
+	require.NoError(t, model.DB.Create(&model.Option{Key: "\tS3sK ", Value: "storage-secret-needle"}).Error)
+	rawSearch := request("POST", "/search", `{"keyword":"storage-secret-needle"}`, 200, true)
+	assert.NotContains(t, string(rawSearch), "storage-secret-needle")
+	request("PUT", "", `{"key":" S3SK ","value":"new-value"}`, 400, false)
+	assert.NotContains(t, call(root, "GET", "export", "").Body.String(), "storage-secret-needle")
+	const draft = `{"revision":0,"target":{"driver":"aliyun-oss","name":"OSS","region":"cn-hangzhou","bucket":"unit-test-bucket","credential_mode":"static"},"credential_action":"replace","credentials":{"access_key":"test-ak","secret_key":"write-only-key"}}`
+	request("PUT", "object_storage", draft, 200, true)
+	request("PUT", "object_storage", draft, 409, false)
+	request("POST", "object_storage/test", `{"revision":1,"id":"missing"}`, 400, false)
+	const disable = `{"revision":1,"id":""}`
+	request("POST", "object_storage/activate", disable, 403, false)
+	request("POST", "object_storage/disable", disable, 403, false)
+	identity, err := service.ParseAccessToken(root)
+	require.NoError(t, err)
+	bindingContext, err := common.Marshal(map[string]string{"change_hash": fmt.Sprintf("%x", sha256.Sum256([]byte("disable\n"+disable)))})
+	require.NoError(t, err)
+	binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopeStorage, Context: bindingContext})
+	require.NoError(t, err)
+	proof, _, err := service.IssueSecurityProof(identity, service.VerificationMethodPassword, binding)
+	require.NoError(t, err)
+	assert.Equal(t, 403, call(root, "POST", "object_storage/activate", disable, proof).Code)
+	assert.Equal(t, 200, call(root, "POST", "object_storage/disable", disable, proof).Code)
+	assert.Equal(t, 403, call(root, "POST", "object_storage/disable", disable, proof).Code)
+	rawStorage := request("POST", "/search", `{"keyword":"unit-test-bucket"}`, 200, true)
+	assert.NotContains(t, string(rawStorage), "unit-test-bucket")
+	assert.NotContains(t, call(root, "GET", "export", "").Body.String(), "unit-test-bucket")
+	request("PUT", "", `{"key":"object_storage.config","value":"{}"}`, 400, false)
+	view := request("GET", "object_storage", "", 200, true)
+	assert.Contains(t, string(view), "unit-test-bucket")
+	assert.NotContains(t, string(view), "write-only-key")
 	const first = `{"key":"option/Foo_1","value":"line 1\nPercent%!_"}`
 	request("POST", "", first, 200, true)
 	request("POST", "", `{"key":"option/Foo_1","value":"replaced"}`, 409, false)

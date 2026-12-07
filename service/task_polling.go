@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -705,7 +706,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 			task.FinishTime = now
 		}
 		if taskResult.Url == "" && taskResult.RemoteUrl != "" {
-			taskResult.Url = MaterializeRemoteTaskVideo(ctx, taskResult.RemoteUrl, key)
+			taskResult.Url = MaterializeRemoteTaskVideo(ctx, task, taskResult.RemoteUrl, ch.GetBaseURL(), key)
 		}
 		if strings.HasPrefix(taskResult.Url, "data:") {
 			// data: URI (e.g. Vertex base64 encoded video) — keep in Data, not in ResultURL
@@ -769,24 +770,32 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 // /v1/videos/{id}/content 代理地址——级联场景下下游拿到的是自己的代理地址，永远解析不到视频。
 //
 // 转存失败（未配置 S3、上游 4xx 等）返回空串，由调用方回退到内容代理地址。
-func MaterializeRemoteTaskVideo(ctx context.Context, remoteURL, apiKey string) string {
-	fetchURL := strings.TrimSpace(remoteURL)
-	if fetchURL == "" {
+func MaterializeRemoteTaskVideo(ctx context.Context, task *model.Task, remoteURL, origin, apiKey string) string {
+	if existing := taskcommon.ExternalResultURL(task); existing != "" {
+		return existing
+	}
+	u, err := url.Parse(strings.TrimSpace(remoteURL))
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		return ""
 	}
-	if apiKey != "" && !strings.Contains(fetchURL, "key=") {
-		separator := "?"
-		if strings.Contains(fetchURL, "?") {
-			separator = "&"
+	base, err := url.Parse(origin)
+	if err == nil && base.Scheme == "https" && strings.EqualFold(u.Host, base.Host) && apiKey != "" {
+		query := u.Query()
+		if !query.Has("key") {
+			query.Set("key", apiKey)
+			u.RawQuery = query.Encode()
 		}
-		fetchURL += separator + "key=" + url.QueryEscape(apiKey)
 	}
-	s3URL, err := UploadOnceToS3(ctx, fetchURL)
-	if err != nil {
-		logger.LogWarn(ctx, "转存任务视频到对象存储失败，回退到内容代理地址: "+err.Error())
-		return ""
+	binding, err := activeStorage(ctx)
+	if err == nil {
+		var link string
+		link, err = binding.uploadMedia(ctx, u.String(), 1, 0, fmt.Sprintf("%x", sha256.Sum256([]byte(task.TaskID))))
+		if err == nil {
+			return link
+		}
 	}
-	return s3URL
+	logger.LogWarn(ctx, common.LogText("Failed to archive task video %s: %s", task.TaskID, err.Error()))
+	return ""
 }
 
 // finalizeTerminalTask 终态统一收尾（状态 CAS 赢家调用，恰好一次）：采样 + 结算 + 失败兜底退款。

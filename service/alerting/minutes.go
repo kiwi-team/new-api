@@ -285,15 +285,31 @@ func (d minuteDistribution) bounds(aggregation string) (int64, int64) {
 		v := d.Sum / d.Count
 		return v, v
 	}
+	if len(d.Bins) == 0 {
+		return 0, 0
+	}
 	keys := make([]int, 0, len(d.Bins))
 	for k := range d.Bins {
 		keys = append(keys, k)
 	}
-	slices.Sort(keys)
 	p := int64(95)
-	if aggregation == "p99" {
+	switch aggregation {
+	case "min":
+		v := d.Bins[slices.Min(keys)].Min
+		return v, v
+	case "max":
+		v := d.Bins[slices.Max(keys)].Max
+		return v, v
+	case "p50":
+		p = 50
+	case "p75":
+		p = 75
+	case "p90":
+		p = 90
+	case "p99":
 		p = 99
 	}
+	slices.Sort(keys)
 	rank := (p*d.Count + 99) / 100
 	for _, k := range keys {
 		v := d.Bins[k]

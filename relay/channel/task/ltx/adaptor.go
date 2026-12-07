@@ -470,16 +470,16 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 		if strings.TrimSpace(response.Result.VideoURL) == "" {
 			return nil, errors.New("completed LTX job has no result.video_url")
 		}
-		uploadVideo := service.UploadOnceToS3
+		uploadVideo := service.UploadMediaOnce
 		if a.uploadVideo != nil {
 			uploadVideo = a.uploadVideo
 		}
 		videoURL, err := uploadVideo(context.Background(), response.Result.VideoURL)
 		if err != nil {
-			return nil, errors.Wrap(err, "upload completed LTX video to S3")
+			return nil, errors.Wrap(err, "upload completed LTX video to object storage")
 		}
 		if strings.TrimSpace(videoURL) == "" {
-			return nil, errors.New("upload completed LTX video to S3 returned empty URL")
+			return nil, errors.New("upload completed LTX video to object storage returned empty URL")
 		}
 		taskInfo.Status = model.TaskStatusSuccess
 		taskInfo.Progress = taskcommon.ProgressComplete
