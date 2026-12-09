@@ -36,26 +36,20 @@ func (t *RealtimeAlertTracker) Admit(ctx context.Context, kind string) error {
 	if !inference {
 		return nil
 	}
-	if err := model.CheckChannelModelAvailability(ctx, t.metadata.ChannelID, t.metadata.Model); err != nil {
+	key, name, version, err := model.AdmitRealtimeChannel(ctx, t.metadata.ChannelID, t.requestedModel)
+	if err != nil {
 		return errors.New("channel model is unavailable")
 	}
+	if t.metadata.ConfigVersion != "" && t.metadata.ConfigVersion != version {
+		return errors.New("channel configuration changed; reconnect before starting a new response")
+	}
+	t.metadata.Model, t.metadata.ChannelName, t.metadata.ConfigVersion = key, name, version
 	held, err := model.AlertTokenHeld(ctx, t.metadata.TokenID)
 	if err != nil {
 		return err
 	}
 	if held {
 		return errors.New("API key is unavailable")
-	}
-	if common.AlertingControlsEnabled || common.AlertingEnabled {
-		var channel model.Channel
-		if err := model.DB.WithContext(ctx).Select("id", "name", "type", "base_url", "models", "model_mapping", "group", "settings").First(&channel, t.metadata.ChannelID).Error; err != nil {
-			return err
-		}
-		key, _, version := model.ResolveChannelModelIdentity(&channel, t.requestedModel)
-		if t.metadata.ConfigVersion != "" && t.metadata.ConfigVersion != version {
-			return errors.New("channel configuration changed; reconnect before starting a new response")
-		}
-		t.metadata.Model, t.metadata.ChannelName, t.metadata.ConfigVersion = key, channel.Name, version
 	}
 	t.inputAdmitted = true
 	if kind == "response.create" || kind == "input_audio_buffer.commit" {

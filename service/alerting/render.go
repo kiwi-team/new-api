@@ -25,27 +25,6 @@ func RenderNotification(language string, event model.AlertEvent) string {
 	if event.Kind == "engine_health" {
 		return i18n.Translate(language, "alert.engine_health", map[string]any{"Reason": i18n.Translate(language, "alert.metric."+event.Summary)})
 	}
-	if event.Kind == "legacy_notice" {
-		var notice struct {
-			Title   string `json:"title"`
-			Content string `json:"content"`
-		}
-		if common.UnmarshalJsonStr(event.Evidence, &notice) != nil {
-			return event.Summary
-		}
-		message := notice.Title + "\n" + notice.Content
-		if event.ID > 0 && event.CreatedAt > 0 {
-			location := time.UTC
-			var spec model.AlertRuleSpec
-			if common.UnmarshalJsonStr(event.RuleConfig, &spec) == nil {
-				if configured, err := time.LoadLocation(spec.Condition.Window.Timezone); err == nil {
-					location = configured
-				}
-			}
-			message += "\n" + i18n.Translate(language, "alert.notice.context", map[string]any{"Rule": spec.Name, "Time": time.UnixMilli(event.CreatedAt).In(location).Format(time.RFC3339), "EventID": event.ID, "Link": system_setting.ServerAddress + "/alerts?event_id=" + strconv.FormatInt(event.ID, 10)})
-		}
-		return message
-	}
 	if event.Kind == "test" {
 		return i18n.Translate(language, "alert.test")
 	}

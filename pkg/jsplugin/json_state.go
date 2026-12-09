@@ -17,6 +17,7 @@ const (
 	CapabilityJSONOrder      = "json-order@1"
 	CapabilityDurationAuto   = "duration-auto@1"
 	CapabilityBillingPending = "billing-pending@1"
+	CapabilityS3Video        = "s3-video@1"
 	MaxJSONToolBytes         = 1 << 20
 	maxJSONToolDepth         = 32
 	maxJSONToolNodes         = 32768
@@ -25,7 +26,7 @@ const (
 
 // HasCapability describes host APIs independently of a plugin's mutable globals.
 func HasCapability(name string) bool {
-	return name == CapabilityJSONClone || name == CapabilitySubmitSSEDelta || name == CapabilityJSONOrder || name == CapabilityDurationAuto || name == CapabilityBillingPending
+	return name == CapabilityJSONClone || name == CapabilitySubmitSSEDelta || name == CapabilityJSONOrder || name == CapabilityDurationAuto || name == CapabilityBillingPending || name == CapabilityS3Video
 }
 
 // ValidateJSONPath checks a path into a JSON document by the rules of a JSON

@@ -60,21 +60,6 @@ const evidenceSchema = z.object({
         frozen: z.boolean(),
       })
       .optional(),
-    requests: z
-      .array(
-        z.object({
-          kind: z.string(),
-          request_id: z.string(),
-          channel_name: z.string(),
-          model: z.string(),
-          started_at: z.number(),
-          last_output_at: z.number(),
-          finished_at: z.number(),
-          duration_ms: z.number().nullable().optional(),
-          ttft_ms: z.number().nullable().optional(),
-        })
-      )
-      .optional(),
     report: z
       .object({
         totals: usage,
@@ -102,18 +87,6 @@ export function EvidenceSummary(props: { evidence: string; config: RuleSpec }) {
     decoded = JSON.parse(props.evidence)
   } catch {
     return null
-  }
-  if (props.config.condition.metric === 'legacy_notice') {
-    const notice = z
-      .object({ content: z.string().max(16384) })
-      .safeParse(decoded)
-    if (!notice.success) return null
-    return (
-      <div className='space-y-2 text-sm' role='note'>
-        <p className='text-muted-foreground'>{t('Legacy trigger retained')}</p>
-        <p className='break-words whitespace-pre-wrap'>{notice.data.content}</p>
-      </div>
-    )
   }
   const parsed = evidenceSchema.safeParse(decoded)
   if (!parsed.success) return null
@@ -201,62 +174,6 @@ export function EvidenceSummary(props: { evidence: string; config: RuleSpec }) {
         <p className='break-all'>
           {t('Example request IDs')}: {m.request_ids?.join(', ')}
         </p>
-      )}
-      {!!m.requests?.length && (
-        <StaticDataTable
-          data={m.requests}
-          getRowKey={(row, index) => `${row.kind}:${row.request_id}:${index}`}
-          columns={[
-            {
-              id: 'kind',
-              header: t('Sample category'),
-              cell: (row) => alertLabel(row.kind, t),
-            },
-            {
-              id: 'channel',
-              header: t('Monitored object'),
-              cell: (row) => (
-                <div>
-                  {row.channel_name || t('Gateway request')}
-                  <p className='text-muted-foreground text-xs'>{row.model}</p>
-                </div>
-              ),
-            },
-            {
-              id: 'request',
-              header: t('Request ID'),
-              cell: (row) => (
-                <span className='break-all'>{row.request_id || '—'}</span>
-              ),
-            },
-            {
-              id: 'started',
-              header: t('Start Time'),
-              cell: (row) =>
-                row.started_at > 0 ? date.format(row.started_at) : '—',
-            },
-            {
-              id: 'progress',
-              header: t('Last effective output'),
-              cell: (row) =>
-                row.last_output_at > 0 ? date.format(row.last_output_at) : '—',
-            },
-            {
-              id: 'duration',
-              header: t('Total duration'),
-              cell: (row) =>
-                row.duration_ms == null
-                  ? '—'
-                  : `${number(String(row.duration_ms))} ms`,
-            },
-            {
-              id: 'ttft',
-              header: t('First output latency'),
-              cell: (row) =>
-                row.ttft_ms == null ? '—' : `${number(String(row.ttft_ms))} ms`,
-            },
-          ]}
-        />
       )}
       {m.report && (
         <>

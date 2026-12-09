@@ -29,6 +29,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMoonshotFormulasReturnsGatewayHeaders(t *testing.T) {
+	const body = `{"error":"invalid formula"}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/formulas/vendor/formula/tools", r.URL.Path)
+		w.Header().Set(common.RequestIdKey, "vendor-id")
+		w.Header().Set("Content-Type", "application/json; vendor=private")
+		w.Header().Set("Set-Cookie", "vendor=private")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/formulas/vendor/formula/tools", nil)
+	c.Params = gin.Params{{Key: "vendor", Value: "vendor"}, {Key: "formula", Value: "formula"}}
+	c.Header(common.RequestIdKey, "gateway-id")
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeMoonshot)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	RelayMoonshotFormulas(c)
+	assert.Equal(t, http.StatusUnprocessableEntity, recorder.Code)
+	assert.Equal(t, body, recorder.Body.String())
+	assert.Equal(t, "gateway-id", recorder.Result().Header.Get(common.RequestIdKey))
+	assert.Equal(t, "application/json", recorder.Result().Header.Get("Content-Type"))
+	assert.Empty(t, recorder.Result().Header.Values("Set-Cookie"))
+}
+
 func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
 	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds

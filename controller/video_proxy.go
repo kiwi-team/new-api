@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -299,17 +302,7 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified, http.StatusRequestedRangeNotSatisfiable:
-		copyTaskMediaResponseHeaders(c.Writer.Header(), resp.Header)
-		setTaskMediaResponseSecurityHeaders(c.Writer.Header())
-		c.Status(resp.StatusCode)
-		c.Writer.WriteHeaderNow()
-		if c.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNotModified {
-			return nil
-		}
-		if _, err := io.Copy(c.Writer, resp.Body); err != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Failed to stream task media: %v", err))
-		}
-		return nil
+		return writeTaskMediaResponse(c, resp)
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return &taskMediaProxyError{
 			status: http.StatusBadGateway, code: "artifact_upstream_auth_failed",
@@ -321,10 +314,6 @@ func proxyTaskMedia(c *gin.Context, task *model.Task, descriptor *relaychannel.T
 			message: "Artifact content is no longer available",
 		}
 	case http.StatusTooManyRequests:
-		if retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After")); retryAfter != "" &&
-			len(retryAfter) <= 256 && !strings.ContainsAny(retryAfter, "\r\n") {
-			c.Header("Retry-After", retryAfter)
-		}
 		return &taskMediaProxyError{
 			status: http.StatusServiceUnavailable, code: "artifact_upstream_busy",
 			message: "Artifact upstream is busy",
@@ -624,18 +613,126 @@ func isTaskMediaFallbackLoop(rawURL, taskID string) bool {
 	return strings.HasPrefix(path, artifactPrefix) && strings.HasSuffix(path, "/content")
 }
 
-func copyTaskMediaResponseHeaders(destination, source http.Header) {
-	for _, name := range []string{
-		"Content-Type",
-		"Content-Length",
-		"Content-Range",
-		"Accept-Ranges",
-		"ETag",
-		"Last-Modified",
-		"Content-Disposition",
-	} {
-		for _, value := range source.Values(name) {
-			destination.Add(name, value)
+// Only representation facts needed to serve the file cross the relay boundary.
+// In particular, filenames, validators and arbitrary MIME parameters are private.
+func taskMediaType(mediaType string) string {
+	switch mediaType {
+	case "video/mp4", "video/webm", "video/quicktime", "video/mpeg", "video/ogg",
+		"audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg", "audio/flac", "audio/aac", "audio/pcm", "audio/webm",
+		"image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp", "image/tiff",
+		"application/pdf", "application/zip", "application/json", "text/plain", "text/vtt":
+		return mediaType
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// Format a byte range from its numeric fields. Reject malformed 206 responses
+// before they can be mistaken for a complete or differently positioned file.
+func taskMediaContentRange(value string, unsatisfied bool) (string, error) {
+	invalid := errors.New("invalid artifact byte range")
+	unit, rangeSpec, ok := strings.Cut(value, " ")
+	if !ok || !strings.EqualFold(unit, "bytes") {
+		return "", invalid
+	}
+	span, sizeText, ok := strings.Cut(rangeSpec, "/")
+	if !ok {
+		return "", invalid
+	}
+	var size uint64
+	if sizeText != "*" {
+		var err error
+		size, err = strconv.ParseUint(sizeText, 10, 63)
+		if err != nil {
+			return "", invalid
+		}
+		sizeText = strconv.FormatUint(size, 10)
+	}
+	if unsatisfied {
+		if span != "*" || sizeText == "*" {
+			return "", invalid
+		}
+		return "bytes */" + sizeText, nil
+	}
+	first, last, ok := strings.Cut(span, "-")
+	start, startErr := strconv.ParseUint(first, 10, 63)
+	end, endErr := strconv.ParseUint(last, 10, 63)
+	if !ok || startErr != nil || endErr != nil || start > end || (sizeText != "*" && end >= size) {
+		return "", invalid
+	}
+	return fmt.Sprintf("bytes %d-%d/%s", start, end, sizeText), nil
+}
+
+func writeTaskMediaResponse(c *gin.Context, resp *http.Response) error {
+	header := c.Writer.Header()
+	setTaskMediaResponseSecurityHeaders(header)
+	if resp.StatusCode == http.StatusNotModified {
+		c.Status(resp.StatusCode)
+		c.Writer.WriteHeaderNow()
+		return nil
+	}
+
+	mediaType, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	partial := resp.StatusCode == http.StatusPartialContent
+	var parts *multipart.Writer
+	if partial && mediaType == "multipart/byteranges" {
+		if params["boundary"] == "" {
+			return errors.New("missing artifact multipart boundary")
+		}
+		parts = multipart.NewWriter(c.Writer)
+		header.Set("Content-Type", mime.FormatMediaType("multipart/byteranges", map[string]string{"boundary": parts.Boundary()}))
+	} else {
+		value := resp.Header.Get("Content-Range")
+		if partial || (resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && value != "") {
+			contentRange, err := taskMediaContentRange(value, !partial)
+			if err != nil {
+				return err
+			}
+			header.Set("Content-Range", contentRange)
+		}
+		header.Set("Content-Type", taskMediaType(mediaType))
+		if resp.ContentLength >= 0 {
+			header.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+		}
+	}
+	if partial || strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes") {
+		header.Set("Accept-Ranges", "bytes")
+	}
+	c.Status(resp.StatusCode)
+	c.Writer.WriteHeaderNow()
+	if c.Request.Method == http.MethodHead {
+		return nil
+	}
+	if parts == nil {
+		_, err := io.Copy(c.Writer, resp.Body)
+		return err
+	}
+
+	// Each part has its own headers. Reframe the stream with the gateway's
+	// boundary and only the type and range required by the client.
+	reader := multipart.NewReader(resp.Body, params["boundary"])
+	for {
+		part, err := reader.NextRawPart()
+		if err == io.EOF {
+			return parts.Close()
+		}
+		if err != nil {
+			return err
+		}
+		contentRange, err := taskMediaContentRange(part.Header.Get("Content-Range"), false)
+		if err != nil {
+			return err
+		}
+		partType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		dst, err := parts.CreatePart(textproto.MIMEHeader{
+			"Content-Type":  {taskMediaType(partType)},
+			"Content-Range": {contentRange},
+		})
+		if err != nil {
+			return err
+		}
+		if _, err = io.Copy(dst, part); err != nil {
+			return err
 		}
 	}
 }

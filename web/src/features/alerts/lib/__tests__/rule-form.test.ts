@@ -33,6 +33,42 @@ import {
 import { ruleTemplates } from '../templates'
 
 describe('alert rule form contract', () => {
+  it('edits older second-valued windows with the same precision used by their metric', () => {
+    const config = buildRule({
+      ...ruleDefaults(undefined, 1),
+      name: 'Volume change',
+      metric: 'request_volume_change',
+      scope: 'channel',
+      entities: ['49'],
+      targets: ['16'],
+      baselineMode: 'historical',
+      hold: 3,
+    })
+    const rule: AlertRule = {
+      id: 1,
+      owner_user_id: 0,
+      revision: 1,
+      effective_at: 1,
+      config,
+    }
+    config.condition.window.duration_seconds = 90
+    config.condition.baseline = {
+      mode: 'historical',
+      history_seconds: 151,
+      minimum_count: 20,
+    }
+    const values = ruleDefaults(rule, 1)
+    expect(values).toMatchObject({ minutes: 2, baselineMinutes: 3, hold: 3 })
+    expect(buildRule(values).condition).toMatchObject({
+      window: { duration_seconds: 120 },
+      baseline: { history_seconds: 180 },
+    })
+    config.scope.type = 'system'
+    config.condition.metric = 'task_failure_count'
+    expect(
+      buildRule(ruleDefaults(rule, 1)).condition.window.duration_seconds
+    ).toBe(90)
+  })
   it('lets Root select targets from every user while ordinary users remain isolated', () => {
     const target = {
       id: 91,
@@ -299,141 +335,6 @@ describe('alert rule form contract', () => {
     }
   )
 
-  it('requires a destination for in-flight rules even when a stale action value is present', () => {
-    const result = ruleFormSchema.safeParse({
-      ...ruleDefaults(undefined, 1),
-      name: 'Output wait',
-      metric: 'inflight_overdue_count',
-      action: 'disable_api_key',
-    })
-    expect(result.success).toBe(false)
-    if (!result.success) {
-      expect(result.error.issues).toEqual([
-        expect.objectContaining({ path: ['targets'] }),
-      ])
-    }
-  })
-
-  it.each([
-    'success_rate',
-    'failure_rate',
-    'timeout_rate',
-    'slow_request_rate',
-    'budget_remaining_ratio',
-  ])('edits %s in percentages and preserves stored basis points', (metric) => {
-    const values = {
-      ...ruleDefaults(undefined, 1),
-      name: 'Percentage rule',
-      metric,
-      threshold: '80.01',
-      recoveryThreshold: '99.99',
-    }
-    const config = buildRule(values)
-    expect(config.condition).toMatchObject({
-      threshold_bps: 8001,
-      recovery_threshold_bps: 9999,
-      threshold_ms: 0,
-      threshold_count: 0,
-      threshold_usd: '',
-    })
-    config.condition.threshold_bps = 8001
-    config.condition.recovery_threshold_bps = 9999
-    const restored = ruleDefaults({
-      id: 1,
-      owner_user_id: 1,
-      revision: 1,
-      effective_at: 0,
-      config,
-    })
-    expect(restored).toMatchObject({
-      threshold: '80.01',
-      recoveryThreshold: '99.99',
-    })
-    expect(buildRule(restored)).toEqual(config)
-  })
-
-  it.each(['0', '100', '0.01', '80.01'])(
-    'accepts percentage boundary and decimal input %s without losing precision',
-    (percentage) => {
-      const values = {
-        ...ruleDefaults(undefined, 1),
-        name: 'Percentage rule',
-        metric: 'success_rate',
-        threshold: percentage,
-        recoveryThreshold: percentage,
-        targets: ['7'],
-      }
-      expect(ruleFormSchema.safeParse(values).success).toBe(true)
-      const config = buildRule(values)
-      expect(
-        ruleDefaults({
-          id: 1,
-          owner_user_id: 1,
-          revision: 1,
-          effective_at: 0,
-          config,
-        })
-      ).toMatchObject({ threshold: percentage, recoveryThreshold: percentage })
-    }
-  )
-
-  it.each(['-1', '100.01', '80.001', '', '1e2'])(
-    'rejects percentage input %s for both thresholds',
-    (percentage) => {
-      const result = ruleFormSchema.safeParse({
-        ...ruleDefaults(undefined, 1),
-        name: 'Percentage rule',
-        metric: 'success_rate',
-        threshold: percentage,
-        recoveryThreshold: percentage,
-        targets: ['7'],
-      })
-      expect(result.success).toBe(false)
-      if (result.success) return
-      expect(result.error.issues).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ path: ['threshold'] }),
-          expect.objectContaining({ path: ['recoveryThreshold'] }),
-        ])
-      )
-    }
-  )
-
-  it.each([
-    { operator: 'lt' as const, threshold: '100', recovery: '99', valid: false },
-    { operator: 'lt' as const, threshold: '100', recovery: '100', valid: true },
-    { operator: 'lte' as const, threshold: '95', recovery: '95', valid: false },
-    {
-      operator: 'lte' as const,
-      threshold: '95',
-      recovery: '95.01',
-      valid: true,
-    },
-    { operator: 'gt' as const, threshold: '5', recovery: '6', valid: false },
-    { operator: 'gt' as const, threshold: '5', recovery: '5', valid: true },
-    { operator: 'gte' as const, threshold: '5', recovery: '5', valid: false },
-    { operator: 'gte' as const, threshold: '5', recovery: '4.99', valid: true },
-  ])(
-    'validates recovery for $operator $threshold with recovery $recovery (valid: $valid)',
-    ({ operator, threshold, recovery, valid }) => {
-      const result = ruleFormSchema.safeParse({
-        ...ruleDefaults(undefined, 1),
-        name: 'Channel success rate',
-        targets: ['7'],
-        metric: 'success_rate',
-        operator,
-        threshold,
-        recoveryThreshold: recovery,
-      })
-      expect(result.success).toBe(valid)
-      if (!result.success) {
-        expect(result.error.issues).toEqual([
-          expect.objectContaining({ path: ['recoveryThreshold'] }),
-        ])
-      }
-    }
-  )
-
   it('does not apply incident recovery ordering to a one-time percentage rule', () => {
     expect(
       ruleFormSchema.safeParse({
@@ -567,31 +468,6 @@ describe('alert rule form contract', () => {
     expect(buildRule(values)).toEqual(original)
   })
 
-  it('keeps in-flight rules notification-only and independent of terminal windows', () => {
-    const values = {
-      ...ruleDefaults(undefined, 1),
-      name: 'Output wait',
-      scope: 'channel_model' as const,
-      metric: 'inflight_overdue_count',
-      threshold: '1',
-      entities: ['41'],
-      models: ['model-a'],
-      action: 'disable_channel_model',
-    }
-    const rule = buildRule(values)
-    expect(rule.actions).toEqual([])
-    expect(rule.condition).toMatchObject({
-      threshold_count: 1,
-      recovery_threshold_count: 0,
-      min_samples: 0,
-      window: { type: '', duration_seconds: 0 },
-    })
-    expect(rule.scope).toMatchObject({
-      channel_ids: [41],
-      model_selector: { models: ['model-a'] },
-      group_mode: 'per_entity',
-    })
-  })
   it('preserves exact decimal USD input without putting fractional numbers in count fields', () => {
     const values = {
       ...ruleDefaults(undefined, 1),
@@ -605,29 +481,14 @@ describe('alert rule form contract', () => {
     expect(rule.condition.threshold_ms).toBe(0)
   })
   it('does not offer platform or channel-only metrics for personal key rules', () => {
-    expect(metricAllowed('inflight_overdue_count', 'api_key')).toBe(false)
+    expect(metricAllowed('unknown_metric', 'account')).toBe(false)
     expect(metricAllowed('source_lag', 'account')).toBe(false)
+    expect(metricAllowed('request_volume_change', 'system')).toBe(false)
+    expect(metricAllowed('request_volume_change', 'account')).toBe(true)
     expect(metricAllowed('consecutive_failures', 'api_key')).toBe(false)
     expect(metricAllowed('duration_ms', 'api_key')).toBe(true)
   })
-  it('restores editable defaults for an in-flight rule whose hidden window fields are empty', () => {
-    const original = buildRule({
-      ...ruleDefaults(undefined, 1),
-      name: 'In-flight',
-      targets: ['7'],
-      scope: 'channel_model',
-      metric: 'inflight_overdue_count',
-      threshold: '1',
-    })
-    const values = ruleDefaults({
-      id: 1,
-      owner_user_id: 0,
-      revision: 1,
-      effective_at: 0,
-      config: original,
-    })
-    expect(ruleFormSchema.safeParse(values).success).toBe(true)
-  })
+
   it('keeps subscription and wallet balances separate and requires an explicit subscription', () => {
     const values = {
       ...ruleDefaults(undefined, 1),

@@ -1,0 +1,50 @@
+# Linux host. Both new-api instances are managed by systemd.
+name: new-api-edge
+
+services:
+  crowdsec:
+    image: docker.io/crowdsecurity/crowdsec:v1.8.2
+    restart: unless-stopped
+    environment:
+      COLLECTIONS: crowdsecurity/caddy
+      NEW_API_DOMAIN: ${NEW_API_DOMAIN:?Set the new-api hostname in .env}
+      BOUNCER_KEY_caddy: ${CROWDSEC_BOUNCER_KEY:?Set a persistent random key in .env}
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - crowdsec_config:/etc/crowdsec
+      - crowdsec_data:/var/lib/crowdsec/data
+      - ./acquis.yaml:/etc/crowdsec/acquis.d/caddy.yaml:ro
+      - ./crowdsec/relay-error-parser.yaml:/etc/crowdsec/parsers/s01-parse/new-api-relay-error.yaml:ro
+      - ./crowdsec/relay-error-scenario.yaml:/etc/crowdsec/scenarios/new-api-relay-errors.yaml:ro
+      - access_logs:/var/log/caddy:ro
+    healthcheck:
+      test: ["CMD", "cscli", "lapi", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+
+  caddy:
+    build: ./caddy
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      crowdsec:
+        condition: service_healthy
+    environment:
+      NEW_API_DOMAIN: ${NEW_API_DOMAIN:?Set the new-api hostname in .env}
+      CROWDSEC_BOUNCER_KEY: ${CROWDSEC_BOUNCER_KEY:?Set a persistent random key in .env}
+    volumes:
+      # Mount the directory so atomic replacements are visible to caddy reload.
+      - ./caddy:/etc/caddy:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - access_logs:/var/log/caddy
+
+volumes:
+  crowdsec_config:
+  crowdsec_data:
+  caddy_data:
+  caddy_config:
+  access_logs:

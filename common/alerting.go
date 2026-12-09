@@ -15,6 +15,52 @@ var AlertingControlsEnabled bool
 var AlertingShadowMode bool
 var AlertingBootID = GetUUID()
 
+// AlertRuntime is published only after configuration and the storage target
+// have been verified. Requests use one immutable, process-local snapshot.
+type AlertRuntime struct {
+	Mode       string
+	ValidUntil time.Time
+}
+
+var alertRuntime atomic.Pointer[AlertRuntime]
+var collectionEpoch atomic.Uint64
+
+func AlertCollectionGeneration() uint64 { return collectionEpoch.Load() }
+
+// InvalidateAlertWindow drops in-flight observations across a wall-clock jump.
+func InvalidateAlertWindow() { collectionEpoch.Add(1) }
+
+func SetAlertRuntime(state AlertRuntime) {
+	prior := alertRuntime.Swap(&state)
+	if prior == nil || prior.Mode == "off" && state.Mode != "off" || prior.Mode != "off" && state.Mode == "off" || time.Now().After(prior.ValidUntil) {
+		collectionEpoch.Add(1)
+	}
+}
+
+func AlertCollectionEnabled() bool {
+	state := alertRuntime.Load()
+	if state == nil {
+		return AlertingEnabled
+	}
+	return state.Mode != "" && state.Mode != "off" && time.Now().Before(state.ValidUntil)
+}
+
+func AlertNotificationsEnabled() bool {
+	state := alertRuntime.Load()
+	if state == nil {
+		return !AlertingShadowMode
+	}
+	return (state.Mode == "notify" || state.Mode == "actions") && time.Now().Before(state.ValidUntil)
+}
+
+func AlertActionsAllowed() bool {
+	state := alertRuntime.Load()
+	if state == nil {
+		return AlertingActionsEnabled
+	}
+	return state.Mode == "actions" && time.Now().Before(state.ValidUntil)
+}
+
 type AlertHealthEvent struct {
 	SourceID, RequestID, Layer, Kind, Model, Protocol            string
 	ChannelID, UserID, TokenID                                   int
@@ -30,38 +76,10 @@ type AlertHealthSink func(context.Context, AlertHealthEvent) error
 
 var alertHealthSink atomic.Pointer[AlertHealthSink]
 
-var alertPublications = struct {
-	sync.Mutex
-	spans    map[*AlertSpan]struct{}
-	overflow int
-}{spans: make(map[*AlertSpan]struct{})}
-
-// AlertPublicationWatermark includes buffered progress and publications still
-// awaiting durable acceptance. A producer must sample its offered sequence only
-// after this snapshot; otherwise its heartbeat could overtake real output.
-func AlertPublicationWatermark(now time.Time) (int64, bool) {
-	alertPublications.Lock()
-	spans := make([]*AlertSpan, 0, len(alertPublications.spans))
-	for span := range alertPublications.spans {
-		spans = append(spans, span)
-	}
-	covered := alertPublications.overflow == 0
-	alertPublications.Unlock()
-	cutoff := now.Add(-time.Second).UnixMilli()
-	for _, span := range spans {
-		span.mu.Lock()
-		if span.pendingSince > 0 {
-			cutoff = min(cutoff, span.pendingSince-1)
-		}
-		span.mu.Unlock()
-	}
-	return cutoff, covered
-}
-
 func SetAlertHealthSink(sink AlertHealthSink) { alertHealthSink.Store(&sink) }
 
 func EmitAlertHealth(ctx context.Context, event AlertHealthEvent) {
-	if !AlertingEnabled {
+	if !AlertCollectionEnabled() {
 		return
 	}
 	sink := alertHealthSink.Load()
@@ -94,63 +112,42 @@ func (span *AlertSpan) Snapshot() AlertHealthEvent {
 }
 
 type AlertSpan struct {
-	mu                sync.Mutex
-	event             AlertHealthEvent
-	started           time.Time
-	lastPublished     time.Time
-	ended             bool
-	parent            *AlertSpan
-	contributes       bool
-	flushTimer        *time.Timer
-	pendingSince      int64
-	publishedSequence int64
-	tracked           bool
-	registered        bool
+	mu           sync.Mutex
+	event        AlertHealthEvent
+	started      time.Time
+	ended        bool
+	parent       *AlertSpan
+	contributes  bool
+	countedStart bool
+	epoch        uint64
 }
 
-func (span *AlertSpan) publish(ctx context.Context, event AlertHealthEvent) {
-	EmitAlertHealth(ctx, event)
-	span.mu.Lock()
-	span.publishedSequence = max(span.publishedSequence, event.Sequence)
-	if span.publishedSequence >= span.event.Sequence && span.flushTimer == nil {
-		span.pendingSince = 0
+// Admission counts contain dimensions only. They never carry request identity.
+func (span *AlertSpan) admission() (AlertHealthEvent, bool) {
+	if span.countedStart || span.event.UserID == 0 || span.event.Model == "" {
+		return AlertHealthEvent{}, false
 	}
-	if span.registered && span.ended && span.pendingSince == 0 {
-		alertPublications.Lock()
-		if span.tracked {
-			delete(alertPublications.spans, span)
-		} else {
-			alertPublications.overflow--
-		}
-		alertPublications.Unlock()
-		// Only the publication that first completes the terminal sequence may
-		// unregister; delayed older publications can still return afterwards.
-		span.registered = false
-	}
-	span.mu.Unlock()
+	span.countedStart = true
+	count := span.event
+	count.Kind, count.RequestID, count.SourceID = "admission", "", ""
+	count.OccurredAt = span.started.UnixMilli()
+	return count, true
 }
 
 func BeginAlertSpan(ctx context.Context, event AlertHealthEvent) (context.Context, *AlertSpan) {
-	if !AlertingEnabled {
+	if !AlertCollectionEnabled() {
 		return ctx, nil
 	}
-	alertPublications.Lock()
 	now := time.Now()
-	event.SourceID = GetUUID()
 	event.AttributionCovered = event.UserID > 0
-	event.Kind, event.Sequence, event.StartedAt, event.OccurredAt = "started", 1, now.UnixMilli(), now.UnixMilli()
-	span := &AlertSpan{event: event, started: now, lastPublished: now, contributes: true, pendingSince: now.UnixMilli(), registered: true}
-	if len(alertPublications.spans) < 10000 {
-		span.tracked = true
-		alertPublications.spans[span] = struct{}{}
-	} else {
-		alertPublications.overflow++
-	}
-	alertPublications.Unlock()
+	event.StartedAt = now.UnixMilli()
+	span := &AlertSpan{event: event, started: now, contributes: true, epoch: collectionEpoch.Load()}
 	if event.Layer == "channel_attempt" {
 		span.parent = AlertSpanFromContext(ctx)
 	}
-	span.publish(ctx, event)
+	if count, ok := span.admission(); ok {
+		EmitAlertHealth(ctx, count)
+	}
 	return context.WithValue(ctx, alertSpanKey{}, span), span
 }
 
@@ -159,28 +156,28 @@ func (span *AlertSpan) Bind(event AlertHealthEvent) {
 		return
 	}
 	span.mu.Lock()
-	if span.ended {
+	if span.ended || span.epoch != collectionEpoch.Load() {
 		span.mu.Unlock()
 		return
 	}
-	span.event.UserID, span.event.TokenID = event.UserID, event.TokenID
-	span.event.Model, span.event.Protocol, span.event.Stream = event.Model, event.Protocol, event.Stream
-	span.event.ChannelID, span.event.ChannelName = event.ChannelID, event.ChannelName
+	if event.UserID > 0 {
+		span.event.UserID, span.event.TokenID = event.UserID, event.TokenID
+		span.event.AttributionCovered = true
+	}
+	if event.Model != "" {
+		span.event.Model, span.event.Protocol, span.event.Stream = event.Model, event.Protocol, event.Stream
+		span.event.ChannelID, span.event.ChannelName = event.ChannelID, event.ChannelName
+		span.event.ConfigVersion = event.ConfigVersion
+	}
 	span.event.OutputCovered = span.event.OutputCovered || event.OutputCovered
-	span.event.AttributionCovered = event.UserID > 0
-	span.event.ConfigVersion = event.ConfigVersion
 	if event.SampleClass != "" {
 		span.event.SampleClass = event.SampleClass
 	}
-	span.event.Sequence++
-	span.event.Kind = "metadata"
-	span.event.OccurredAt = span.event.StartedAt + time.Since(span.started).Milliseconds()
-	if span.pendingSince == 0 {
-		span.pendingSince = span.event.OccurredAt
-	}
-	updated := span.event
+	count, publish := span.admission()
 	span.mu.Unlock()
-	span.publish(context.Background(), updated)
+	if publish {
+		EmitAlertHealth(context.Background(), count)
+	}
 }
 
 func (span *AlertSpan) SetRaceParticipant() {
@@ -222,84 +219,32 @@ func ObserveAlertOutput(ctx context.Context) {
 		return
 	}
 	span.mu.Lock()
-	if span.ended {
+	if span.ended || span.event.FirstOutputAt != 0 {
 		span.mu.Unlock()
 		return
 	}
-	now := time.Now()
-	first := span.event.FirstOutputAt == 0
-	if first {
-		span.event.FirstOutputAt = span.event.StartedAt + time.Since(span.started).Milliseconds()
-	}
-	span.event.LastOutputAt = span.event.StartedAt + time.Since(span.started).Milliseconds()
-	if span.pendingSince == 0 {
-		span.pendingSince = span.event.LastOutputAt
-	}
+	span.event.FirstOutputAt = span.event.StartedAt + time.Since(span.started).Milliseconds()
 	parent, contributes := span.parent, span.contributes
-	if !first && now.Sub(span.lastPublished) < time.Second {
-		// Flush the latest real output even if the next chunk never arrives.
-		// Otherwise a stream that stalls just after a chunk reports an old idle
-		// deadline despite healthy producer heartbeats.
-		if span.flushTimer == nil {
-			span.flushTimer = time.AfterFunc(time.Second-now.Sub(span.lastPublished), span.flushProgress)
-		}
-		span.mu.Unlock()
-		if parent != nil && contributes {
-			ObserveAlertOutput(context.WithValue(ctx, alertSpanKey{}, parent))
-		}
-		return
-	}
-	span.event.Sequence++
-	span.event.Kind = "progress"
-	if first {
-		span.event.Kind = "first_output"
-	}
-	span.event.OccurredAt = span.event.LastOutputAt
-	span.lastPublished = now
-	event := span.event
 	span.mu.Unlock()
-	span.publish(ctx, event)
 	if parent != nil && contributes {
 		ObserveAlertOutput(context.WithValue(ctx, alertSpanKey{}, parent))
 	}
 }
 
-func (span *AlertSpan) flushProgress() {
-	span.mu.Lock()
-	span.flushTimer = nil
-	if span.ended {
-		span.mu.Unlock()
-		return
-	}
-	span.event.Sequence++
-	span.event.Kind, span.event.OccurredAt = "progress", span.event.LastOutputAt
-	span.lastPublished = time.Now()
-	event := span.event
-	span.mu.Unlock()
-	span.publish(context.Background(), event)
-}
-
 func (span *AlertSpan) End(ctx context.Context, outcome string) {
-	if span == nil {
+	if span == nil || !AlertCollectionEnabled() || span.epoch != collectionEpoch.Load() {
 		return
 	}
 	span.mu.Lock()
-	if span.ended {
+	if span.ended || span.epoch != collectionEpoch.Load() {
 		span.mu.Unlock()
 		return
 	}
 	span.ended = true
-	if span.flushTimer != nil {
-		span.flushTimer.Stop()
-		span.flushTimer = nil
-	}
 	duration := max(time.Since(span.started).Milliseconds(), 0)
 	span.event.Sequence++
 	span.event.Kind, span.event.Outcome = "finished", outcome
 	span.event.OccurredAt = span.event.StartedAt + duration
-	if span.pendingSince == 0 {
-		span.pendingSince = span.event.OccurredAt
-	}
 	span.event.DurationMS = &duration
 	if span.event.FirstOutputAt > 0 {
 		ttft := span.event.FirstOutputAt - span.event.StartedAt
@@ -307,7 +252,7 @@ func (span *AlertSpan) End(ctx context.Context, outcome string) {
 	}
 	event := span.event
 	span.mu.Unlock()
-	span.publish(ctx, event)
+	EmitAlertHealth(ctx, event)
 }
 
 // MarkAlertCoverageUnverified preserves evidence for a protocol operation that
@@ -317,18 +262,10 @@ func (span *AlertSpan) MarkAlertCoverageUnverified(ctx context.Context) {
 		return
 	}
 	span.mu.Lock()
-	if span.ended {
+	if span.ended || span.epoch != collectionEpoch.Load() {
 		span.mu.Unlock()
 		return
 	}
 	span.event.SampleClass, span.event.OutputCovered = "unsupported", false
-	span.event.Sequence++
-	span.event.Kind = "metadata"
-	span.event.OccurredAt = span.event.StartedAt + time.Since(span.started).Milliseconds()
-	if span.pendingSince == 0 {
-		span.pendingSince = span.event.OccurredAt
-	}
-	event := span.event
 	span.mu.Unlock()
-	span.publish(ctx, event)
 }

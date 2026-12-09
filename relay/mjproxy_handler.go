@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -82,16 +83,15 @@ func RelayMidjourneyImage(c *gin.Context) {
 		})
 		return
 	}
-	// 从Content-Type头获取MIME类型
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		// 如果无法确定内容类型，则默认为jpeg
-		contentType = "image/jpeg"
+	// Sniff the image prefix locally and keep the rest of the download streaming.
+	reader := bufio.NewReader(resp.Body)
+	prefix, _ := reader.Peek(512)
+	contentType := http.DetectContentType(prefix)
+	if !strings.HasPrefix(contentType, "image/") {
+		contentType = "application/octet-stream"
 	}
-	// 设置响应的内容类型
-	c.Writer.Header().Set("Content-Type", contentType)
-	// 将图片流式传输到响应体
-	_, err = io.Copy(c.Writer, resp.Body)
+	c.Header("Content-Type", contentType)
+	_, err = io.Copy(c.Writer, reader)
 	if err != nil {
 		log.Println(common.LogText("Failed to stream image: %v", err))
 	}

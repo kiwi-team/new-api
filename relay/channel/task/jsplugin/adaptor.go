@@ -38,18 +38,20 @@ import (
 )
 
 type requestDescriptor struct {
-	ResponseType   string            `json:"responseType"`
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	Body           any               `json:"body"`
-	Credentialless bool              `json:"credentialless"`
-	Action         string            `json:"action"`
-	Model          string            `json:"model"`
-	RewriteModel   string            `json:"rewriteModel"`
-	BodyType       string            `json:"bodyType"`
-	Parts          []requestPart     `json:"parts"`
-	State          any               `json:"state"`
+	PassthroughSubmitErrors bool              `json:"passthroughSubmitErrors"`
+	ResponseType            string            `json:"responseType"`
+	NonIdempotent           bool              `json:"nonIdempotent"`
+	URL                     string            `json:"url"`
+	Method                  string            `json:"method"`
+	Headers                 map[string]string `json:"headers"`
+	Body                    any               `json:"body"`
+	Credentialless          bool              `json:"credentialless"`
+	Action                  string            `json:"action"`
+	Model                   string            `json:"model"`
+	RewriteModel            string            `json:"rewriteModel"`
+	BodyType                string            `json:"bodyType"`
+	Parts                   []requestPart     `json:"parts"`
+	State                   any               `json:"state"`
 
 	// ContentPath and MimeType are read from buildContentRequest only: the
 	// artifact's bytes are a base64 string at that path of the JSON reply.
@@ -64,18 +66,20 @@ type requestDescriptor struct {
 // JSON order returns it: decoded from the JSON.stringify text of the result,
 // with the body kept as that text.
 type orderedRequestDescriptor struct {
-	ResponseType   string            `json:"responseType"`
-	URL            string            `json:"url"`
-	Method         string            `json:"method"`
-	Headers        map[string]string `json:"headers"`
-	Body           json.RawMessage   `json:"body"`
-	Credentialless bool              `json:"credentialless"`
-	Action         string            `json:"action"`
-	Model          string            `json:"model"`
-	RewriteModel   string            `json:"rewriteModel"`
-	BodyType       string            `json:"bodyType"`
-	Parts          []requestPart     `json:"parts"`
-	State          any               `json:"state"`
+	PassthroughSubmitErrors bool              `json:"passthroughSubmitErrors"`
+	ResponseType            string            `json:"responseType"`
+	NonIdempotent           bool              `json:"nonIdempotent"`
+	URL                     string            `json:"url"`
+	Method                  string            `json:"method"`
+	Headers                 map[string]string `json:"headers"`
+	Body                    json.RawMessage   `json:"body"`
+	Credentialless          bool              `json:"credentialless"`
+	Action                  string            `json:"action"`
+	Model                   string            `json:"model"`
+	RewriteModel            string            `json:"rewriteModel"`
+	BodyType                string            `json:"bodyType"`
+	Parts                   []requestPart     `json:"parts"`
+	State                   any               `json:"state"`
 
 	ContentPath []any  `json:"contentPath"`
 	MimeType    string `json:"mimeType"`
@@ -102,6 +106,7 @@ type taskResult struct {
 	Reason           string  `json:"reason"`
 	URL              string  `json:"url"`
 	RemoteURL        string  `json:"remoteUrl"`
+	StoreVideoURL    string  `json:"storeVideoUrl"`
 	CompletionTokens float64 `json:"completionTokens"`
 	TotalTokens      float64 `json:"totalTokens"`
 	BillingPending   bool    `json:"billingPending"`
@@ -196,6 +201,18 @@ func (a *TaskAdaptor) resolveGoogleRequestPrivacy(task *model.Task) error {
 	return nil
 }
 
+func (a *TaskAdaptor) NonIdempotentSubmit() bool {
+	return a.submit != nil && a.submit.NonIdempotent
+}
+
+func (a *TaskAdaptor) PassthroughSubmitErrors() bool {
+	return a.submit != nil && a.submit.PassthroughSubmitErrors
+}
+
+func (a *TaskAdaptor) RequiresStoredVideo() bool {
+	return slices.Contains(a.plugin.Meta.RequiredCapabilities, pluginruntime.CapabilityS3Video)
+}
+
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
@@ -267,6 +284,11 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 	if request, exists := c.Get("task_request"); !exists || refreshed && isBasicTaskRequest(request) {
 		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, "image_to_video"); taskErr != nil {
 			return taskErr
+		}
+	}
+	if a.RequiresStoredVideo() {
+		if err := service.CheckTaskVideoStorage(); err != nil {
+			return service.TaskErrorWrapperLocal(err, "video_storage_unavailable", http.StatusServiceUnavailable)
 		}
 	}
 	if _, err := a.buildSubmit(c, info); err != nil {
@@ -839,6 +861,9 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 	if parsed.Immediate == nil {
 		return response, nil
 	}
+	if parsed.Immediate.Status == model.TaskStatusSuccess && a.RequiresStoredVideo() {
+		return nil, service.TaskErrorWrapperLocal(errors.New("s3-video@1 requires polling for the completed video"), "plugin_submit_response_invalid", http.StatusBadGateway)
+	}
 	immediate := &relaycommon.TaskInfo{
 		Code: parsed.Immediate.Code, TaskID: parsed.Immediate.TaskID,
 		Status: parsed.Immediate.Status, Progress: parsed.Immediate.Progress,
@@ -1288,6 +1313,24 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 	if parsed.BillingPending && (parsed.Status != model.TaskStatusSuccess || !slices.Contains(a.plugin.Meta.RequiredCapabilities, pluginruntime.CapabilityBillingPending)) {
 		return nil, fmt.Errorf("billingPending requires a successful task and billing-pending@1")
 	}
+	if a.RequiresStoredVideo() {
+		result.Url, result.RemoteUrl = "", ""
+		if parsed.Status == model.TaskStatusSuccess {
+			if task == nil || resp == nil || resp.StatusCode/100 != 2 {
+				return nil, fmt.Errorf("successful video poll requires a task and a successful response")
+			}
+			result.Url, err = service.StoreTaskVideo(a.RequestTimingContext(), task.TaskID, parsed.URL, maxInlineFileBytes())
+			if err != nil {
+				return nil, err
+			}
+		}
+		result.PollData, err = common.Marshal(map[string]string{"url": result.Url})
+		if err != nil {
+			return nil, err
+		}
+	} else if parsed.StoreVideoURL != "" && parsed.Status == model.TaskStatusSuccess && task != nil && resp != nil && resp.StatusCode/100 == 2 {
+		result.Url = a.optionalStoredVideoURL(task, parsed.StoreVideoURL, parsed.URL)
+	}
 	if pluginState, present := encodeReturnedPluginState(value); present {
 		if len(pluginState) > maxTaskPluginPersistedJSONBytes {
 			logger.LogWarn(context.Background(), common.LogText("task plugin %s rejected oversized poll state (%d bytes)", a.plugin.Meta.Key, len(pluginState)))
@@ -1315,6 +1358,25 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 		time.Since(started).Milliseconds(),
 	)
 	return result, nil
+}
+
+func (a *TaskAdaptor) optionalStoredVideoURL(task *model.Task, source, fallback string) string {
+	if stored := taskcommon.ExternalResultURL(task); stored != "" {
+		return stored
+	}
+	// Billing-only polls settle the duration independently of the download.
+	if task.PrivateData.BillingPending {
+		return fallback
+	}
+	ctx := a.RequestTimingContext()
+	stored, err := service.StoreTaskVideo(ctx, task.TaskID, source, maxInlineFileBytes())
+	if err == nil {
+		return stored
+	}
+	if !errors.Is(err, service.ErrS3NotConfigured) {
+		logger.LogWarn(ctx, common.LogText("Failed to archive task video %s: %s", task.TaskID, err.Error()))
+	}
+	return fallback
 }
 
 func (a *TaskAdaptor) applyCompletionUsageFacts(result *relaycommon.TaskInfo, facts any, models ...string) error {
@@ -1362,7 +1424,11 @@ func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
 	// Decoding into any leaves only encoding failures to CallPathInto, so they
 	// keep the codec's message.
 	var value any
-	err = a.plugin.Engine.CallPathInto(context.Background(), &value, "protocols", []string{"openai_video", "render"}, map[string]any{"protocol": "openai_video", "operation": "retrieve"}, pluginruntime.RawJSON(encodedView))
+	renderCtx := map[string]any{"protocol": "openai_video", "operation": "retrieve"}
+	if resultURL := taskcommon.ExternalResultURL(task); resultURL != "" {
+		renderCtx["resultUrl"] = resultURL
+	}
+	err = a.plugin.Engine.CallPathInto(context.Background(), &value, "protocols", []string{"openai_video", "render"}, renderCtx, pluginruntime.RawJSON(encodedView))
 	if err != nil {
 		return nil, err
 	}
@@ -1448,6 +1514,9 @@ func (a *TaskAdaptor) BuildContentRequest(ctx context.Context, task *model.Task,
 	}
 	hookContext["upstreamTaskId"] = task.GetUpstreamTaskID()
 	hookContext["artifactKey"] = artifactKey
+	if resultURL := taskcommon.ExternalResultURL(task); resultURL != "" {
+		hookContext["resultUrl"] = resultURL
+	}
 	hookContext["baseUrl"] = a.info.ChannelBaseUrl
 	hookContext["clientRequest"] = jsonValue(clientRequest)
 	key, err := a.taskCredentialLine(ctx, a.info.ApiKey, task)
@@ -1845,7 +1914,8 @@ func (a *TaskAdaptor) requestDescriptor(ctx context.Context, hook string, args .
 		return requestDescriptor{}, err
 	}
 	descriptor := requestDescriptor{
-		ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
+		PassthroughSubmitErrors: ordered.PassthroughSubmitErrors,
+		NonIdempotent:           ordered.NonIdempotent, ResponseType: ordered.ResponseType, URL: ordered.URL, Method: ordered.Method, Headers: ordered.Headers,
 		Credentialless: ordered.Credentialless, Action: ordered.Action, Model: ordered.Model,
 		RewriteModel: ordered.RewriteModel, BodyType: ordered.BodyType, Parts: ordered.Parts, State: ordered.State,
 		ContentPath: ordered.ContentPath, MimeType: ordered.MimeType,

@@ -89,6 +89,7 @@ type ChannelMeta struct {
 	ChannelOtherSettings dto.ChannelOtherSettings
 	UpstreamModelName    string
 	IsModelMapped        bool
+	UseDeepSeekReplyID   bool
 	SupportStreamOptions bool // 是否支持流式选项
 }
 
@@ -1397,6 +1398,8 @@ func (t *TaskSubmitReq) UnmarshalMetadata(v any) error {
 }
 
 type TaskInfo struct {
+	// PollData replaces the raw response when a downloaded artifact has been stored.
+	PollData               json.RawMessage    `json:"-"`
 	Code                   int                `json:"code"`
 	TaskID                 string             `json:"task_id"`
 	Status                 string             `json:"status"`

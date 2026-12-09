@@ -126,7 +126,7 @@ type raceResponseWriter struct {
 func newRaceResponseWriter(parent gin.ResponseWriter, coordinator *raceCoordinator, logState *raceLogState, requestId string, attempt raceWinner, ctx *gin.Context) *raceResponseWriter {
 	return &raceResponseWriter{
 		parent:      parent,
-		header:      make(http.Header),
+		header:      parent.Header().Clone(),
 		status:      http.StatusOK,
 		coordinator: coordinator,
 		logState:    logState,

@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // AlertUsageObservation copies settled facts. It never derives usage or writes
@@ -16,7 +20,7 @@ import (
 func AlertUsageObservation(event QuotaDataEvent) AlertObservation {
 	d := event.Delta
 	return AlertObservation{
-		ID: AlertIdentity("usage", event.EventID), Namespace: "usage", SourceID: event.EventID,
+		Namespace: "usage", SourceID: event.EventID,
 		Kind: "settlement", OccurredAt: event.OccurredAt * 1000,
 		UserID: d.UserID, TokenID: d.TokenId, ChannelID: d.ChannelId, ModelKey: d.ModelName,
 		Quota: int64(d.Quota), RequestCount: int64(d.Count), InputTokens: int64(d.PromptTokens), OutputTokens: int64(d.CompletionTokens),
@@ -27,61 +31,129 @@ func AlertUsageObservation(event QuotaDataEvent) AlertObservation {
 }
 
 func AcceptAlertUsage(event QuotaDataEvent) error {
-	if !common.AlertingEnabled {
+	if !common.AlertCollectionEnabled() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return EnqueueAlertObservation(ctx, AlertUsageObservation(event))
+	return EnqueueAlertObservation(context.Background(), AlertUsageObservation(event))
 }
 
-// AlertUsageSourceReady checks durable input boundaries, never wallet or billing
-// values. A pending refund is as important as a pending charge for safe actions.
-func AlertUsageSourceReady(ctx context.Context) (bool, error) {
-	var count int64
-	if err := DB.WithContext(ctx).Model(&QuotaDataEventRecord{}).Where("state IN ?", []string{"pending", "quarantined"}).Limit(1).Count(&count).Error; err != nil {
-		return false, err
-	}
-	if count > 0 {
+// AlertStatisticsReady checks bounded unsettled inputs before an authoritative
+// balance is used to send a spending alert or disable a key.
+func AlertStatisticsReady(ctx context.Context, since int64) (bool, error) {
+	if !common.DataExportEnabled {
 		return false, nil
 	}
-	if common.RedisEnabled && common.RDB != nil {
-		work, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
-		defer cancel()
-		for _, stream := range []string{quotaDataStream, AlertUsageStream} {
-			length, err := common.RDB.XLen(work, stream).Result()
-			if err != nil || length > 0 {
-				return false, err
-			}
+	var option Option
+	r := DB.WithContext(ctx).Where(map[string]any{"key": alertStatisticsBoundary}).Limit(1).Find(&option)
+	if r.Error != nil {
+		return false, r.Error
+	}
+	if r.RowsAffected > 0 {
+		boundary, e := strconv.ParseInt(option.Value, 10, 64)
+		if e != nil || since < boundary {
+			return false, e
 		}
 	}
-	return true, nil
+	var pending []string
+	if err := DB.WithContext(ctx).Model(&QuotaDataEventRecord{}).Where("state IN ?", []string{"pending", "quarantined"}).Limit(1).Pluck("event_id", &pending).Error; err != nil || len(pending) > 0 {
+		return false, err
+	}
+	if common.RedisEnabled && common.RDB != nil {
+		n, err := common.RDB.XLen(ctx, quotaDataStream).Result()
+		if err != nil || n > 0 {
+			return false, err
+		}
+	}
+	return LocalAlertStatisticsReady(), nil
 }
 
-// Local spools cannot be inspected by other nodes. Their health travels in the
-// producer checkpoint and remains false for quarantined data requiring repair.
-func AlertLocalUsageReady() bool {
-	for _, dir := range []string{quotaDataSpoolDir(), alertSpoolDir()} {
-		file, err := os.Open(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+const alertStatisticsBoundary = "AlertStatisticsBoundary"
+
+func LocalAlertStatisticsReady() bool {
+	f, err := os.Open(quotaDataSpoolDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	entries, e := f.ReadDir(256)
+	if len(entries) == 256 || e != nil && !errors.Is(e, io.EOF) {
+		return false
+	}
+	for _, entry := range entries {
+		if (entry.IsDir() && entry.Name() == "quarantine") || strings.HasSuffix(entry.Name(), ".json") || strings.HasSuffix(entry.Name(), ".quarantined") {
 			return false
-		}
-		entries, err := file.ReadDir(256)
-		_ = file.Close()
-		if err != nil && !errors.Is(err, io.EOF) || len(entries) == 256 {
-			return false
-		}
-		for _, entry := range entries {
-			if entry.IsDir() && entry.Name() == "quarantine" {
-				return false
-			}
-			if entry.Type().IsRegular() && (strings.HasSuffix(entry.Name(), ".json") || strings.HasSuffix(entry.Name(), ".quarantined")) {
-				return false
-			}
 		}
 	}
 	return true
+}
+
+func saveAlertStatisticsBoundary(tx *gorm.DB) error {
+	row := Option{Key: alertStatisticsBoundary, Value: strconv.FormatInt(time.Now().UnixMilli(), 10)}
+	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns([]string{"value"})}).Create(&row).Error
+}
+
+// Seed lifetime counters from the same settled hourly buckets used for later
+// confirmations. The fixed offset excludes spending before a rule generation.
+func seedAlertSpending(tx *gorm.DB, rule AlertRule, s AlertRuleSpec) error {
+	if !common.DataExportEnabled || s.Condition.Metric != "spend_net" || s.Condition.Window.Type != "cumulative" || s.Scope.Type != "account" && s.Scope.Type != "api_key" {
+		return nil
+	}
+	var tokens []int
+	q := tx.Model(&QuotaData{}).Where("user_id = ?", rule.OwnerUserID)
+	switch s.Scope.Type {
+	case "api_key":
+		keys := tx.Model(&Token{}).Where("user_id = ?", rule.OwnerUserID)
+		if !s.Scope.IncludeFuture || s.Scope.Selector != "all_owned" {
+			keys = keys.Where("id IN ?", s.Scope.EntityIDs)
+		}
+		if err := keys.Order("id").Limit(501).Pluck("id", &tokens).Error; err != nil {
+			return err
+		}
+		if len(tokens) == 0 || len(tokens) > 500 {
+			return nil
+		}
+		q = q.Where("token_id IN ?", tokens)
+	}
+	var buckets []struct {
+		TokenId int
+		Quota   int64
+	}
+	if err := q.Select("token_id", "quota").Limit(10001).Find(&buckets).Error; err != nil {
+		return err
+	}
+	if len(buckets) > 10000 {
+		return nil
+	}
+	baselines := map[int]int64{}
+	kind := s.Scope.Type
+	switch {
+	case kind == "account":
+		baselines[rule.OwnerUserID] = 0
+	case s.Scope.GroupMode == "aggregate":
+		kind = "api_key_set"
+		baselines[rule.OwnerUserID] = 0
+	default:
+		for _, id := range tokens {
+			baselines[id] = 0
+		}
+	}
+	for _, b := range buckets {
+		id := rule.OwnerUserID
+		if kind == "api_key" {
+			id = b.TokenId
+		}
+		v := baselines[id]
+		if b.Quota > 0 && v < math.MinInt64+b.Quota || b.Quota < 0 && v > math.MaxInt64+b.Quota {
+			return ErrAlertConflict
+		}
+		baselines[id] = v - b.Quota
+	}
+	states := make([]AlertRuleState, 0, len(baselines))
+	for id, offset := range baselines {
+		states = append(states, AlertRuleState{ID: AlertIdentity("state", rule.ID, rule.Generation, kind, id, ""), RuleID: rule.ID, Generation: rule.Generation, TargetType: kind, TargetID: id, Status: "normal", CumulativeBaseQuota: &offset})
+	}
+	return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(states, 24).Error
 }

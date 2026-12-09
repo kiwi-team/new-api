@@ -85,7 +85,7 @@ func TestRedisUserRateLimiterUsesSharedFixedWindow(t *testing.T) {
 	router.GET(
 		"/limited",
 		func(c *gin.Context) { c.Set("id", 42) },
-		userRateLimitFactory(1, 23, "USER"),
+		UserRateLimit(1, 23, "USER"),
 		func(c *gin.Context) { c.Status(http.StatusNoContent) },
 	)
 
@@ -216,7 +216,7 @@ func TestRedisFailurePolicies(t *testing.T) {
 	router.GET(
 		"/user",
 		func(c *gin.Context) { c.Set("id", 7) },
-		userRateLimitFactory(1, 30, "FAIL-USER"),
+		UserRateLimit(1, 30, "FAIL-USER"),
 		func(c *gin.Context) { c.Status(http.StatusNoContent) },
 	)
 	router.GET("/email", EmailVerificationRateLimit(), func(c *gin.Context) {

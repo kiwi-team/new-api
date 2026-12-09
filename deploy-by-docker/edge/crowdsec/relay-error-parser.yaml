@@ -1,0 +1,20 @@
+name: local/new-api-relay-error
+description: Parse API errors classified by the Caddy log acquisition
+filter: |
+  evt.Line.Labels.type == 'caddy' &&
+  evt.Line.Raw startsWith '{"new_api_relay_error":' &&
+  UnmarshalJSON(evt.Line.Raw, evt.Unmarshaled, 'record') in ['', nil]
+onsuccess: next_stage
+statics:
+  - meta: log_type
+    value: new_api_relay_error
+  - meta: source_ip
+    expression: evt.Unmarshaled.record.new_api_relay_error.ip
+  - target: evt.StrTime
+    expression: int(float(evt.Unmarshaled.record.new_api_relay_error.ts))
+  - meta: relay_method
+    expression: evt.Unmarshaled.record.new_api_relay_error.method
+  - meta: relay_path
+    expression: evt.Unmarshaled.record.new_api_relay_error.path
+  - meta: relay_status
+    expression: evt.Unmarshaled.record.new_api_relay_error.status

@@ -41,12 +41,12 @@ type SystemInstanceRoleInfo struct {
 }
 
 type SystemInstanceRuntimeInfo struct {
-	AlertMetricHistory bool   `json:"alert_metric_history"`
-	AlertingBootID     string `json:"alerting_boot_id"`
-	Version            string `json:"version"`
-	GOOS               string `json:"goos"`
-	GOARCH             string `json:"goarch"`
-	StartedAt          int64  `json:"started_at"`
+	AlertingBootID             string `json:"alerting_boot_id"`
+	AlertAdmissionLeaseSeconds int64  `json:"alert_admission_lease_seconds"`
+	Version                    string `json:"version"`
+	GOOS                       string `json:"goos"`
+	GOARCH                     string `json:"goarch"`
+	StartedAt                  int64  `json:"started_at"`
 }
 
 type SystemInstanceHostInfo struct {
@@ -72,8 +72,8 @@ type SystemInstanceStorageMetrics struct {
 
 func StartSystemInstanceReporter() {
 	systemInstanceReporterOnce.Do(func() {
+		reportSystemInstanceWithLog()
 		gopool.Go(func() {
-			reportSystemInstanceWithLog()
 
 			ticker := time.NewTicker(systemInstanceReportInterval)
 			defer ticker.Stop()
@@ -107,12 +107,12 @@ func ReportCurrentSystemInstance() error {
 			IsMaster: common.IsMasterNode,
 		},
 		Runtime: SystemInstanceRuntimeInfo{
-			AlertMetricHistory: true,
-			AlertingBootID:     common.AlertingBootID,
-			Version:            common.Version,
-			GOOS:               runtime.GOOS,
-			GOARCH:             runtime.GOARCH,
-			StartedAt:          common.StartTime,
+			AlertingBootID:             common.AlertingBootID,
+			AlertAdmissionLeaseSeconds: int64(model.AlertAdmissionLease / time.Second),
+			Version:                    common.Version,
+			GOOS:                       runtime.GOOS,
+			GOARCH:                     runtime.GOARCH,
+			StartedAt:                  common.StartTime,
 		},
 		Host: SystemInstanceHostInfo{
 			Hostname: hostname,

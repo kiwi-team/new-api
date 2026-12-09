@@ -11,6 +11,7 @@ import (
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/alerting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,15 +22,11 @@ func BeginAlertTaskAttempt(c *gin.Context, channelID int, routingModel string) (
 	if err := model.CheckChannelModelAvailability(c.Request.Context(), channelID, routingModel); err != nil {
 		return nil, err
 	}
-	if !common.AlertingEnabled {
+	if !common.AlertCollectionEnabled() {
 		return nil, nil
 	}
-	channel, err := model.GetChannelById(channelID, false)
-	if err != nil {
-		return nil, err
-	}
-	key, _, version := model.ResolveChannelModelIdentity(channel, routingModel)
-	_, span := common.BeginAlertSpan(c.Request.Context(), common.AlertHealthEvent{Layer: "channel_attempt", UserID: c.GetInt("id"), TokenID: c.GetInt("token_id"), ChannelID: channelID, ChannelName: channel.Name, Model: key, ConfigVersion: version, RequestID: c.GetString(common.RequestIdKey), Protocol: "midjourney", SampleClass: "production", AttributionCovered: true})
+	key, version := alerting.ChannelIdentity(channelID, routingModel)
+	_, span := common.BeginAlertSpan(c.Request.Context(), common.AlertHealthEvent{Layer: "channel_attempt", UserID: c.GetInt("id"), TokenID: c.GetInt("token_id"), ChannelID: channelID, Model: key, ConfigVersion: version, RequestID: c.GetString(common.RequestIdKey), Protocol: "midjourney", SampleClass: "production", AttributionCovered: true})
 	return span, nil
 }
 

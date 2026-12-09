@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -516,8 +518,10 @@ func TestProxyTaskMediaForwardsRangeAndFiltersResponseHeaders(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedRange = r.Header.Get("Range")
 		receivedAuthorization = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Content-Range", "bytes 0-3/10")
+		w.Header().Set("Content-Type", "video/mp4; vendor=private")
+		w.Header().Set("ETag", `"upstream-validator"`)
+		w.Header().Set("Content-Disposition", "attachment; filename=vendor.mp4")
+		w.Header().Set("Content-Range", "bytes 00-03/010")
 		w.Header().Set("Accept-Ranges", "bytes")
 		w.Header().Set("Set-Cookie", "provider=secret")
 		w.Header().Set("WWW-Authenticate", "Bearer provider")
@@ -552,6 +556,9 @@ func TestProxyTaskMediaForwardsRangeAndFiltersResponseHeaders(t *testing.T) {
 	assert.Equal(t, "sandbox; default-src 'none'", recorder.Header().Get("Content-Security-Policy"))
 	assert.Equal(t, "no-referrer", recorder.Header().Get("Referrer-Policy"))
 	assert.Equal(t, "nosniff", recorder.Header().Get("X-Content-Type-Options"))
+	assert.Equal(t, "video/mp4", recorder.Result().Header.Get("Content-Type"))
+	assert.Empty(t, recorder.Result().Header.Values("Content-Disposition"))
+	assert.Empty(t, recorder.Result().Header.Values("ETag"))
 	assert.Empty(t, recorder.Header().Get("Set-Cookie"))
 	assert.Empty(t, recorder.Header().Get("WWW-Authenticate"))
 	assert.Empty(t, recorder.Header().Get("X-Provider-Secret"))
@@ -577,6 +584,45 @@ func TestProxyTaskMediaPassesThroughUnsatisfiedRange(t *testing.T) {
 	assert.Equal(t, http.StatusRequestedRangeNotSatisfiable, recorder.Code)
 	assert.Equal(t, "bytes */10", recorder.Header().Get("Content-Range"))
 	assert.Equal(t, "private, no-store", recorder.Header().Get("Cache-Control"))
+}
+
+func TestTaskMediaMultipartRangeResponse(t *testing.T) {
+	body := strings.Join([]string{
+		"--vendor-boundary", "Content-Type: video/mp4; vendor=private", "Content-Range: bytes 00-01/10",
+		"X-Vendor: private", "", "ab",
+		"--vendor-boundary", "Content-Type: video/mp4", "Content-Range: bytes 8-9/10", "", "ij",
+		"--vendor-boundary--", "",
+	}, "\r\n")
+	resp := &http.Response{
+		StatusCode: http.StatusPartialContent, ContentLength: int64(len(body)),
+		Header: http.Header{"Content-Type": {"multipart/byteranges; boundary=vendor-boundary"}},
+		Body:   io.NopCloser(strings.NewReader(body)),
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/content", nil)
+	require.NoError(t, writeTaskMediaResponse(c, resp))
+	result := recorder.Result()
+	defer result.Body.Close()
+	mediaType, params, err := mime.ParseMediaType(result.Header.Get("Content-Type"))
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusPartialContent, result.StatusCode)
+	assert.Equal(t, "multipart/byteranges", mediaType)
+	assert.NotEqual(t, "vendor-boundary", params["boundary"])
+	assert.NotContains(t, result.Header, "Content-Length")
+	reader := multipart.NewReader(result.Body, params["boundary"])
+	for _, want := range []struct{ span, data string }{{"bytes 0-1/10", "ab"}, {"bytes 8-9/10", "ij"}} {
+		part, err := reader.NextRawPart()
+		require.NoError(t, err)
+		assert.Empty(t, part.Header.Values("X-Vendor"))
+		assert.Equal(t, "video/mp4", part.Header.Get("Content-Type"))
+		assert.Equal(t, want.span, part.Header.Get("Content-Range"))
+		data, err := io.ReadAll(part)
+		require.NoError(t, err)
+		assert.Equal(t, want.data, string(data))
+	}
+	_, err = reader.NextRawPart()
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestTaskMediaResponseHeaderTimeoutDoesNotTruncateBody(t *testing.T) {

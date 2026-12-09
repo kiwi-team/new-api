@@ -40,7 +40,7 @@ export function formatAlertMetricValue(
   // drop still have meaningful percentages when the current call count is zero.
   if (metric.endsWith('_rate') && measurement?.samples === '0') return '—'
   if (
-    metric === 'request_volume_change' &&
+    ['request_started_count', 'request_volume_change'].includes(metric) &&
     measurement?.status !== undefined &&
     measurement.status !== 'complete'
   ) {
@@ -71,6 +71,14 @@ export function isPlatformScope(scope: AlertScope): boolean {
   ].includes(scope)
 }
 
+export function usesMinuteMetrics(metric: string, window: string): boolean {
+  return (
+    !metricAllowed(metric, 'system') &&
+    !['balance_remaining', 'budget_remaining_ratio'].includes(metric) &&
+    !(metric === 'spend_net' && window === 'cumulative')
+  )
+}
+
 export const ruleFormSchema = z
   .object({
     name: z.string().trim().min(1).max(160),
@@ -93,18 +101,16 @@ export const ruleFormSchema = z
     balancePool: z.string(),
     subscription: z.string(),
     taskType: z.string(),
-    legacySignal: z.string().optional(),
     metric: z.string().min(1),
     operator: z.enum(['gt', 'gte', 'lt', 'lte']),
     threshold: z.string().regex(/^\d+(\.\d+)?$/),
     recoveryThreshold: z.string().regex(/^\d+(\.\d+)?$/),
     window: z.string(),
-    minutes: z.number().int().min(1).max(1440),
+    minutes: z.number().min(1).max(1440),
     samples: z.number().int().min(0).max(100000),
     hold: z.number().int().min(0).max(86400),
     severity: z.string(),
     aggregation: z.string(),
-    deadline: z.string(),
     deadlineSeconds: z.number().int().min(10).max(86400),
     slowSeconds: z.number().int().min(1).max(86400),
     trigger: z.string(),
@@ -148,10 +154,27 @@ export const ruleFormSchema = z
     escalationTargets: z.array(z.string()),
   })
   .superRefine((values, ctx) => {
-    if (
-      values.targets.length === 0 &&
-      (!values.action || values.metric === 'inflight_overdue_count')
-    ) {
+    if (values.window === 'rolling') {
+      const wholeMinutes = usesMinuteMetrics(values.metric, values.window)
+      const units = wholeMinutes ? values.minutes : values.minutes * 60
+      if (Math.abs(units - Math.round(units)) > 1e-8) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['minutes'],
+          message: wholeMinutes
+            ? 'Enter a whole number of minutes.'
+            : 'Enter a valid number.',
+        })
+      }
+    }
+    if (!metricAllowed(values.metric, values.scope)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['metric'],
+        message: 'Invalid alert configuration',
+      })
+    }
+    if (values.targets.length === 0 && !values.action) {
       ctx.addIssue({
         code: 'custom',
         path: ['targets'],
@@ -284,13 +307,12 @@ export function ruleDefaults(rule?: AlertRule, owner = 0): RuleFormValues {
     name: spec?.name ?? '',
     baselineMode: c?.baseline?.mode ?? 'historical',
     baselineCount: c?.baseline?.count || 200,
-    baselineMinutes: (c?.baseline?.history_seconds || 1800) / 60,
+    baselineMinutes: Math.ceil((c?.baseline?.history_seconds || 1800) / 60),
     baselineMinimumCount: c?.baseline?.minimum_count || 20,
     changeDirection: c?.change_direction ?? 'decrease',
     balancePool: c?.balance_pool || 'wallet',
     subscription: c?.subscription_id ? String(c.subscription_id) : '',
     taskType: c?.task_type ?? '',
-    legacySignal: c?.legacy_signal,
     scope: spec?.scope.type ?? 'api_key',
     metric: c?.metric ?? 'duration_ms',
     operator: (c?.operator as RuleFormValues['operator']) ?? 'gt',
@@ -298,12 +320,16 @@ export function ruleDefaults(rule?: AlertRule, owner = 0): RuleFormValues {
     recoveryThreshold: recovery,
     recoveryHold: c?.recovery_seconds ?? 30,
     window: c?.window.type || 'rolling',
-    minutes: (c?.window.duration_seconds || 300) / 60,
+    minutes:
+      c &&
+      c.window.type === 'rolling' &&
+      usesMinuteMetrics(c.metric, c.window.type)
+        ? Math.ceil((c.window.duration_seconds || 300) / 60)
+        : (c?.window.duration_seconds || 300) / 60,
     samples: c?.min_samples ?? 20,
     hold: c?.hold_seconds ?? 30,
     severity: spec?.severity ?? 'P1',
     aggregation: c?.aggregation ?? 'p95',
-    deadline: c?.deadline_kind ?? 'first_output',
     deadlineSeconds: (c?.deadline_ms || 30000) / 1000,
     slowSeconds: (c?.slow_threshold_ms || 30000) / 1000,
     trigger: spec?.trigger.mode ?? 'incident',
@@ -356,15 +382,13 @@ export function ruleDefaults(rule?: AlertRule, owner = 0): RuleFormValues {
 export function buildRule(values: RuleFormValues): RuleSpec {
   const channel =
       values.scope === 'channel' || values.scope === 'channel_model',
-    platform = isPlatformScope(values.scope),
-    inflight = values.metric === 'inflight_overdue_count'
+    platform = isPlatformScope(values.scope)
   const ids = values.entities.map(Number)
   const probeRecovery = channel && !!values.action && values.autoRecovery
   const condition: RuleSpec['condition'] = {
     balance_pool: values.balancePool,
     subscription_id: Number(values.subscription) || 0,
     task_type: values.taskType,
-    legacy_signal: values.legacySignal,
     metric: values.metric,
     baseline:
       values.metric === 'request_volume_change'
@@ -390,7 +414,7 @@ export function buildRule(values: RuleFormValues): RuleSpec {
         : undefined,
     aggregation: values.aggregation,
     latency_basis: channel ? 'channel_attempt' : 'gateway_request',
-    operator: inflight ? 'gte' : values.operator,
+    operator: values.operator,
     threshold_ms: Number(values.threshold),
     threshold_count: Number(values.threshold),
     threshold_bps: Number(values.threshold),
@@ -400,27 +424,23 @@ export function buildRule(values: RuleFormValues): RuleSpec {
     recovery_threshold_bps: Number(values.recoveryThreshold),
     recovery_threshold_usd: values.recoveryThreshold,
     slow_threshold_ms: values.slowSeconds * 1000,
-    min_samples:
-      inflight ||
-      [
-        'request_count',
-        'request_started_count',
-        'request_volume_change',
-      ].includes(values.metric)
-        ? 0
-        : values.samples,
+    min_samples: [
+      'request_count',
+      'request_started_count',
+      'request_volume_change',
+    ].includes(values.metric)
+      ? 0
+      : values.samples,
     hold_seconds: values.hold,
     recovery_seconds: values.recoveryHold,
-    deadline_kind: values.deadline,
-    deadline_ms: values.deadlineSeconds * 1000,
-    window: inflight
-      ? { type: '', duration_seconds: 0, timezone: '', send_at: '' }
-      : {
-          type: values.window,
-          duration_seconds: values.minutes * 60,
-          timezone: values.timezone,
-          send_at: values.sendAt,
-        },
+    deadline_ms:
+      values.metric === 'task_overdue' ? values.deadlineSeconds * 1000 : 0,
+    window: {
+      type: values.window,
+      duration_seconds: Math.round(values.minutes * 60),
+      timezone: values.timezone,
+      send_at: values.sendAt,
+    },
     protocol: values.protocol || undefined,
     stream: values.stream === '' ? undefined : values.stream === 'true',
   }
@@ -446,9 +466,7 @@ export function buildRule(values: RuleFormValues): RuleSpec {
   condition.threshold_count =
     !duration && !rate && !money ? Number(values.threshold) : 0
   condition.recovery_threshold_count =
-    !inflight && !duration && !rate && !money
-      ? Number(values.recoveryThreshold)
-      : 0
+    !duration && !rate && !money ? Number(values.recoveryThreshold) : 0
   condition.threshold_usd = money ? values.threshold : ''
   condition.recovery_threshold_usd = money ? values.recoveryThreshold : ''
   return {
@@ -477,7 +495,7 @@ export function buildRule(values: RuleFormValues): RuleSpec {
     },
     condition,
     trigger: {
-      mode: inflight ? 'incident' : values.trigger,
+      mode: values.trigger,
       repeat_seconds: values.repeat,
       step_usd: values.stepUSD,
       report: {
@@ -492,10 +510,9 @@ export function buildRule(values: RuleFormValues): RuleSpec {
       target_ids: values.targets.map(Number),
       on_recovery: values.notifyRecovery,
     },
-    actions:
-      values.action && !inflight
-        ? [{ type: values.action, target: 'matched_entity' }]
-        : [],
+    actions: values.action
+      ? [{ type: values.action, target: 'matched_entity' }]
+      : [],
     action_guard: channel
       ? {
           min_remaining_channels: values.minRemainingChannels,
@@ -553,7 +570,7 @@ export function metricAllowed(metric: string, scope: AlertScope): boolean {
   ) {
     return scope === 'system'
   }
-  if (metric === 'inflight_overdue_count') return channel || scope === 'system'
+  if (scope === 'system') return false
   if (metric === 'consecutive_failures') return channel
   if (
     [
@@ -567,7 +584,19 @@ export function metricAllowed(metric: string, scope: AlertScope): boolean {
   ) {
     return !channel
   }
-  return true
+  return [
+    'request_count',
+    'request_started_count',
+    'request_volume_change',
+    'success_rate',
+    'failure_rate',
+    'timeout_rate',
+    'timeout_count',
+    'ttft_ms',
+    'duration_ms',
+    'slow_request_count',
+    'slow_request_rate',
+  ].includes(metric)
 }
 
 export function metricDefaults(
@@ -588,9 +617,6 @@ export function metricDefaults(
     threshold = '50'
     recoveryThreshold = '20'
     operator = 'gte'
-  } else if (metric === 'inflight_overdue_count') {
-    threshold = '1'
-    recoveryThreshold = '0'
   } else if (metric === 'spend_net') {
     threshold = '100'
     recoveryThreshold = '0'

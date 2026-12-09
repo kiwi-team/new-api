@@ -31,6 +31,7 @@ import {
   SecureVerificationDialog,
   useSecureVerification,
 } from '@/features/auth/secure-verification'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { alertRequest, getAlertChannels } from '../api'
 import { alertLabel } from '../lib/labels'
@@ -188,6 +189,7 @@ function ModelControlsDialog(props: {
     refetchInterval: 10000,
   })
   const change = useMutation({
+    meta: { errorToast: false },
     mutationFn: async () => {
       if (!selected || !query.data) return false
       const payload = {
@@ -249,7 +251,7 @@ function ModelControlsDialog(props: {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open) props.onClose()
+        if (!open && !change.isPending) props.onClose()
       }}
       title={props.channel.name}
       description={t('Manual control and alert isolation remain independent.')}
@@ -280,7 +282,10 @@ function ModelControlsDialog(props: {
               <Button
                 size='sm'
                 variant='outline'
-                onClick={() => setSelected(row)}
+                onClick={() => {
+                  change.reset()
+                  setSelected(row)
+                }}
               >
                 {t(row.paused ? 'Resume' : 'Pause')}
               </Button>
@@ -294,10 +299,32 @@ function ModelControlsDialog(props: {
           if (!open && !change.isPending) setSelected(undefined)
         }}
         title={t('Change model availability')}
-        desc={selected?.model ?? ''}
+        desc={
+          <>
+            <p>{selected?.model}</p>
+            {selected && !selected.paused && (
+              <p>
+                {t(
+                  'Gateway instances cache routing eligibility for up to 30 seconds. Manually pausing a model takes at least 30 seconds.'
+                )}
+              </p>
+            )}
+          </>
+        }
+        confirmText={
+          change.isPending
+            ? t('Updating...')
+            : t(selected?.paused ? 'Resume' : 'Pause')
+        }
         isLoading={change.isPending}
         handleConfirm={() => change.mutate()}
-      />
+      >
+        {change.isError && (
+          <p role='alert' className='text-destructive text-sm'>
+            {getServerErrorMessage(change.error)}
+          </p>
+        )}
+      </ConfirmDialog>
       <SecureVerificationDialog {...verification.dialogProps} />
     </Dialog>
   )

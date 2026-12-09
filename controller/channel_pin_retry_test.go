@@ -369,6 +369,7 @@ func TestNativeGeminiInlineChannelRace(t *testing.T) {
 			for i := range calls {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					calls[i].Add(1)
+					w.Header().Set(common.RequestIdKey, "upstream-id")
 					if i == 1 && tc.first == "wait" {
 						secondStarted <- time.Now()
 					}
@@ -425,9 +426,10 @@ func TestNativeGeminiInlineChannelRace(t *testing.T) {
 			if tc.first == "wait" {
 				timeout = 1
 			}
-			engine.Use(func(c *gin.Context) {
+			var gatewayRequestID string
+			engine.Use(middleware.RequestId(), middleware.CORS(), func(c *gin.Context) {
 				defer common.CleanupBodyStorage(c)
-				c.Set(common.RequestIdKey, t.Name())
+				gatewayRequestID = c.GetString(common.RequestIdKey)
 				c.Set("id", 7)
 				common.SetContextKey(c, constant.ContextKeyUserSetting, kitdto.UserSetting{BillingPreference: "wallet_only"})
 				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
@@ -453,6 +455,7 @@ func TestNativeGeminiInlineChannelRace(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://client.example")
 			recorder := httptest.NewRecorder()
 			returned := make(chan struct{})
 			started := time.Now()
@@ -470,6 +473,10 @@ func TestNativeGeminiInlineChannelRace(t *testing.T) {
 			releaseFirst()
 			require.True(t, WaitChannelRaceAttempts(bound))
 			require.Equal(t, tc.wantStatus, recorder.Code, recorder.Body.String())
+			require.NotEmpty(t, gatewayRequestID)
+			header := recorder.Result().Header
+			assert.Equal(t, []string{gatewayRequestID}, header.Values(common.RequestIdKey))
+			assert.Contains(t, header.Get("Access-Control-Expose-Headers"), common.RequestIdKey)
 			if tc.winner > 0 {
 				assert.Equal(t, ids[tc.winner-1], winner)
 				if tc.stream {

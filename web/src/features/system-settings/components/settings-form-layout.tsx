@@ -41,6 +41,7 @@ type SettingsSwitchFieldProps = SettingsSwitchRowProps & {
   checked: boolean
   onCheckedChange: (checked: boolean) => void
   label: ReactNode
+  labelHelp?: ReactNode
   description?: ReactNode
   disabled?: boolean
 }
@@ -112,17 +113,28 @@ export function SettingsSwitchField({
   checked,
   onCheckedChange,
   label,
+  labelHelp,
   description,
   disabled,
   className,
   ...props
 }: SettingsSwitchFieldProps) {
+  const fieldLabel = (
+    <Label htmlFor={controlId} className='text-sm font-medium'>
+      {label}
+    </Label>
+  )
   return (
     <SettingsSwitchRow className={className} {...props}>
       <SettingsSwitchContent>
-        <Label htmlFor={controlId} className='text-sm font-medium'>
-          {label}
-        </Label>
+        {labelHelp ? (
+          <div className='flex items-center gap-1.5'>
+            {fieldLabel}
+            {labelHelp}
+          </div>
+        ) : (
+          fieldLabel
+        )}
         {description ? (
           <p
             id={controlId ? `${controlId}-description` : undefined}

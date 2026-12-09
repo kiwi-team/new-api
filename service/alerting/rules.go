@@ -8,13 +8,11 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -51,7 +49,7 @@ type Actor struct {
 
 func (a Actor) Root() bool { return a.Role == common.RoleRootUser }
 
-var Metrics = []string{"legacy_notice", "spend_net", "request_count", "request_started_count", "request_volume_change", "input_tokens", "output_tokens", "cached_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "success_rate", "failure_rate", "timeout_rate", "timeout_count", "consecutive_failures", "ttft_ms", "duration_ms", "slow_request_count", "slow_request_rate", "inflight_overdue_count", "task_failure_count", "task_overdue", "evaluation_lag", "source_lag", "delivery_backlog", "balance_remaining", "budget_remaining_ratio"}
+var Metrics = []string{"spend_net", "request_count", "request_started_count", "request_volume_change", "input_tokens", "output_tokens", "cached_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "success_rate", "failure_rate", "timeout_rate", "timeout_count", "consecutive_failures", "ttft_ms", "duration_ms", "slow_request_count", "slow_request_rate", "task_failure_count", "task_overdue", "evaluation_lag", "source_lag", "delivery_backlog", "balance_remaining", "budget_remaining_ratio"}
 
 func USDQuota(value string) (int64, error) {
 	return usdQuota(value, int64(common.QuotaPerUnit))
@@ -290,31 +288,6 @@ func validate(ctx context.Context, db *gorm.DB, actor Actor, owner int, spec *mo
 		return ErrInvalid
 	}
 
-	if c.Metric == "legacy_notice" && (!actor.Root() || spec.ManagementMode != "platform_enforced" || !IsLegacyNoticeKind(c.LegacySignal) || len(spec.Actions) > 0 || spec.Trigger.Mode != "once" || (c.LegacySignal == "user_notifications" && scope.Type != "account") || (c.LegacySignal != "user_notifications" && scope.Type != "system")) {
-		return ErrInvalid
-	}
-	if c.Metric != "legacy_notice" && c.LegacySignal != "" {
-		return ErrInvalid
-	}
-	if c.Metric == "legacy_notice" && (c.ThresholdCount != 1 || c.Operator != "gte" || c.HoldSeconds != 0 || c.Window.Type != "rolling" || c.Window.DurationSeconds != 60 || c.Window.Timezone != "Asia/Shanghai" || spec.Acknowledgement.Required) {
-		return ErrInvalid
-	}
-	if c.Metric == "legacy_notice" && len(scope.ChannelIDs) > 0 {
-		if c.LegacySignal != "channel_arrears" && c.LegacySignal != "slow_error" {
-			return ErrInvalid
-		}
-		ids := slices.Clone(scope.ChannelIDs)
-		slices.Sort(ids)
-		ids = slices.Compact(ids)
-		var count int64
-		if err := db.WithContext(ctx).Model(&model.Channel{}).Where("id IN ?", ids).Count(&count).Error; err != nil {
-			return err
-		}
-		if count != int64(len(ids)) {
-			return ErrInvalid
-		}
-		scope.ChannelIDs = ids
-	}
 	if spec.Trigger.Mode == "milestone" {
 		if c.Window.Type != "cumulative" {
 			return ErrInvalid
@@ -358,7 +331,7 @@ func validate(ctx context.Context, db *gorm.DB, actor Actor, owner int, spec *mo
 	if spec.Condition.Metric == "budget_remaining_ratio" && scope.Type != "uid_budget" && scope.Type != "project_budget" {
 		return ErrInvalid
 	}
-	if slices.Contains([]string{"task_failure_count", "task_overdue", "evaluation_lag", "source_lag", "delivery_backlog"}, c.Metric) && scope.Type != "system" {
+	if systemMetric(c.Metric) != (scope.Type == "system") {
 		return ErrInvalid
 	}
 	if c.Metric == "task_overdue" && (c.DeadlineMS < 10000 || c.DeadlineMS > 86400000) {
@@ -398,38 +371,30 @@ func validate(ctx context.Context, db *gorm.DB, actor Actor, owner int, spec *mo
 	if !platform && c.LatencyBasis != "gateway_request" {
 		return ErrInvalid
 	}
-	if c.Metric == "inflight_overdue_count" {
-		if !platform || len(spec.Actions) != 0 || c.MinSamples != 0 || c.Window.Type != "" || c.Window.DurationSeconds != 0 || c.DeadlineMS < 10000 || c.DeadlineMS > 86400000 || c.ThresholdCount <= 0 || !slices.Contains([]string{"first_output", "output_idle", "total"}, c.DeadlineKind) {
-			return ErrInvalid
-		}
-		if c.Operator != "gte" || c.RecoveryThresholdCount != 0 {
-			return ErrInvalid
-		}
-	} else {
-		if c.Window.Type == "" {
-			c.Window.Type = "rolling"
-		}
-		if !slices.Contains([]string{"rolling", "hour", "day", "month", "cumulative"}, c.Window.Type) {
-			return ErrInvalid
-		}
-		if c.Window.Type == "rolling" && (c.Window.DurationSeconds < 60 || c.Window.DurationSeconds > 86400) {
-			return ErrInvalid
-		}
-		if c.Window.Timezone == "" {
-			c.Window.Timezone = "Asia/Shanghai"
-		}
-		if _, err := time.LoadLocation(c.Window.Timezone); err != nil {
-			return ErrInvalid
-		}
-		if c.MinSamples < 0 || c.MinSamples > 100000 {
-			return ErrInvalid
-		}
-		if c.Metric == "request_count" || trafficMetric(c.Metric) {
-			c.MinSamples = 0
-		}
-		if c.Metric != "spend_net" && c.Metric != "request_count" && !trafficMetric(c.Metric) && c.MinSamples == 0 {
-			c.MinSamples = 1
-		}
+	if c.Window.Type == "" {
+		c.Window.Type = "rolling"
+	}
+	if !slices.Contains([]string{"rolling", "hour", "day", "month", "cumulative"}, c.Window.Type) {
+		return ErrInvalid
+	}
+	if c.Window.Type == "rolling" && (c.Window.DurationSeconds < 60 || c.Window.DurationSeconds > 86400) {
+		return ErrInvalid
+	}
+	spec.AlignMinuteWindows()
+	if c.Window.Timezone == "" {
+		c.Window.Timezone = "Asia/Shanghai"
+	}
+	if _, err := time.LoadLocation(c.Window.Timezone); err != nil {
+		return ErrInvalid
+	}
+	if c.MinSamples < 0 || c.MinSamples > 100000 {
+		return ErrInvalid
+	}
+	if c.Metric == "request_count" || trafficMetric(c.Metric) {
+		c.MinSamples = 0
+	}
+	if c.Metric != "spend_net" && c.Metric != "request_count" && !trafficMetric(c.Metric) && c.MinSamples == 0 {
+		c.MinSamples = 1
 	}
 	if c.Metric == "duration_ms" || c.Metric == "ttft_ms" || c.Metric == "evaluation_lag" || c.Metric == "source_lag" {
 		if c.Aggregation == "" {
@@ -463,9 +428,7 @@ func validate(ctx context.Context, db *gorm.DB, actor Actor, owner int, spec *mo
 	if !slices.Contains([]string{"incident", "once", "once_per_period", "milestone", "schedule_report"}, spec.Trigger.Mode) {
 		return ErrInvalid
 	}
-	if c.Metric == "inflight_overdue_count" && spec.Trigger.Mode != "incident" {
-		return ErrInvalid
-	}
+
 	if spec.Trigger.RepeatSeconds == 0 {
 		spec.Trigger.RepeatSeconds = 1800
 	}
@@ -641,14 +604,21 @@ func CanRead(actor Actor, owner int) bool {
 	return actor.ID > 0 && (owner == actor.ID || actor.Root() || actor.ReadAll)
 }
 func CanManage(actor Actor, row model.AlertRule) bool {
+	return actor.Root()
+}
+
+func CanHandleIncident(actor Actor, row model.AlertRule) bool {
 	if actor.Root() {
 		return true
 	}
-	spec, err := model.AlertRuleConfig(row)
-	return err == nil && actor.ID == row.OwnerUserID && spec.ManagementMode == "user_managed"
+	s, err := model.AlertRuleConfig(row)
+	return err == nil && actor.ID == row.OwnerUserID && s.ManagementMode == "user_managed"
 }
 
 func SaveRule(ctx context.Context, actor Actor, owner int, id, revision int64, spec model.AlertRuleSpec) (*model.AlertRule, error) {
+	if !actor.Root() {
+		return nil, ErrForbidden
+	}
 	if id == 0 && revision != 0 || id > 0 && revision <= 0 {
 		return nil, ErrInvalid
 	}
@@ -659,46 +629,6 @@ func SaveRule(ctx context.Context, actor Actor, owner int, id, revision int64, s
 		}
 		if !CanManage(actor, old) || old.OwnerUserID != owner {
 			return nil, ErrForbidden
-		}
-	}
-	if id > 0 {
-		var migration model.AlertMigration
-		if err := model.DB.WithContext(ctx).Where("rule_id = ?", id).Limit(1).Find(&migration).Error; err != nil {
-			return nil, err
-		}
-
-		if IsLegacyNoticeKind(migration.Kind) && (spec.Condition.Metric != "legacy_notice" || spec.Condition.LegacySignal != migration.Kind || spec.ManagementMode != "platform_enforced" || len(spec.Actions) > 0) {
-			return nil, &BlockedAction{Code: "migration_rule_changed"}
-		}
-		if migration.Kind == "token_spend" {
-			tokenID, err := strconv.Atoi(migration.ObjectID)
-			if err != nil || spec.Scope.Type != "api_key" || spec.Scope.Selector != "ids" || spec.Scope.IncludeFuture || spec.Scope.GroupMode != "per_entity" || len(spec.Scope.EntityIDs) != 1 || spec.Scope.EntityIDs[0] != tokenID || spec.Condition.Metric != "spend_net" || spec.Condition.Window.Type != "cumulative" || spec.Trigger.Mode != "milestone" || len(spec.Actions) > 0 {
-				return nil, &BlockedAction{Code: "migration_rule_changed"}
-			}
-		}
-		if migration.Kind == "user_spend" && (owner != migration.OwnerUserID || spec.Scope.Type != "account" || spec.Condition.Metric != "spend_net" || spec.Condition.Window.Type != "cumulative" || spec.Trigger.Mode != "milestone") {
-			return nil, &BlockedAction{Code: "migration_rule_changed"}
-		}
-		if migration.Kind == "user_report" && (owner != migration.OwnerUserID || spec.Scope.Type != "account" || spec.Condition.Metric != "spend_net" || spec.Condition.Window.Type != "day" || spec.Condition.Window.Timezone != "Asia/Shanghai" || spec.Trigger.Mode != "schedule_report") {
-			return nil, &BlockedAction{Code: "migration_rule_changed"}
-		}
-		if migration.Kind == "key_hour" || migration.Kind == "key_day" {
-			var old model.AlertRule
-			if err := model.DB.WithContext(ctx).First(&old, id).Error; err != nil {
-				return nil, err
-			}
-			before, err := model.AlertRuleConfig(old)
-			if err != nil {
-				return nil, err
-			}
-			// Preserve the legacy threshold/action identity while allowing delivery
-			// and presentation edits through the ordinary normalized rule editor.
-			oldActions, _ := common.Marshal(before.Actions)
-			newActions, _ := common.Marshal(spec.Actions)
-			if spec.ManagementMode != "platform_enforced" || spec.Scope.Type != "api_key" || spec.Scope.Selector != "all_owned" || !spec.Scope.IncludeFuture || spec.Scope.GroupMode != "per_entity" || spec.Condition.Metric != "spend_net" || spec.Condition.Window.Type != before.Condition.Window.Type || spec.Condition.Window.Timezone != "Asia/Shanghai" || spec.Condition.ThresholdUSD != before.Condition.ThresholdUSD || spec.Trigger.Mode != "once_per_period" || string(oldActions) != string(newActions) {
-				return nil, &BlockedAction{Code: "migration_rule_changed"}
-			}
-
 		}
 	}
 	if err := Validate(ctx, actor, owner, &spec); err != nil {
@@ -742,6 +672,16 @@ func SaveRule(ctx context.Context, actor Actor, owner int, id, revision int64, s
 	}
 	if err := model.SaveAlertRule(ctx, row, revision); err != nil {
 		return nil, err
+	}
+	if id > 0 && row.Enabled && common.AlertActionsAllowed() {
+		// A presentation edit can revoke a running worker's lease and return
+		// its action to pending. Publish the new revision after commit.
+		var jobs []model.AlertJob
+		if model.DB.WithContext(ctx).Where("rule_id = ? AND rule_revision = ? AND kind = ? AND status IN ? AND expires_at > ?", id, row.Revision, "action", []string{"pending", "retry_wait"}, now).Order("id").Limit(4096).Find(&jobs).Error == nil {
+			for _, j := range jobs {
+				_ = QueueJob(ctx, j)
+			}
+		}
 	}
 	return row, nil
 }

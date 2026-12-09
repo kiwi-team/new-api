@@ -28,6 +28,7 @@ type Props = {
   targets: AlertTarget[]
   canManage: (target: AlertTarget) => boolean
   onEdit: (target: AlertTarget) => void
+  notificationsEnabled: boolean
   onTest: (target: AlertTarget) => void
   onDelete: (target: AlertTarget) => void
 }
@@ -57,34 +58,33 @@ export function TargetsTable(props: Props) {
         {
           id: 'action',
           header: t('Actions'),
-          cell: (row) => (
-            <div className='flex flex-wrap gap-2'>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={!props.canManage(row)}
-                onClick={() => props.onEdit(row)}
-              >
-                {t('Edit')}
-              </Button>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={!row.enabled || !props.canManage(row)}
-                onClick={() => props.onTest(row)}
-              >
-                {t('Test')}
-              </Button>
-              <Button
-                size='sm'
-                variant='ghost'
-                disabled={!props.canManage(row)}
-                onClick={() => props.onDelete(row)}
-              >
-                {t('Delete')}
-              </Button>
-            </div>
-          ),
+          cell: (row) =>
+            props.canManage(row) && (
+              <div className='flex flex-wrap gap-2'>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  onClick={() => props.onEdit(row)}
+                >
+                  {t('Edit')}
+                </Button>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  disabled={!row.enabled || !props.notificationsEnabled}
+                  onClick={() => props.onTest(row)}
+                >
+                  {t('Test')}
+                </Button>
+                <Button
+                  size='sm'
+                  variant='ghost'
+                  onClick={() => props.onDelete(row)}
+                >
+                  {t('Delete')}
+                </Button>
+              </div>
+            ),
         },
       ]}
       emptyContent={t('No notification targets')}

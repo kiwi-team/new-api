@@ -212,7 +212,7 @@ func DoubaoRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 
 	sumUsage := &dto.RealtimeUsage{}
 	var msgMu sync.Mutex
-	tracker := service.NewRealtimeAlertTracker(common.AlertHealthEvent{RequestID: c.GetString(common.RequestIdKey), UserID: info.UserId, TokenID: c.GetInt("token_id"), ChannelID: info.ChannelId, ChannelName: c.GetString("channel_name"), Model: info.OriginModelName})
+	tracker := service.NewRealtimeAlertTracker(common.AlertHealthEvent{RequestID: c.GetString(common.RequestIdKey), UserID: info.UserId, TokenID: c.GetInt("token_id"), ChannelID: info.ChannelId, ChannelName: c.GetString("channel_name"), ConfigVersion: c.GetString("alert_channel_config"), Model: info.OriginModelName})
 	defer tracker.Close(c.Request.Context())
 
 	// Client → Upstream: 直接透传

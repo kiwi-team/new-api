@@ -10,11 +10,10 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/i18n"
+
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/service/alerting"
 )
 
 var userLastDaySummary = make(map[string]int64)
@@ -250,30 +249,11 @@ func markUIDBudgetAlerted(markers []uidBudgetAlertMarker) (bool, bool) {
 }
 
 func FeishuQuotaAlerts() {
-	var nextLegacyCheck time.Time
 	for {
-		delay, due := 5*time.Minute, true
-		if common.AlertingEnabled {
-			delay = 30 * time.Second
-			if time.Now().Before(nextLegacyCheck) {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				markers, err := model.UnifiedLegacyQuotaAlerts(ctx, []string{"uid_day", "uid_budget_notice"})
-				cancel()
-				due = err == nil && len(markers) > 0
-				if err != nil {
-					common.SysError(common.LogText("legacy quota alert marker lookup failed"))
-				}
-			}
+		if err := model.WithQuotaAlertLease(context.Background(), "quota_options", "user", runFeishuQuotaAlertsOnce); err != nil && err != model.ErrAlertConflict {
+			common.SysError(common.LogText("legacy quota alert pass failed"))
 		}
-		if due {
-			if err := model.WithLegacyAlertLease(context.Background(), "quota_options", "user", runFeishuQuotaAlertsOnce); err != nil {
-				common.SysError(common.LogText("legacy quota alert pass failed"))
-			}
-			nextLegacyCheck = time.Now().Add(5 * time.Minute)
-		}
-		// Check takeover promptly, while retaining the old five-minute work
-		// cadence until a UID compatibility adapter actually owns delivery.
-		time.Sleep(delay)
+		time.Sleep(5 * time.Minute)
 	}
 }
 
@@ -283,10 +263,6 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 		return err
 	}
 	if err := initQuotaAlertStateFromOptions(options); err != nil {
-		return err
-	}
-	unified, err := model.UnifiedLegacyQuotaAlerts(ctx, []string{"user_spend", "user_report", "uid_day", "uid_budget", "project_budget"})
-	if err != nil {
 		return err
 	}
 	webhook := options["uid_quota_warning_robot"]
@@ -308,10 +284,7 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 	// AccumulatedQuota to bound query cost without mixing consumption across users.
 	hourStart := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, loc).Unix()
 	windowStart := hourStart - 3600
-	for userID, state := range userMilestoneAlerted {
-		if unified[model.AlertIdentity("legacy", "user_spend", userID)] {
-			continue
-		}
+	for _, state := range userMilestoneAlerted {
 		if state.Initialized && state.WindowStart > 0 && state.WindowStart < windowStart {
 			windowStart = state.WindowStart
 		}
@@ -347,9 +320,7 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 				common.SysError(fmt.Sprintf("FeishuQuotaAlerts: failed to compact user quota window: %s", err.Error()))
 			} else {
 				for userID, state := range userMilestoneAlerted {
-					if unified[model.AlertIdentity("legacy", "user_spend", userID)] {
-						continue
-					}
+
 					id, err := strconv.Atoi(userID)
 					if err != nil || !state.Initialized {
 						continue
@@ -370,9 +341,7 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 			initialized := make(map[int]bool)
 			for userID, windowQuota := range userWindowQuotas {
 				key := strconv.Itoa(userID)
-				if unified[model.AlertIdentity("legacy", "user_spend", key)] {
-					continue
-				}
+
 				state, exists := userMilestoneAlerted[key]
 				if exists && state.Initialized {
 					continue
@@ -393,9 +362,7 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 					return ctx.Err()
 				}
 				userIDKey := strconv.Itoa(userID)
-				if unified[model.AlertIdentity("legacy", "user_spend", userIDKey)] {
-					continue
-				}
+
 				if initialized[userID] {
 					continue
 				}
@@ -449,9 +416,7 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 					return ctx.Err()
 				}
 				userIDKey := strconv.Itoa(row.UserID)
-				if unified[model.AlertIdentity("legacy", "user_report", userIDKey)] {
-					continue
-				}
+
 				if userLastDaySummary[userIDKey] == previousDayStart {
 					continue
 				}
@@ -491,16 +456,14 @@ func runFeishuQuotaAlertsOnce(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if r.ClientUserId == "" || unified[model.AlertIdentity("legacy", "uid_day", r.ClientUserId)] {
+			if r.ClientUserId == "" {
 				continue
 			}
 			usd := float64(r.TotalQuota) / common.QuotaPerUnit
 			if usd >= 10000 {
 				if uidDayAlerted[r.ClientUserId] != dayStart {
 					content := fmt.Sprintf("UID消耗预警：UID=%s 当日消耗约 $%.0f，阈值 $10000，@管理员", r.ClientUserId, usd)
-					if err := alerting.DispatchLegacyNotice(ctx, "uid_day", "site", model.AlertIdentity(r.ClientUserId, dayStart), r.ClientUserId, alerting.LegacyNotice{Title: i18n.Translate("", "alert.legacy_uid_day"), Content: content}, func(ctx context.Context) error {
-						return service.SendFeishuNotifyContext(ctx, webhook, secret, dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}})
-					}); err != nil {
+					if err := service.SendFeishuNotifyContext(ctx, webhook, secret, dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}}); err != nil {
 						continue
 					}
 
@@ -620,17 +583,12 @@ func sendUIDBudgetAlerts(ctx context.Context, webhook string, secret string, now
 		if content == "" {
 			continue
 		}
-		if err := alerting.DispatchLegacyNotice(ctx, "uid_budget_notice", "site", model.AlertIdentity(clientUserId, markers), clientUserId, alerting.LegacyNotice{Title: i18n.Translate("", "alert.legacy_uid_budget"), Content: content}, func(ctx context.Context) error {
-			if err := service.SendFeishuNotifyContext(ctx, webhook, secret, dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}}); err != nil {
-				return err
-			}
-			if emailRecipients != "" {
-				_ = common.SendEmailContext(ctx, "UID预算预警", emailRecipients, content)
-			}
-			return nil
-		}); err != nil {
+		if err := service.SendFeishuNotifyContext(ctx, webhook, secret, dto.FeishuNotify{MsgType: "text", Content: dto.FeishuContent{Text: content}}); err != nil {
 			common.SysError(fmt.Sprintf("sendUIDBudgetAlerts: failed to notify UID %s: %s", clientUserId, err.Error()))
 			continue
+		}
+		if emailRecipients != "" {
+			_ = common.SendEmailContext(ctx, "UID预算预警", emailRecipients, content)
 		}
 		uidDirty, uidProjectDirty := markUIDBudgetAlerted(markers)
 		if uidDirty {
@@ -690,7 +648,7 @@ func markKeyQuotaAlerted(tokenIdStr string, ruleKey string, windowStart int64) {
 
 func FeishuQuotaKeyAlerts() {
 	for {
-		if err := model.WithLegacyAlertLease(context.Background(), "quota_options", "key", runFeishuQuotaKeyAlertsOnce); err != nil {
+		if err := model.WithQuotaAlertLease(context.Background(), "quota_options", "key", runFeishuQuotaKeyAlertsOnce); err != nil {
 			common.SysError(common.LogText("legacy key quota alert pass failed"))
 		}
 		time.Sleep(5 * time.Minute)
@@ -703,10 +661,6 @@ func runFeishuQuotaKeyAlertsOnce(ctx context.Context) error {
 		return err
 	}
 	if err := loadKeyQuotaAlertedState(options); err != nil {
-		return err
-	}
-	unified, err := model.UnifiedLegacyQuotaAlerts(ctx, []string{"key_hour", "key_day"})
-	if err != nil {
 		return err
 	}
 	configStr := options[optKeyKeyQuotaConfig]
@@ -761,9 +715,6 @@ func runFeishuQuotaKeyAlertsOnce(ctx context.Context) error {
 					usd := float64(row.TotalQuota) / common.QuotaPerUnit
 					tokenIdStr := strconv.Itoa(row.TokenId)
 					for _, rule := range cfg.OneHour {
-						if unified[model.AlertIdentity("legacy", "key_hour", model.LegacyKeyQuotaObject(userId, "hour", rule))] {
-							continue
-						}
 						if usd >= rule.QuotaUSD {
 							ruleKey := fmt.Sprintf("1h_%d_%d_%s", hourStart, hourEnd, rule.Action)
 							if !isKeyQuotaAlerted(tokenIdStr, ruleKey, hourStart) {
@@ -795,9 +746,6 @@ func runFeishuQuotaKeyAlertsOnce(ctx context.Context) error {
 					usd := float64(row.TotalQuota) / common.QuotaPerUnit
 					tokenIdStr := strconv.Itoa(row.TokenId)
 					for _, rule := range cfg.OneDay {
-						if unified[model.AlertIdentity("legacy", "key_day", model.LegacyKeyQuotaObject(userId, "day", rule))] {
-							continue
-						}
 						if usd >= rule.QuotaUSD {
 							ruleKey := fmt.Sprintf("1d_%d_%d_%s", dayStart, dayEnd, rule.Action)
 							if !isKeyQuotaAlerted(tokenIdStr, ruleKey, dayStart) {

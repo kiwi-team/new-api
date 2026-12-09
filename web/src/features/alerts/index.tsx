@@ -48,9 +48,9 @@ import { alertRequest, getAlertCatalog } from './api'
 import { ChannelControls } from './components/channel-controls'
 import { EnginePanel } from './components/engine-panel'
 import { EventDetailDialog } from './components/event-detail'
+import { AlertHistoryPanel } from './components/history-panel'
 import { ImportNotification } from './components/import-notification'
 import { IncidentDetailDialog } from './components/incident-detail'
-import { MigrationsPanel } from './components/migrations-panel'
 import { RuleDetailDialog } from './components/rule-detail'
 import { RuleEditor } from './components/rule-editor'
 import { RulesList } from './components/rules-list'
@@ -189,7 +189,7 @@ export function AlertsPage(props: {
       void refresh()
     },
   })
-  const canManage = (rule: AlertRule) =>
+  const canHandle = (rule: AlertRule) =>
     catalog.data?.manage_platform ||
     (rule.owner_user_id === user?.id &&
       rule.config.management_mode === 'user_managed')
@@ -246,7 +246,7 @@ export function AlertsPage(props: {
   const paged = ['targets', 'events', 'incidents', 'holds'].includes(tab)
   const views = ['rules', 'incidents', 'events', 'targets', 'holds']
   if (catalog.data.read_engine_health) views.push('engine')
-  if (catalog.data.manage_platform) views.push('channels', 'migrations')
+  if (catalog.data.manage_platform) views.push('channels', 'history')
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>{t('Alert center')}</SectionPageLayout.Title>
@@ -346,15 +346,17 @@ export function AlertsPage(props: {
               ))}
             </TabsList>
             <TabsContent value='rules' className='space-y-3'>
-              <Button onClick={() => setEditingRule(null)}>
-                {t('Create alert rule')}
-              </Button>
+              {catalog.data.manage_platform && (
+                <Button onClick={() => setEditingRule(null)}>
+                  {t('Create alert rule')}
+                </Button>
+              )}
               <RulesList
                 key={listParams.toString()}
                 baseParams={listParams.toString()}
                 scopes={catalog.data.scopes}
-                metrics={['legacy_notice', ...catalog.data.metrics]}
-                canManage={canManage}
+                metrics={catalog.data.metrics}
+                canManage={() => !!catalog.data.manage_platform}
                 onView={setViewingRule}
                 onEdit={setEditingRule}
                 onPause={handlePause}
@@ -373,24 +375,30 @@ export function AlertsPage(props: {
               />
             </TabsContent>
             <TabsContent value='targets' className='space-y-3'>
-              <Button
-                disabled={!catalog.data.encryption_configured}
-                onClick={() => setEditingTarget(null)}
-              >
-                {t('Create notification target')}
-              </Button>
+              {catalog.data.manage_platform && (
+                <Button
+                  disabled={!catalog.data.encryption_configured}
+                  onClick={() => setEditingTarget(null)}
+                >
+                  {t('Create notification target')}
+                </Button>
+              )}
               {listedTargets.isError && (
                 <ErrorState onRetry={() => void listedTargets.refetch()} />
               )}
-              <ImportNotification
-                disabled={!catalog.data.encryption_configured}
-              />
+              {catalog.data.manage_platform && (
+                <ImportNotification
+                  disabled={!catalog.data.encryption_configured}
+                />
+              )}
               <TargetsTable
-                targets={listedTargets.data ?? []}
-                canManage={(row) =>
-                  !!catalog.data.manage_platform ||
-                  row.owner_user_id === user?.id
+                notificationsEnabled={
+                  catalog.data.enabled &&
+                  !catalog.data.shadow_mode &&
+                  catalog.data.encryption_configured
                 }
+                targets={listedTargets.data ?? []}
+                canManage={() => !!catalog.data.manage_platform}
                 onEdit={setEditingTarget}
                 onTest={(row) =>
                   setConfirmation({
@@ -461,7 +469,7 @@ export function AlertsPage(props: {
                             (!catalog.data?.manage_platform &&
                               !incidentRules.data?.some(
                                 (rule) =>
-                                  rule.id === row.rule_id && canManage(rule)
+                                  rule.id === row.rule_id && canHandle(rule)
                               ))
                           }
                           onClick={() =>
@@ -595,8 +603,8 @@ export function AlertsPage(props: {
               )}
             </TabsContent>
             {catalog.data.manage_platform && (
-              <TabsContent value='migrations'>
-                <MigrationsPanel catalog={catalog.data} />
+              <TabsContent value='history'>
+                <AlertHistoryPanel />
               </TabsContent>
             )}
             {catalog.data.manage_platform && (
@@ -671,6 +679,7 @@ export function AlertsPage(props: {
           )}
           {editingTarget !== undefined && (
             <TargetEditor
+              owner={props.initialOwnerID || user?.id || 0}
               target={editingTarget ?? undefined}
               catalog={catalog.data}
               onClose={() => setEditingTarget(undefined)}
@@ -685,7 +694,7 @@ export function AlertsPage(props: {
                 (activeDetail.rule_id > 0 &&
                   !!detailRule.data &&
                   detailRule.data.id === activeDetail.rule_id &&
-                  canManage(detailRule.data))
+                  canHandle(detailRule.data))
               }
               onClose={() => {
                 setDetail(undefined)
@@ -700,7 +709,7 @@ export function AlertsPage(props: {
                 !!catalog.data.manage_platform ||
                 (!!detailRule.data &&
                   detailRule.data.id === incidentDetail.rule_id &&
-                  canManage(detailRule.data))
+                  canHandle(detailRule.data))
               }
               onClose={() => setIncidentDetail(undefined)}
               onEvent={setDetail}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
@@ -71,19 +72,12 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
 	}
 }
 
-// ShouldCopyUpstreamHeader checks whether a given upstream response header
-// should be copied to the client response. It returns false for Content-Length
-// (managed separately) and X-Oneapi-Request-Id (to preserve the local instance
-// ID). Request ID capture is handled once per complete response header by
-// CaptureUpstreamRequestId so candidate priority stays deterministic.
-func ShouldCopyUpstreamHeader(_ *gin.Context, k string, _ []string) bool {
-	if strings.EqualFold(k, "Content-Length") {
-		return false
+// JSONOrTextContentType labels a raw API body using only the bytes the client receives.
+func JSONOrTextContentType(body []byte) string {
+	if ojson.ValidBytes(body) {
+		return "application/json"
 	}
-	if strings.EqualFold(k, common.RequestIdKey) {
-		return false
-	}
-	return true
+	return "text/plain"
 }
 
 func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
@@ -93,18 +87,13 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 
 	body := io.NopCloser(bytes.NewBuffer(data))
 
-	// We shouldn't set the header before we parse the response body, because the parse part may fail.
-	// And then we will have to send an error response, but in this case, the header has already been set.
-	// So the httpClient will be confused by the response.
-	// For example, Postman will report error, and we cannot check the response at all.
+	// Upstream headers are for internal diagnostics only. The response format
+	// defaults to JSON unless the gateway handler selected another format.
 	if src != nil {
 		CaptureUpstreamRequestId(c, src.Header, common.GetContextKeyInt(c, constant.ContextKeyChannelType))
-		for k, v := range src.Header {
-			if !ShouldCopyUpstreamHeader(c, k, v) {
-				continue
-			}
-			c.Writer.Header().Set(k, v[0])
-		}
+	}
+	if c.Writer.Header().Get("Content-Type") == "" {
+		c.Header("Content-Type", "application/json")
 	}
 
 	// set Content-Length header manually BEFORE calling WriteHeader

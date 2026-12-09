@@ -22,29 +22,18 @@ type ProbeResult struct {
 // RecoverHolds uses independent, explicitly marked probes. No-data production
 // windows after isolation are not evidence of recovery.
 func (e *Engine) RecoverHolds(ctx context.Context, now time.Time) error {
-	if !common.AlertingActionsEnabled || common.AlertingShadowMode || e.Probe == nil {
+	if !common.AlertActionsAllowed() || !common.AlertNotificationsEnabled() || e.Probe == nil {
 		return nil
 	}
 	var holds []model.AlertDisableHold
-	if err := model.DB.WithContext(ctx).Where("active = ? AND next_probe_at > 0 AND next_probe_at <= ?", true, now.UnixMilli()).Order("next_probe_at asc").Limit(10).Find(&holds).Error; err != nil {
+	if err := model.DB.WithContext(ctx).Where("active = ? AND independent_probe = ? AND next_probe_at > 0 AND next_probe_at <= ?", true, true, now.UnixMilli()).Order("next_probe_at asc").Limit(10).Find(&holds).Error; err != nil {
 		return err
 	}
 	for _, hold := range holds {
-		owner := e.BootID + "-probe-" + strconv.FormatInt(hold.ID, 10)
-		key := "alerts:probe:" + strconv.FormatInt(hold.ID, 10)
-		ok, err := model.AcquireResourceLease(ctx, key, owner, time.Now().Add(90*time.Second).Unix())
-		if err != nil {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if !ok {
-			continue
-		}
-		work, cancel := context.WithTimeout(ctx, 45*time.Second)
-		err = e.recoverHold(work, hold, now)
-		cancel()
-		release, done := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = model.ReleaseResourceLease(release, key, owner)
-		done()
+		err := e.recoverHold(ctx, hold, now)
 		if err != nil {
 			// One malformed or unavailable object must not starve other holds.
 			_ = model.DB.WithContext(ctx).Model(&model.AlertDisableHold{}).Where("id = ? AND active = ?", hold.ID, true).Updates(map[string]any{"probe_count": 0, "probe_started_at": 0, "last_probe_status": "probe_unavailable", "next_probe_at": now.Add(5 * time.Minute).UnixMilli()}).Error
@@ -146,17 +135,14 @@ func (e *Engine) recoverHold(ctx context.Context, hold model.AlertDisableHold, n
 	}
 	hold.ProbeCredentialVersion = credentialVersion
 	target := MonitoredTarget{Type: hold.TargetType, ID: hold.ChannelID, Model: hold.ModelKey, ConfigVersion: hold.ConfigVersion}
-	// A currently overdue production attempt vetoes release even if small
-	// probes succeed. Unknown lifecycle coverage also vetoes release.
-	check := spec
-	check.Condition = model.AlertCondition{Metric: "inflight_overdue_count", LatencyBasis: "channel_attempt", DeadlineKind: "total", DeadlineMS: max(recovery.DurationLimitMS, 30000), ThresholdCount: 1}
-	m, err := Measure(ctx, rule, check, target, now)
+	end, status, _, err := SourceWatermark(ctx, now)
 	if err != nil {
 		return err
 	}
-	if m.Status != "complete" || m.Value > 0 {
+	if status != "complete" || !common.AlertActionsAllowed() {
 		return nil
 	}
+	m := Measurement{Status: "complete", WindowStart: started, WindowEnd: now.UnixMilli(), SourceAcceptedAt: end, Samples: int64(count)}
 	return model.WithAlertState(ctx, rule, target.Type, target.ID, target.Model, func(tx *gorm.DB, state *model.AlertRuleState) error {
 		if err := model.ReleaseRecoveredAlertHoldTx(tx, hold, rule); err != nil {
 			return err

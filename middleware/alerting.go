@@ -13,7 +13,7 @@ import (
 // messages are separate operations and must not be measured as one connection.
 func AlertLifecycle() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !common.AlertingEnabled || c.Request.Method != http.MethodPost {
+		if !common.AlertCollectionEnabled() || c.Request.Method != http.MethodPost {
 			c.Next()
 			return
 		}

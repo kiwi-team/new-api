@@ -228,7 +228,7 @@ func (v *TargetVault) Save(ctx context.Context, actor Actor, owner int, id int64
 }
 
 func (v *TargetVault) save(ctx context.Context, actor Actor, owner int, id int64, input TargetInput, legacyImport bool) (*model.AlertTarget, error) {
-	if actor.ID <= 0 || owner != actor.ID && !actor.Root() {
+	if actor.ID <= 0 || !actor.Root() {
 		return nil, ErrForbidden
 	}
 	if owner < 0 {
@@ -322,6 +322,17 @@ func (v *TargetVault) save(ctx context.Context, actor Actor, owner int, id int64
 			if err := model.LockAlertOwner(tx, owner); err != nil {
 				return err
 			}
+			if legacyImport {
+				var previous model.AlertTarget
+				found := tx.Where("owner_user_id = ? AND type = ? AND rate_key = ?", owner, row.Type, row.RateKey).Order("id").Limit(1).Find(&previous)
+				if found.Error != nil {
+					return found.Error
+				}
+				if found.RowsAffected > 0 {
+					row = previous
+					return nil
+				}
+			}
 			var count int64
 			if err := tx.Model(&model.AlertTarget{}).Where("owner_user_id = ?", owner).Count(&count).Error; err != nil {
 				return err
@@ -364,13 +375,6 @@ func (v *TargetVault) Deliver(ctx context.Context, target model.AlertTarget, eve
 	}
 	title, message := "new-api alert", RenderNotification(target.Language, event)
 	summary := message
-	if event.Kind == "legacy_notice" {
-		var notice LegacyNotice
-		if common.UnmarshalJsonStr(event.Evidence, &notice) != nil {
-			return 0, ErrInvalid
-		}
-		title, message = notice.Title, notice.Content
-	}
 	if target.Type == "email" {
 		return 0, common.SendEmailContext(ctx, title, secret.Address, html.EscapeString(message))
 	}
@@ -392,16 +396,6 @@ func (v *TargetVault) Deliver(ctx context.Context, target model.AlertTarget, eve
 		payload = map[string]any{"title": title, "message": message, "priority": max(1, min(secret.Priority, 10))}
 	case "webhook_v1":
 		payload = map[string]any{"type": "alert", "title": "new-api alert", "content": summary, "timestamp": time.Now().Unix()}
-		if event.Kind == "legacy_notice" {
-			var notice LegacyNotice
-			if common.UnmarshalJsonStr(event.Evidence, &notice) != nil {
-				return 0, ErrInvalid
-			}
-			payload["type"], payload["title"], payload["content"] = notice.Type, notice.Title, notice.Content
-			if len(notice.Values) > 0 {
-				payload["values"] = notice.Values
-			}
-		}
 	case "webhook_v2":
 		payload = map[string]any{"version": 2, "event_id": event.ID, "kind": event.Kind, "summary": summary, "created_at": event.CreatedAt}
 	default:

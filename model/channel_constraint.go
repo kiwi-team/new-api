@@ -30,7 +30,7 @@ func ChannelSatisfiesFilters(ch *Channel, modelName string, filters []dto.Channe
 	if ch == nil {
 		return false, ""
 	}
-	if CheckChannelModelAvailability(context.Background(), ch.Id, modelName) != nil {
+	if alertControlsEnabled() && alertAdmissionRequired(guardSubject(ch.Id, 0)) && CheckChannelModelAvailability(context.Background(), ch.Id, modelName) != nil {
 		return false, ""
 	}
 	for _, kind := range filterEvalOrder {
@@ -55,7 +55,7 @@ func filterCandidateIDs(ids []int, modelName string, filters []dto.ChannelFilter
 		return ids, ""
 	}
 	kept = ids
-	if common.AlertingControlsEnabled {
+	if alertControlsEnabled() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		var err error
 		kept, err = FilterAlertAvailableChannels(ctx, ids, modelName)

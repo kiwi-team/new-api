@@ -16,6 +16,13 @@ const deepSeekFlashExpr = deepSeekPeak + ` ? tier("peak", p * 0.3 + cr * 0.006 +
 // Built-in token prices use actual USD per million tokens. Keep new model
 // defaults here instead of splitting them across the legacy ratio tables.
 var builtinBillingExpr = map[string]string{
+	// HeyGen Avatar 6 self-serve USD per generated second, by inference resolution.
+	// https://platform.heygen.com/pricing (2026-11-27).
+	"heygen-avatar-6":       `u("resolution") == "2k" ? tier("2k", u("seconds") * 0.145) : tier("1080p", u("seconds") * 0.10)`,
+	"heygen-avatar-6-turbo": `u("resolution") == "2k" ? tier("2k", u("seconds") * 0.0875) : tier("1080p", u("seconds") * 0.05)`,
+	// https://open.higgsfield.ai/models/sand/magi-2/text-to-video/api-reference
+	// All three MAGI-2 modes charge USD per requested second, including audio.
+	"magi-2": `tier("standard", u("seconds") * 0.08)`,
 	// https://docs.volcengine.com/docs/ark/model-pricing?lang=zh (2026-11-16).
 	// Seedream 5.5: CNY 0.05 per input image, 0.13 per output image <= 2.61M
 	// pixels, 0.23 above it (up to 4.63M). Each layer is an output image.

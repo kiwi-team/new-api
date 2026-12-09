@@ -21,12 +21,15 @@ import { useTranslation } from 'react-i18next'
 import { LearnMore } from '@/components/learn-more'
 import { PopoverTitle } from '@/components/ui/popover'
 
+import { usesMinuteMetrics } from '../lib/rule-form'
+
 type Props = {
   field: string
   label: string
   metric: string
   direction: 'increase' | 'decrease'
   mode: string
+  window: string
 }
 
 // Content follows the selected metric and direction; examples deliberately name
@@ -35,7 +38,6 @@ export function RuleFieldHelp(props: Props) {
   const { t } = useTranslation()
   const volume = props.metric === 'request_volume_change'
   const traffic = volume || props.metric === 'request_started_count'
-  if (props.metric === 'legacy_notice') return null
   let description = ''
   let example = ''
   switch (props.field) {
@@ -44,9 +46,9 @@ export function RuleFieldHelp(props: Props) {
       description = t(
         'How long the alert condition must remain true before an incident opens. If it stops matching or data becomes unavailable, timing restarts. Set 0 to trigger on the next matching evaluation.'
       )
-      if (volume && props.direction === 'increase') {
+      if (usesMinuteMetrics(props.metric, props.window)) {
         example = t(
-          'Example: with a 1-minute window, a baseline of 2 calls and an increase threshold of ≥100%, each evaluation needs at least 4 calls in the last minute. A 60-second hold requires this to stay true for a full minute; a single burst may leave the window too soon.'
+          'A 3-second hold starts when a complete window first matches. The next worker check after 3 seconds confirms the latest complete result, which may still be the same minute. Workers check every 15 seconds. This measures the window statistic, not individual seconds within the minute.'
         )
       } else {
         example = t(
@@ -59,9 +61,13 @@ export function RuleFieldHelp(props: Props) {
       description = t(
         'How long the recovery condition must remain true before the incident is marked resolved. Abnormal or unavailable data restarts timing. Set 0 to resolve on the next matching evaluation. This does not re-enable a disabled channel or API key.'
       )
-      example = t(
-        'Example: set 20 seconds. The recovery condition must hold for at least 20 seconds after it is first observed. Evaluation and notification delivery can add some delay.'
-      )
+      example = usesMinuteMetrics(props.metric, props.window)
+        ? t(
+            'Recovery is checked again after the delay, using the latest complete window. A short delay may confirm the same minute. Missing coverage restarts the recovery timer.'
+          )
+        : t(
+            'Example: set 20 seconds. The recovery condition must hold for at least 20 seconds after it is first observed. Evaluation and notification delivery can add some delay.'
+          )
       break
     case 'recoveryThreshold':
       if (props.mode !== 'incident') return null
@@ -126,7 +132,7 @@ export function RuleFieldHelp(props: Props) {
     case 'baselineMinutes':
       if (!volume) return null
       description = t(
-        'The earlier period used to calculate the historical average. It ends where the current statistics window starts, and must be at least as long as that window.'
+        'The baseline uses whole minutes immediately before the statistics window and must be at least as long. A saved length of 90 seconds uses 2 minutes.'
       )
       example = t(
         'Example: with a 5-minute statistics window and 30 minutes of history, 120 historical calls become a baseline of 20 calls per 5 minutes. The current 5 minutes are excluded from the history.'
@@ -140,9 +146,9 @@ export function RuleFieldHelp(props: Props) {
       break
     case 'window':
     case 'minutes':
-      if (!traffic) return null
+      if (!usesMinuteMetrics(props.metric, props.window)) return null
       description = t(
-        'A rolling window counts calls started in the most recent period and moves at every evaluation. A 1-minute window always means the last 60 seconds, not a calendar minute. The hold duration is an additional requirement and does not extend this window.'
+        'Rolling statistics use complete minutes. A 1-minute window uses the last sealed minute. A saved length of 90 seconds uses 2 minutes. The hold timer starts after the first matching evaluation.'
       )
       break
     default:

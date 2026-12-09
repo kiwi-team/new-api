@@ -2,16 +2,13 @@ package alerting
 
 import (
 	"context"
-	"database/sql"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm"
 )
 
 // TrafficMeasurement is immutable notification evidence. Baselines use 1/10000
@@ -36,25 +33,13 @@ func measureTraffic(ctx context.Context, rule model.AlertRule, spec model.AlertR
 		m.Status, m.Reason = "warming_up", "window_coverage"
 		return m, nil
 	}
-	options := &sql.TxOptions{ReadOnly: true}
-	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		options.Isolation = sql.LevelRepeatableRead
+	v, ok, err := readMinutes(ctx, spec, target, m.WindowStart, m.WindowEnd)
+	if err != nil || !ok {
+		m.Status, m.Reason = "partial", "window_coverage"
+		return m, err
 	}
-	err := model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Recheck the exact accepted window inside this snapshot. The outer
-		// coverage check can use a newer wall-clock interval than the watermark.
-		var unsupported int64
-		if err := unsupportedFacts(tx, target, spec, m.WindowStart, m.WindowEnd, false).Count(&unsupported).Error; err != nil {
-			return err
-		}
-		if unsupported > 0 {
-			m.Status, m.Reason = "partial", "protocol_correlation_unsupported"
-			return nil
-		}
-		count, err := countTrafficStarts(ctx, tx, spec, target, m.WindowStart, m.WindowEnd, m.WindowEnd)
-		if err != nil {
-			return err
-		}
+	count := v.Started
+	err = func() error {
 		m.Value, m.Samples, m.Traffic.Count = count, count, count
 		m.Traffic.CurrentComplete = true
 		if spec.Condition.Metric == "request_started_count" {
@@ -81,17 +66,12 @@ func measureTraffic(ctx context.Context, rule model.AlertRule, spec model.AlertR
 			m.Status, m.Reason = "warming_up", "baseline_window_coverage"
 			return nil
 		}
-		if err := unsupportedFacts(tx, target, spec, m.Traffic.BaselineStart, m.Traffic.BaselineEnd, false).Count(&unsupported).Error; err != nil {
+		v, ok, err := readMinutes(ctx, spec, target, m.Traffic.BaselineStart, m.Traffic.BaselineEnd)
+		if err != nil || !ok {
+			m.Status, m.Reason = "partial", "baseline_window_coverage"
 			return err
 		}
-		if unsupported > 0 {
-			m.Status, m.Reason = "warming_up", "baseline_window_coverage"
-			return nil
-		}
-		history, err := countTrafficStarts(ctx, tx, spec, target, m.Traffic.BaselineStart, m.Traffic.BaselineEnd, m.WindowEnd)
-		if err != nil {
-			return err
-		}
+		history := v.Started
 		scaled := decimal.NewFromInt(history).Mul(decimal.NewFromInt(spec.Condition.Window.DurationSeconds)).Mul(decimal.NewFromInt(10000)).Div(decimal.NewFromInt(baseline.HistorySeconds))
 		if scaled.GreaterThan(decimal.NewFromInt(math.MaxInt64)) {
 			return ErrInvalid
@@ -103,30 +83,8 @@ func measureTraffic(ctx context.Context, rule model.AlertRule, spec model.AlertR
 		}
 		m, err = applyTrafficBaseline(m, m.Traffic.BaselineScaled, spec.Condition.ChangeDirection)
 		return err
-	}, options)
+	}()
 	return m, err
-}
-
-// The first gateway receipt can precede authentication/model parsing. Count
-// distinct source identities across accepted production metadata, instead of
-// counting only an initially unattributed start or counting every progress row.
-// OccurredAt's upper bound also prevents replay from seeing future metadata.
-func countTrafficStarts(ctx context.Context, db *gorm.DB, spec model.AlertRuleSpec, target MonitoredTarget, start, end, accepted int64) (int64, error) {
-	layer := "request"
-	if spec.Condition.LatencyBasis == "channel_attempt" {
-		layer = "channel_attempt"
-	}
-	query := model.AlertMetricRows(db.WithContext(ctx), func(q *gorm.DB) *gorm.DB {
-		q = targetFacts(q, target, spec).Where("namespace = ? AND layer = ? AND sample_class = ? AND user_id > 0 AND source_id <> ''", "health", layer, "production").
-			Where("started_at >= ? AND started_at < ? AND occurred_at >= ? AND occurred_at < ?", start, end, start, accepted)
-		if target.ConfigVersion != "" {
-			q = q.Where("config_version = ?", target.ConfigVersion)
-		}
-		return q
-	}, "source_id", false)
-	var count int64
-	err := query.Distinct("source_id").Count(&count).Error
-	return count, err
 }
 
 func applyTrafficBaseline(m Measurement, baseline int64, direction string) (Measurement, error) {

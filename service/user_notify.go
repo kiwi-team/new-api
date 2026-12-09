@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/QuantumNous/new-api/service/alerting"
+
 	"net/http"
 	"net/url"
-	"strconv"
+
 	"strings"
 	"time"
 
@@ -85,15 +85,9 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 		return fmt.Errorf("notification limit exceeded for user %d with type %s", userId, notifyType)
 	}
 
-	content := data.Content
-	for _, value := range data.Values {
-		content = strings.Replace(content, dto.ContentValueParam, fmt.Sprint(value), 1)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return alerting.DispatchLegacyNotice(ctx, "user_notifications", strconv.Itoa(userId), model.AlertIdentity(data.Type, data.Title, content, time.Now().Unix()/60), strconv.Itoa(userId), alerting.LegacyNotice{Type: data.Type, Title: data.Title, Content: content, Values: data.Values}, func(ctx context.Context) error {
-		return sendLegacyUserNotify(ctx, userId, userEmail, userSetting, data, notifyType)
-	})
+	return sendLegacyUserNotify(ctx, userId, userEmail, userSetting, data, notifyType)
 }
 
 func sendLegacyUserNotify(ctx context.Context, userId int, userEmail string, userSetting dto.UserSetting, data dto.Notify, notifyType string) error {

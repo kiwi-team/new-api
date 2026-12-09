@@ -1,0 +1,115 @@
+{
+	servers {
+		timeouts {
+			read_header 1m
+			idle 65s
+		}
+	}
+	crowdsec {
+		api_url http://127.0.0.1:18080
+		api_key {env.CROWDSEC_BOUNCER_KEY}
+		ticker_interval 15s
+		enable_hard_fails
+	}
+}
+
+(provider_proxy) {
+	reverse_proxy https://{args[0]} {
+		header_up Host {args[0]}
+		transport http {
+			dial_timeout 60s
+			read_timeout 60s
+			write_timeout 60s
+		}
+	}
+}
+
+http://{$NEW_API_DOMAIN}, https://{$NEW_API_DOMAIN} {
+	log {
+		output file /var/log/caddy/access.log
+		format filter {
+			wrap json
+			request>headers>X-Api-Key delete
+			request>headers>X-Goog-Api-Key delete
+			request>headers>Mj-Api-Secret delete
+			request>headers>Sec-Websocket-Protocol delete
+			resp_headers>Sec-Websocket-Protocol delete
+			request>uri query {
+				delete key
+				delete access_token
+			}
+		}
+	}
+	route {
+		crowdsec
+
+		# Nginx uses its 50 MiB http-level limit on these locations.
+		@small_body path_regexp ^/((hedra|jina-reader|heygen)/|v1/realtime)
+		request_body @small_body {
+			max_size 50MiB
+		}
+
+		@provider_root path_regexp ^/(hedra|jina-reader|heygen)$
+		redir @provider_root {path}/{http.request.uri.prefixed_query} 301
+
+		# Nginx location prefixes are case-sensitive on Linux.
+		@hedra path_regexp ^/hedra/
+		handle @hedra {
+			uri strip_prefix /hedra
+			import provider_proxy api.hedra.com
+		}
+		@jina path_regexp ^/jina-reader/
+		handle @jina {
+			uri strip_prefix /jina-reader
+			import provider_proxy r.jina.ai
+		}
+		@heygen path_regexp ^/heygen/
+		handle @heygen {
+			uri strip_prefix /heygen
+			reverse_proxy {
+				dynamic a api.heygen.com 443 {
+					resolvers 223.5.5.5 8.8.8.8
+					refresh 30s
+					dial_timeout 5s
+				}
+				header_up Host api.heygen.com
+				transport http {
+					tls_server_name api.heygen.com
+					dial_timeout 5s
+					read_timeout 300s
+					write_timeout 60s
+				}
+			}
+		}
+
+		handle {
+			request_body {
+				max_size 100MiB
+			}
+			# new-api reads X-Request-Start as Unix seconds with millisecond precision.
+			map {time.now.unix_ms} {request_start_seconds} {
+				~^([0-9]+)([0-9]{3})$ $1.$2
+			}
+			# To drain an instance, remove its address and reload Caddy.
+			reverse_proxy 127.0.0.1:3000 127.0.0.1:3001 {
+				lb_policy least_conn
+				fail_duration 5s
+				max_fails 1
+				lb_retries 1
+				lb_retry_match method GET HEAD
+
+				header_up X-Real-IP {client_ip}
+				header_up X-Request-Start {request_start_seconds}
+				# SSE is flushed automatically. WebSockets can drain after a reload.
+				stream_close_delay 1h
+				transport http {
+					versions 1.1
+					dial_timeout 2s
+					read_timeout 1h
+					write_timeout 1h
+					keepalive_idle_conns_per_host 64
+				}
+			}
+		}
+	}
+}

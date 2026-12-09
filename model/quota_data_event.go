@@ -265,6 +265,7 @@ func applyQuotaDataEvents(ctx context.Context, events []QuotaDataEvent) error {
 	}
 	slices.Sort(ids)
 	nonProjectUsers := make(map[string]struct{})
+	var committedAlerts []QuotaDataEvent
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		applyToken := uuid.NewString()
 		receipts := make([]QuotaDataAppliedEvent, 0, len(ids))
@@ -282,7 +283,6 @@ func applyQuotaDataEvents(ctx context.Context, events []QuotaDataEvent) error {
 			return errors.New("quota data receipt disappeared")
 		}
 		buckets := make(map[string]QuotaData)
-		var alertObservations []AlertObservation
 		for _, receipt := range receipts {
 			event := unique[receipt.EventID]
 			if receipt.PayloadHash != event.PayloadHash {
@@ -291,8 +291,8 @@ func applyQuotaDataEvents(ctx context.Context, events []QuotaDataEvent) error {
 			if receipt.ApplyToken != applyToken {
 				continue
 			}
-			if common.AlertingEnabled {
-				alertObservations = append(alertObservations, AlertUsageObservation(event))
+			if common.AlertCollectionEnabled() {
+				committedAlerts = append(committedAlerts, event)
 			}
 			q, exists := buckets[event.BucketKey]
 			if !exists {
@@ -307,11 +307,6 @@ func applyQuotaDataEvents(ctx context.Context, events []QuotaDataEvent) error {
 				}
 			}
 			buckets[event.BucketKey] = q
-		}
-		if len(alertObservations) > 0 {
-			if err := AcceptAlertObservationsTx(tx, alertObservations); err != nil {
-				return err
-			}
 		}
 		keys := make([]string, 0, len(buckets))
 		for key := range buckets {
@@ -375,6 +370,9 @@ func applyQuotaDataEvents(ctx context.Context, events []QuotaDataEvent) error {
 	})
 	if err == nil {
 		invalidateMonthlyNonProjectQuotaCache(nonProjectUsers)
+		for _, event := range committedAlerts {
+			_ = AcceptAlertUsage(event)
+		}
 	}
 	return err
 }

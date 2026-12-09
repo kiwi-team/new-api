@@ -80,7 +80,7 @@ func SetAlertChannelPolicy(ctx context.Context, channelID, actor int, mode strin
 }
 
 func AlertChannelProtectionMode(ctx context.Context, channelID int) (string, error) {
-	if !common.AlertingControlsEnabled {
+	if !alertControlsEnabled() {
 		return "legacy", nil
 	}
 	var row AlertChannelPolicy
@@ -95,55 +95,85 @@ func AlertChannelProtectionMode(ctx context.Context, channelID int) (string, err
 // authority as candidate checks. The guard runs inside this short transaction;
 // it must use tx and must never call an upstream provider.
 func CommitAlertHold(ctx context.Context, hold *AlertDisableHold, rule AlertRule, guard func(*gorm.DB) error) error {
+	return withAlertAdmissionChange(ctx, hold.ChannelID, hold.TokenID, true, func(tx *gorm.DB) error {
+		return commitAlertHold(tx, hold, rule, guard)
+	})
+}
+
+// CommitPreparedAlertHold consumes the job's mature ticket and applies its
+// restriction in the same transaction. Competing or expired claims cannot commit.
+func CommitPreparedAlertHold(ctx context.Context, job AlertJob, hold *AlertDisableHold, rule AlertRule, guard func(*gorm.DB) error) error {
+	if job.RuleID != rule.ID || hold.RuleID != rule.ID || (hold.ChannelID > 0) == (hold.TokenID > 0) {
+		return ErrAlertConflict
+	}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var current AlertRule
-		if err := lockForUpdate(tx).First(&current, rule.ID).Error; err != nil {
+		if err := lockAlertActionClaim(tx, job, "dispatch_started"); err != nil {
 			return err
 		}
-		if !current.Enabled || current.Revision != rule.Revision {
+		clock := "(" + dbEpoch(tx) + " * 1000)"
+		subject := actionTicketSubject(job.ID, hold.ChannelID, hold.TokenID)
+		r := tx.Where("subject = ? AND revision > 0 AND revision <= "+clock+" AND expires_at > "+clock, subject).Delete(&AlertAdmissionGuard{})
+		if r.Error != nil {
+			return r.Error
+		}
+		if r.RowsAffected != 1 {
 			return ErrAlertConflict
 		}
-		var exists AlertDisableHold
-		if err := tx.Where("dedup_key = ?", hold.DedupKey).First(&exists).Error; err == nil {
-			*hold = exists
-			return nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := commitAlertHold(tx, hold, rule, guard); err != nil {
 			return err
 		}
-		if hold.ChannelID > 0 {
-			var channel Channel
-			if err := lockForUpdate(tx).Select("id").First(&channel, hold.ChannelID).Error; err != nil {
-				return err
-			}
-		}
-		if guard != nil {
-			if err := guard(tx); err != nil {
-				return err
-			}
-		}
-		if hold.TokenID > 0 {
-			var token Token
-			if err := lockForUpdate(tx).First(&token, hold.TokenID).Error; err != nil {
-				return err
-			}
-			if token.UserId != hold.OwnerUserID {
-				return ErrAlertConflict
-			}
-			// Preserve a manual/legacy disable. Only the last hold with the exact
-			// version produced by us may later restore the original enabled state.
-			if token.Status == common.TokenStatusEnabled {
-				hold.TokenVersion = token.AuthVersion + 1
-				if err := tx.Model(&token).Updates(map[string]any{"status": common.TokenStatusDisabled, "auth_version": hold.TokenVersion}).Error; err != nil {
-					return err
-				}
-			}
-		}
-		hold.Active, hold.CreatedAt = true, time.Now().UnixMilli()
-		if err := tx.Create(hold).Error; err != nil {
-			return err
-		}
-		return tx.Create(&AlertAudit{ActorID: rule.UpdatedBy, OwnerUserID: hold.OwnerUserID, Operation: "action.hold", ObjectID: hold.ID, Revision: rule.Revision, CreatedAt: hold.CreatedAt}).Error
+		return bumpAlertAdmissionRevision(tx)
 	})
+}
+
+func commitAlertHold(tx *gorm.DB, hold *AlertDisableHold, rule AlertRule, guard func(*gorm.DB) error) error {
+	var current AlertRule
+	if err := lockForUpdate(tx).First(&current, rule.ID).Error; err != nil {
+		return err
+	}
+	if !current.Enabled || current.Revision != rule.Revision {
+		return ErrAlertConflict
+	}
+	var exists AlertDisableHold
+	if err := tx.Where("dedup_key = ?", hold.DedupKey).First(&exists).Error; err == nil {
+		*hold = exists
+		return nil
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if hold.ChannelID > 0 {
+		var channel Channel
+		if err := lockForUpdate(tx).Select("id").First(&channel, hold.ChannelID).Error; err != nil {
+			return err
+		}
+	}
+	if guard != nil {
+		if err := guard(tx); err != nil {
+			return err
+		}
+	}
+	if hold.TokenID > 0 {
+		var token Token
+		if err := lockForUpdate(tx).First(&token, hold.TokenID).Error; err != nil {
+			return err
+		}
+		if token.UserId != hold.OwnerUserID {
+			return ErrAlertConflict
+		}
+		// Preserve a manual/legacy disable. Only the last hold with the exact
+		// version produced by us may later restore the original enabled state.
+		if token.Status == common.TokenStatusEnabled {
+			hold.TokenVersion = token.AuthVersion + 1
+			if err := tx.Model(&token).Updates(map[string]any{"status": common.TokenStatusDisabled, "auth_version": hold.TokenVersion}).Error; err != nil {
+				return err
+			}
+		}
+	}
+	hold.Active, hold.CreatedAt = true, time.Now().UnixMilli()
+	if err := tx.Create(hold).Error; err != nil {
+		return err
+	}
+	return tx.Create(&AlertAudit{ActorID: rule.UpdatedBy, OwnerUserID: hold.OwnerUserID, Operation: "action.hold", ObjectID: hold.ID, Revision: rule.Revision, CreatedAt: hold.CreatedAt}).Error
 }
 
 // ReleaseAlertHold removes one source only. It never enables a channel or
@@ -202,6 +232,9 @@ func ReleaseAlertHoldTx(tx *gorm.DB, hold *AlertDisableHold, id int64, actor int
 			}
 		}
 	}
+	if err := bumpAlertAdmissionRevision(tx); err != nil {
+		return err
+	}
 	return tx.Create(&AlertAudit{ActorID: actor, OwnerUserID: hold.OwnerUserID, Operation: "hold.release", ObjectID: hold.ID, CreatedAt: hold.ReleasedAt}).Error
 }
 
@@ -249,7 +282,7 @@ func InvalidateAlertToken(tokenID int) error {
 // SetManualAlertModelControl changes only the manual source. Neither resuming
 // this control nor releasing one alert hold clears another effective source.
 func SetManualAlertModelControl(ctx context.Context, channelID, actor int, requested string, paused bool, revision int64, expectedConfig string) error {
-	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return withAlertAdmissionChange(ctx, channelID, 0, paused, func(tx *gorm.DB) error {
 		var channel Channel
 		if err := lockForUpdate(tx).First(&channel, channelID).Error; err != nil {
 			return err

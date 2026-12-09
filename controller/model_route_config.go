@@ -127,7 +127,6 @@ func validateModelRouteConfig(config *model.ModelRouteConfig) error {
 	if len(groups) == 0 {
 		return errors.New("至少需要配置一个渠道组")
 	}
-	seenChannelIds := make(map[int]struct{})
 	for _, group := range groups {
 		if len(group) == 0 {
 			return errors.New("每个渠道组至少需要一个渠道")
@@ -136,10 +135,6 @@ func validateModelRouteConfig(config *model.ModelRouteConfig) error {
 			if channelId <= 0 {
 				return errors.New("渠道ID必须是正整数")
 			}
-			if _, exists := seenChannelIds[channelId]; exists {
-				return errors.New("同一个渠道不能重复出现在渠道组中")
-			}
-			seenChannelIds[channelId] = struct{}{}
 		}
 	}
 

@@ -81,3 +81,20 @@ export function saveTarget(input: TargetInput, id?: number, owner?: number) {
     input
   )
 }
+
+export const historyTables = [
+  'alert_observations',
+  'alert_metric_minutes',
+  'alert_coverage_minutes',
+  'alert_event_evidence',
+  'alert_delivery_summaries',
+] as const
+export type AlertPolicy = {
+  revision: number
+  mode: 'off' | 'observe' | 'notify' | 'actions'
+  isolated_log_storage: boolean
+  retention_hours: number
+  cleanup_interval_minutes: number
+  sample_channel_ids: number[] | null
+  sample_bps: number
+}

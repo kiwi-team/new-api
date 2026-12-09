@@ -24,7 +24,6 @@ import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatNumber } from '@/lib/format'
 
 import { alertRequest } from '../api'
 import { alertLabel } from '../lib/labels'
@@ -41,72 +40,55 @@ export function EnginePanel() {
   if (query.isPending) return <LoadingState />
   if (query.isError) return <ErrorState onRetry={() => void query.refetch()} />
   const health = query.data
+  const date = (v: number) => (v ? new Date(v).toLocaleString(locale) : '—')
   return (
     <section className='space-y-4'>
-      <div className='flex flex-wrap gap-3'>
-        <Badge variant='outline'>
-          {t(health.enabled ? 'Enabled' : 'Disabled')}
-        </Badge>
-        <span>
-          {t('Pending delivery jobs')}: {health.job_backlog}
-        </span>
-        <Badge variant='outline'>
-          {t(
-            health.actions_enabled
-              ? 'Automatic actions enabled'
-              : 'Automatic actions disabled'
-          )}
-        </Badge>
-      </div>
-      <p className='text-sm'>
-        {t('Alert input mode')}: {alertLabel(health.receive_mode, t)} ·{' '}
-        {t('Rules with evaluation errors')}:{' '}
-        {formatNumber(health.failed_rules, locale)}
+      <Badge variant='outline'>
+        {t(health.enabled ? 'Enabled' : 'Disabled')}
+      </Badge>
+      <p>
+        {t('Revision')} · {health.revision}　{t('Dropped observations')} ·{' '}
+        {health.dropped}
       </p>
+      {health.reason && <p role='status'>{alertLabel(health.reason, t)}</p>}
       {!!health.uncovered_nodes?.length && (
-        <p>
-          {t('Uncovered nodes')}: {health.uncovered_nodes.join(', ')}
+        <p role='status'>
+          {t('Uncovered nodes')} · {health.uncovered_nodes.join(', ')}
         </p>
       )}
       <StaticDataTable
-        data={health.sources}
-        getRowKey={(source) => source.id}
+        data={health.sources ?? []}
+        getRowKey={(row) => row.boot_id || row.node_id}
         columns={[
-          { id: 'node', header: t('Node'), cell: (source) => source.node_id },
+          { id: 'node', header: t('Node'), cell: (row) => row.node_id },
           {
-            id: 'coverage',
-            header: t('Data coverage'),
-            cell: (source) => (
+            id: 'mode',
+            header: t('Mode'),
+            cell: (row) => (
               <>
-                <Badge variant='outline'>
-                  {alertLabel(
-                    source.healthy &&
-                      source.updated_at <= Date.now() + 5000 &&
-                      Date.now() - source.updated_at <
-                        (source.kind === 'producer' ? 15000 : 60000) &&
-                      (source.kind !== 'producer' ||
-                        (source.protocol_version >= 2 &&
-                          Date.now() - source.captured_at < 15000 &&
-                          source.captured_at <= Date.now() + 5000 &&
-                          source.accepted_through >= source.offered_sequence))
-                      ? 'complete'
-                      : 'stale',
-                    t
-                  )}
-                </Badge>
-                {source.last_error && (
-                  <p className='text-muted-foreground text-xs'>
-                    {alertLabel(source.last_error, t)}
+                {alertLabel(row.mode, t)}
+                {row.reason && (
+                  <p className='text-muted-foreground max-w-64 text-sm whitespace-normal'>
+                    {alertLabel(row.reason, t)}
                   </p>
                 )}
               </>
             ),
           },
           {
-            id: 'accepted',
-            header: t('Accepted / offered'),
-            cell: (source) =>
-              `${source.accepted_through} / ${source.offered_sequence}`,
+            id: 'revision',
+            header: t('Revision'),
+            cell: (row) => row.revision,
+          },
+          {
+            id: 'confirmed',
+            header: t('Last updated'),
+            cell: (row) => date(row.confirmed_at),
+          },
+          {
+            id: 'collected',
+            header: t('Last collection'),
+            cell: (row) => date(row.last_collected_at),
           },
         ]}
         emptyContent={t('No covered producers')}

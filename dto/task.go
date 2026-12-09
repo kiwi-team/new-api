@@ -20,6 +20,8 @@ type TaskSubmitResult struct {
 }
 
 type TaskError struct {
+	// Set only for an upstream submission error that the driver exposes verbatim.
+	UpstreamBody []byte `json:"-"`
 	// NoRetry prevents duplicate upstream work after a response has been accepted.
 	NoRetry    bool   `json:"-"`
 	Code       string `json:"code"`

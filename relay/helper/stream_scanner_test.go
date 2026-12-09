@@ -89,9 +89,10 @@ func TestStreamScannerHandler_RequestKeepAliveHandoff(t *testing.T) {
 				assert.True(t, strings.HasPrefix(writer.Body.String(), ": PING\n\n"))
 			} else {
 				assert.Equal(t, "data: chunk\n\n", writer.Body.String())
-				assert.Equal(t, "true", writer.Result().Header.Get("X-Reasoning-Included"))
-				assert.Equal(t, "turn-state", writer.Result().Header.Get("X-Codex-Turn-State"))
 			}
+			assert.Empty(t, writer.Result().Header.Values("X-Reasoning-Included"))
+			assert.Empty(t, writer.Result().Header.Values("X-Codex-Turn-State"))
+			assert.Equal(t, "text/event-stream", writer.Result().Header.Get("Content-Type"))
 		})
 	}
 }

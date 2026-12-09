@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/url"
@@ -190,6 +191,10 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 			}}}, newGormConfig(false))
 			return db, common.DatabaseTypePostgreSQL, err
 		}
+		if isLog && (strings.HasPrefix(dsn, "file:") || strings.HasPrefix(dsn, "sqlite://")) {
+			db, err := gorm.Open(sqlite.Open(strings.TrimPrefix(dsn, "sqlite://")), newGormConfig(true))
+			return db, common.DatabaseTypeSQLite, err
+		}
 		if strings.HasPrefix(dsn, "local") {
 			common.SysLog(common.LogText("SQL_DSN not set, using SQLite as database"))
 			db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
@@ -226,6 +231,16 @@ func InitDB() (err error) {
 			db = db.Debug()
 		}
 		DB = db
+		defer func() {
+			if err != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := EnsureAlertSchema(ctx); err != nil {
+				common.SysError(common.LogText("alert database initialization deferred: %s", err.Error()))
+			}
+		}()
 		// MySQL charset/collation startup check: ensure Chinese-capable charset
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 			if err := checkMySQLChineseSupport(DB); err != nil {
@@ -439,9 +454,6 @@ func migrateDB() error {
 		&UserAccessToken{},
 	)
 	if err != nil {
-		return err
-	}
-	if err := MigrateAlertModels(DB); err != nil {
 		return err
 	}
 	if err := MigrateHappyOysterModels(DB); err != nil {
@@ -1019,6 +1031,9 @@ func closeDB(db *gorm.DB) error {
 }
 
 func CloseDB() error {
+	if err := CloseAlertLog(); err != nil {
+		return err
+	}
 	if LOG_DB != DB {
 		err := closeDB(LOG_DB)
 		if err != nil {

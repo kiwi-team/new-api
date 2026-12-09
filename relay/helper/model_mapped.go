@@ -3,6 +3,8 @@ package helper
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 
 	rootcommon "github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -11,10 +13,20 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func isDeepSeekModel(name string) bool {
+	name = name[strings.LastIndexByte(name, '/')+1:]
+	name, _, _ = strings.Cut(name, "@")
+	name = strings.ToLower(name)
+	return name == "deepseek" || strings.HasPrefix(name, "deepseek-")
+}
+
 func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.Request) error {
 	if info.ChannelMeta == nil {
 		info.ChannelMeta = &relaycommon.ChannelMeta{}
 	}
+	chatReply := c.Request != nil && c.Request.Method == http.MethodPost &&
+		(c.Request.URL.Path == "/v1/chat/completions" || c.Request.URL.Path == "/v1/messages")
+	info.UseDeepSeekReplyID = chatReply && (isDeepSeekModel(info.OriginModelName) || isDeepSeekModel(info.UpstreamModelName))
 
 	// map model name
 	modelMapping := c.GetString("model_mapping")
@@ -52,6 +64,9 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 				}
 				visitedModels[mappedModel] = true
 				currentModel = mappedModel
+				if chatReply && isDeepSeekModel(mappedModel) {
+					info.UseDeepSeekReplyID = true
+				}
 				info.IsModelMapped = true
 			} else {
 				break

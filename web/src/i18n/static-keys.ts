@@ -39,6 +39,7 @@ export const STATIC_I18N_KEYS = [
   'Global model names match the model requested by the client.',
   'Recovery hold (seconds)',
   'Enter a valid number.',
+  'Enter a whole number of minutes.',
   'Historical average',
   'Manual baseline',
   'Increase',

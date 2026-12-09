@@ -386,7 +386,6 @@ alert.metric.ttft_ms: "首个有效输出延迟"
 alert.metric.duration_ms: "请求总耗时"
 alert.metric.slow_request_count: "慢请求数量"
 alert.metric.slow_request_rate: "慢请求比例"
-alert.metric.inflight_overdue_count: "在途超限数量"
 
 alert.metric.balance_remaining: "剩余余额"
 alert.metric.budget_remaining_ratio: "剩余预算比例"
@@ -411,12 +410,7 @@ alert.milestone.range: "本次跨越第 {{.First}}～{{.Last}} 档，每档 {{.S
 alert.model_isolated_subject: "渠道模型已隔离"
 alert.model_isolated_content: "渠道 {{.Channel}} 的模型 {{.Model}} 已隔离：{{.Reason}}。此操作仅作用于该模型。"
 
-alert.legacy_uid_day: "UID 当日消费预警"
-alert.legacy_uid_budget: "UID 和项目预算预警"
-alert.legacy_channel_balance: "渠道余额预警"
-alert.legacy_slow_error: "渠道慢错误预警"
 
-alert.notice.context: "规则：{{.Rule}}\n触发时间：{{.Time}}\n事件 #{{.EventID}}：{{.Link}}"
 alert.target.account: "归属账号：UserID={{.ID}}"
 alert.target.api_key: "API Key：KeyID={{.ID}}；归属账号：UserID={{.Owner}}"
 alert.milestone.amount: "本次达到 {{.Amount}} USD 档位；每新增 {{.Step}} USD 提醒一次"

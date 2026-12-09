@@ -24,6 +24,7 @@ type TrendSparklineProps = {
   /** Draws the dashed "down" baseline */
   isDown?: boolean
   axisLabels?: string[]
+  minimumScale?: number
 }
 
 const WIDTH = 500
@@ -39,17 +40,19 @@ export function TrendSparkline({
   errorMarks = [],
   isDown = false,
   axisLabels = [],
+  minimumScale = 1000,
 }: TrendSparklineProps) {
   const data = values.length > 0 ? values : Array.from({ length: 24 }, () => 0)
   // A floor on the max keeps a nearly-flat series from looking like a spike.
-  const max = Math.max(...data, 1000)
+  const max = Math.max(...data, minimumScale)
   const min = Math.min(...data, 0)
   const span = Math.max(max - min, 1)
   const step = (WIDTH - PADDING * 2) / Math.max(data.length - 1, 1)
   const points = data
     .map((value, index) => {
       const x = PADDING + index * step
-      const y = HEIGHT - PADDING - ((value - min) / span) * (HEIGHT - PADDING * 2)
+      const y =
+        HEIGHT - PADDING - ((value - min) / span) * (HEIGHT - PADDING * 2)
       return `${x.toFixed(1)},${y.toFixed(1)}`
     })
     .join(' ')

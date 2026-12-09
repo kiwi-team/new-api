@@ -92,9 +92,7 @@ func (j JinaReaderAdaptor) DoRequest(c *gin.Context, info *searchcommon.SearchIn
 	return service.GetHttpClient().Do(req)
 }
 
-// DoResponse 解析 2xx 响应为 JinaReaderResult；非 2xx 时把上游响应原样
-// 透传给客户端（状态码 + Content-Type + body），然后返回 ErrUpstreamForwarded
-// 让 handler 跳过默认错误流。
+// DoResponse 解析成功响应。失败时保留上游状态码和正文，由网关设置响应头。
 func (j JinaReaderAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *searchcommon.SearchInfo) (any, error) {
 	defer resp.Body.Close()
 
@@ -104,11 +102,7 @@ func (j JinaReaderAdaptor) DoResponse(c *gin.Context, resp *http.Response, info 
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			c.Writer.Header().Set("Content-Type", ct)
-		}
-		c.Writer.WriteHeader(resp.StatusCode)
-		_, _ = c.Writer.Write(body)
+		c.Data(resp.StatusCode, service.JSONOrTextContentType(body), body)
 		return nil, ErrUpstreamForwarded
 	}
 

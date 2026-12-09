@@ -1,12 +1,15 @@
 package router
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
@@ -204,13 +208,98 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 	}
 }
 
+func TestAlertManagementWithCollectionOff(t *testing.T) {
+	// DB and session initialization change process-wide globals.
+	if os.Getenv("TEST_ALERT_MANAGEMENT_CHILD") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAlertManagementWithCollectionOff$")
+		cmd.Env = append(os.Environ(), "TEST_ALERT_MANAGEMENT_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("NODE_TYPE", "master")
+	t.Setenv("SQL_DSN", "local")
+	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "alert.db"))
+	t.Setenv("ALERTING_ENABLED", "true")
+	t.Setenv("ALERTING_ACTIONS_ENABLED", "true")
+	common.InitEnv()
+	require.NoError(t, model.InitDB())
+	model.LOG_DB = model.DB
+	require.True(t, model.DB.Migrator().HasTable("alert_rules"))
+	for _, table := range []string{"alert_lifecycles", "alert_migrations", "alert_worker_checkpoints", "alert_outboxes", "alert_observations"} {
+		assert.False(t, model.DB.Migrator().HasTable(table), table)
+	}
+	require.NoError(t, service.RefreshAlertPolicy(t.Context()))
+	assert.False(t, common.AlertCollectionEnabled())
+	assert.False(t, common.AlertActionsAllowed())
+	r := gin.New()
+	registerAlertRoutes(r.Group("/api"))
+	for _, role := range []int{common.RoleAdminUser, common.RoleCommonUser, common.RoleRootUser} {
+		user := model.User{Username: fmt.Sprintf("alert-%d", role), AffCode: fmt.Sprintf("aff-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+		require.NoError(t, model.DB.Create(&user).Error)
+		bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+		require.NoError(t, err)
+		call := func(method, path, body string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, "https://example.org/api/alerts/"+path, strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+			req.Header.Set("Origin", "https://example.org")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			return rec
+		}
+		retired := call("POST", "history/disk-space", "{}")
+		assert.Equal(t, http.StatusNotFound, retired.Code, "the disk reporting endpoint was retired for every role")
+		res := call("GET", "rules", "")
+		assert.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		settings := call("GET", "settings", "")
+		if role != common.RoleRootUser {
+			assert.Equal(t, http.StatusForbidden, settings.Code, settings.Body.String())
+			for _, route := range []string{"rules", "rules/apply-template", "targets", "targets/import-notification", "history/cleanup"} {
+				resp := call("POST", route, "{}")
+				assert.Equal(t, http.StatusForbidden, resp.Code, route)
+			}
+			continue
+		}
+		require.Equal(t, http.StatusOK, settings.Code, settings.Body.String())
+		// Authentication can use the database before the active GORM handle has
+		// confirmed the alert schema. Each route group must wait for that check.
+		initializedDB := model.DB
+		model.DB = initializedDB.WithContext(t.Context())
+		for _, route := range []struct{ method, path string }{
+			{"GET", "rules"}, {"GET", "settings"}, {"POST", "history/cleanup"},
+		} {
+			waiting := call(route.method, route.path, "{}")
+			assert.Equal(t, http.StatusServiceUnavailable, waiting.Code, route.path)
+			assert.NotEmpty(t, waiting.Header().Get("Retry-After"))
+		}
+		model.DB = initializedDB
+		var body struct{ Data model.AlertPolicy }
+		require.NoError(t, common.Unmarshal(settings.Body.Bytes(), &body))
+		assert.Equal(t, "off", body.Data.Mode)
+		assert.EqualValues(t, 72, body.Data.RetentionHours)
+		body.Data.RetentionHours = 48
+		raw, err := common.Marshal(body.Data)
+		require.NoError(t, err)
+		res = call("PUT", "settings", string(raw))
+		assert.Equal(t, http.StatusOK, res.Code, res.Body.String())
+		res = call("PUT", "settings", string(raw))
+		assert.Equal(t, http.StatusConflict, res.Code, res.Body.String())
+		for _, bad := range []string{`{}`, `{"start":"2026-11-01T00:00:00Z"}`, `{"start":"2026-11-02T00:00:00Z","end":"2026-11-01T00:00:00Z"}`} {
+			res = call("POST", "history/cleanup", bad)
+			assert.Equal(t, http.StatusBadRequest, res.Code, res.Body.String())
+		}
+	}
+}
+
 func TestAlertMutationGuardsRunBeforeHandler(t *testing.T) {
 	oldSecure, oldLimit := common.SessionCookieSecure, common.CriticalRateLimitEnable
 	common.SessionCookieSecure, common.CriticalRateLimitEnable = true, false
 	t.Cleanup(func() { common.SessionCookieSecure, common.CriticalRateLimitEnable = oldSecure, oldLimit })
 	router := gin.New()
 	group := router.Group("/api/alerts", func(c *gin.Context) { c.Set("id", 1); c.Next() })
-	group.Use(alertRequestGuards()...)
+	group.Use(alertRequestGuards(middleware.UserCriticalRateLimit("alert-management"))...)
 	mutations := 0
 	group.POST("/rules", func(c *gin.Context) {
 		_, err := io.ReadAll(c.Request.Body)

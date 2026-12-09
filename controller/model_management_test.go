@@ -109,6 +109,41 @@ func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path 
 	return recorder
 }
 
+func TestModelRouteConfigSavesRepeatedChannels(t *testing.T) {
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB := model.DB
+	model.DB = db
+	t.Cleanup(func() {
+		model.DB = previousDB
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.ModelRouteConfig{}))
+
+	const path = "/api/model_route_config/"
+	config := ModelRouteConfigDTO{
+		Name:          "repeat channels",
+		ModelPatterns: []string{"^gpt-4$"},
+		RandomType:    "order",
+		ChannelGroups: [][]int{{1, 2, 1}, {2}},
+	}
+	var response struct {
+		Success bool
+		Message string
+		Data    ModelRouteConfigDTO
+	}
+	modelManagementRequest(t, AddModelRouteConfig, http.MethodPost, path, config, &response)
+	require.True(t, response.Success, response.Message)
+	assert.Equal(t, config.ChannelGroups, response.Data.ChannelGroups)
+
+	config.Id = response.Data.Id
+	config.ChannelGroups = [][]int{{2}, {1, 2, 2}}
+	modelManagementRequest(t, UpdateModelRouteConfig, http.MethodPut, path, config, &response)
+	require.True(t, response.Success, response.Message)
+	assert.Equal(t, config.ChannelGroups, response.Data.ChannelGroups)
+}
+
 func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
 	previousQuota := common.QuotaPerUnit
 	common.QuotaPerUnit = 500000

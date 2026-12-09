@@ -385,7 +385,6 @@ alert.metric.ttft_ms: "First output latency"
 alert.metric.duration_ms: "Request duration"
 alert.metric.slow_request_count: "Slow requests"
 alert.metric.slow_request_rate: "Slow request rate"
-alert.metric.inflight_overdue_count: "Overdue operations in flight"
 
 alert.metric.balance_remaining: "Remaining balance"
 alert.metric.budget_remaining_ratio: "Remaining budget"
@@ -410,12 +409,7 @@ alert.milestone.range: "Milestones {{.First}}–{{.Last}} crossed; {{.Step}} USD
 alert.model_isolated_subject: "Channel model isolated"
 alert.model_isolated_content: "Channel {{.Channel}}, model {{.Model}} was isolated: {{.Reason}}. This action applies to this model."
 
-alert.legacy_uid_day: "UID daily spending"
-alert.legacy_uid_budget: "UID and project budget warning"
-alert.legacy_channel_balance: "Channel balance warning"
-alert.legacy_slow_error: "Slow channel error"
 
-alert.notice.context: "Rule: {{.Rule}}\nTriggered at: {{.Time}}\nEvent #{{.EventID}}: {{.Link}}"
 alert.target.account: "Account: UserID={{.ID}}"
 alert.target.api_key: "API Key: KeyID={{.ID}}; owner: UserID={{.Owner}}"
 alert.milestone.amount: "Reached milestone: {{.Amount}} USD; notify for every additional {{.Step}} USD"
