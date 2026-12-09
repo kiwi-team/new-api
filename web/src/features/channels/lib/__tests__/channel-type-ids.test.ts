@@ -74,6 +74,7 @@ const BACKEND_CHANNEL_IDS = {
   MiniMaxVideo: 77,
   TypeSafe: 81,
   HappyOyster: 82,
+  Reactor: 83,
 } as const
 
 describe('channel type IDs match the backend', () => {

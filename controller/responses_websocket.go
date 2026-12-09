@@ -43,7 +43,7 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		c.Next()
 	}, middleware.RequestErrorLog(), middleware.BodyStorageCleanup(), middleware.TokenAuth(), middleware.ModelRequestRateLimit(), func(c *gin.Context) {
-		if _, ok := relay.ResponsesWSRouteBody(c.Request); !ok && c.Request.URL.Path != "/v1/live/sessions" {
+		if _, ok := relay.ResponsesWSRouteBody(c.Request); !ok && c.Request.URL.Path != "/v1/live/sessions" && c.Request.URL.Path != "/v1/worlds/realtime" {
 			c.Next()
 			return
 		}
@@ -65,6 +65,7 @@ var responsesWSRequestEngine = sync.OnceValue(func() *gin.Engine {
 	}}
 	engine.POST("/v1/responses", handlers...)
 	engine.GET("/v1/live/sessions", handlers...)
+	engine.GET("/v1/worlds/realtime", handlers...)
 	return engine
 })
 
@@ -92,7 +93,7 @@ func (w *responsesWSResponseWriter) Write(data []byte) (int, error) {
 func newResponsesWSRequestRunner(c *gin.Context) relay.ResponsesWSRequestRunner {
 	// Capture credentials before channel selection or header overrides. Resolve
 	// the peer once with the public router's trusted-proxy configuration.
-	live := c.Request.URL.Path == "/v1/live/sessions"
+	path := c.Request.URL.Path
 	headers := c.Request.Header.Clone()
 	for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol", "Content-Length", "Content-Encoding"} {
 		headers.Del(name)
@@ -107,9 +108,9 @@ func newResponsesWSRequestRunner(c *gin.Context) relay.ResponsesWSRequestRunner 
 			request.Body = io.NopCloser(bytes.NewReader(routeBody))
 			request.ContentLength = int64(len(routeBody))
 		}
-		if live {
+		if path == "/v1/live/sessions" || path == "/v1/worlds/realtime" {
 			request.Method = http.MethodGet
-			request.URL.Path = "/v1/live/sessions"
+			request.URL.Path = path
 		} else {
 			request.Method = http.MethodPost
 			request.URL.Path = "/v1/responses"

@@ -14,7 +14,6 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	kittypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 
@@ -230,7 +229,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 }
 
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
-	usage *dto.RealtimeUsage, extraContent []*common.Message) {
+	usage *dto.RealtimeUsage, extraContent []*common.Message) error {
 	billingUsage := usage
 	if relayInfo.RealtimeBillingUsage != nil {
 		billingUsage = relayInfo.RealtimeBillingUsage
@@ -338,9 +337,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// record all the consume log even if quota is 0
-	if relayInfo.RelayFormat == kittypes.RelayFormatOpenAILive && relayInfo.LiveUsageSeconds == nil {
+	if relayInfo.RelayFormat.UsesSessionSeconds() && relayInfo.LiveUsageSeconds == nil {
 		quota = 0 // The upstream never acknowledged or metered this session.
-	} else if totalTokens == 0 && relayInfo.RelayFormat != kittypes.RelayFormatOpenAILive {
+	} else if totalTokens == 0 && !relayInfo.RelayFormat.UsesSessionSeconds() {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0
@@ -353,9 +352,10 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// Track project consumption and get project name for logging
-	projectName, planId, _ := TrackProjectConsumption(ctx, quota)
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	projectName, planId, projectErr := TrackProjectConsumption(ctx, quota)
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
 	}
 
 	logModel := modelName
@@ -399,12 +399,19 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		}
 	}
 
-	if relayInfo.RelayFormat == kittypes.RelayFormatOpenAILive {
+	if relayInfo.RelayFormat.UsesSessionSeconds() {
 		other.SetPublic("billing_unit", "second")
 		other.SetPublic("live_usage_source", relayInfo.LiveUsageSource)
 		other.SetPublic("usage_incomplete", relayInfo.RealtimeUsageIncomplete)
 		other.SetPublic("billing_seconds", relayInfo.LiveUsageSeconds)
-		body, _ := common.Marshal(map[string]any{"seconds": relayInfo.LiveUsageSeconds})
+		facts := map[string]any{"seconds": relayInfo.LiveUsageSeconds}
+		if relayInfo.WorldID != "" {
+			other.SetPublic("world_id", relayInfo.WorldID)
+		}
+		if relayInfo.WorldProviderUsage != nil {
+			facts["provider_usage"] = relayInfo.WorldProviderUsage
+		}
+		body, _ := common.Marshal(facts)
 		usageStr = string(body)
 	}
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
@@ -431,10 +438,11 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		PlanId:           planId,
 		Usage:            usageStr,
 	})
+	return errors.Join(settleErr, projectErr)
 }
 
 func tieredRealtimeLogContent(relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage, result *billingexpr.TieredResult) *common.Message {
-	if relayInfo.RelayFormat == kittypes.RelayFormatOpenAILive {
+	if relayInfo.RelayFormat.UsesSessionSeconds() {
 		return common.NewMessage("Billing expression")
 	}
 	tier := "-"

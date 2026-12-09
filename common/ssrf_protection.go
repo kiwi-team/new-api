@@ -1,13 +1,18 @@
 package common
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 )
+
+var ErrPrivateIPNotAllowed = errors.New("private IP address not allowed")
 
 // SSRFProtection SSRF防护配置
 type SSRFProtection struct {
@@ -18,6 +23,8 @@ type SSRFProtection struct {
 	IpList                 []string // CIDR or single IP
 	AllowedPorts           []int    // 允许的端口范围
 	ApplyIPFilterForDomain bool     // 对域名启用IP过滤
+	// Exact DNS names that may resolve to a benchmark address. IP lists still apply.
+	BenchmarkDNSHosts []string
 }
 
 // DefaultSSRFProtection 默认SSRF防护配置
@@ -265,7 +272,7 @@ func (p *SSRFProtection) IsIPAccessAllowed(ip net.IP) bool {
 func (p *SSRFProtection) ipAccessError(host string, ip net.IP) error {
 	if host != "" {
 		if isPrivateIP(ip) && !p.AllowPrivateIp {
-			return fmt.Errorf("private IP address not allowed: %s resolves to %s", host, ip.String())
+			return fmt.Errorf("%w: %s resolves to %s", ErrPrivateIPNotAllowed, host, ip.String())
 		}
 		if p.IpFilterMode {
 			return fmt.Errorf("ip not in whitelist: %s resolves to %s", host, ip.String())
@@ -274,7 +281,7 @@ func (p *SSRFProtection) ipAccessError(host string, ip net.IP) error {
 	}
 
 	if isPrivateIP(ip) && !p.AllowPrivateIp {
-		return fmt.Errorf("private IP address not allowed: %s", ip.String())
+		return fmt.Errorf("%w: %s", ErrPrivateIPNotAllowed, ip.String())
 	}
 	if p.IpFilterMode {
 		return fmt.Errorf("ip not in whitelist: %s", ip.String())
@@ -313,14 +320,31 @@ func (p *SSRFProtection) ValidateNetworkTarget(host string, port int) error {
 
 // ValidateResolvedIP validates a domain's resolved IP immediately before dialing it.
 func (p *SSRFProtection) ValidateResolvedIP(host string, ip net.IP) error {
+	if slices.Contains(p.BenchmarkDNSHosts, strings.ToLower(host)) {
+		addr, ok := netip.AddrFromSlice(ip)
+		if ok && (benchmarkIPv4.Contains(addr.Unmap()) || benchmarkIPv6.Contains(addr)) {
+			scoped := *p
+			scoped.AllowPrivateIp = true
+			p = &scoped
+		}
+	}
 	if !p.IsIPAccessAllowed(ip) {
 		return p.ipAccessError(host, ip)
 	}
 	return nil
 }
 
+var (
+	benchmarkIPv4 = netip.MustParsePrefix("198.18.0.0/15")
+	benchmarkIPv6 = netip.MustParsePrefix("2001:2::/48")
+)
+
 // ValidateURL 验证URL是否安全
 func (p *SSRFProtection) ValidateURL(urlStr string) error {
+	return p.ValidateURLWithLookup(context.Background(), urlStr, net.DefaultResolver.LookupIPAddr)
+}
+
+func (p *SSRFProtection) ValidateURLWithLookup(ctx context.Context, urlStr string, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
 	// 解析URL
 	u, err := url.Parse(urlStr)
 	if err != nil {
@@ -360,12 +384,12 @@ func (p *SSRFProtection) ValidateURL(urlStr string) error {
 	}
 
 	// 解析域名对应IP并检查
-	ips, err := net.LookupIP(host)
+	ips, err := lookup(ctx, host)
 	if err != nil {
 		return fmt.Errorf("DNS resolution failed for %s: %v", host, err)
 	}
 	for _, ip := range ips {
-		if err := p.ValidateResolvedIP(host, ip); err != nil {
+		if err := p.ValidateResolvedIP(host, ip.IP); err != nil {
 			return err
 		}
 	}

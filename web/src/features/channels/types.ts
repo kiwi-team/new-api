@@ -112,6 +112,7 @@ export type Channel = z.infer<typeof channelSchema>
 // ============================================================================
 
 export interface ChannelSettings {
+  world_max_seconds?: number
   google_request_privacy?: {
     enabled: boolean
     user_agent_mode?: 'preserve' | 'custom' | 'omit'

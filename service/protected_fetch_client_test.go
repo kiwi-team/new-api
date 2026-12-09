@@ -265,7 +265,7 @@ func TestProtectedFetchRoundTripperRejectsPrivateTargetBeforeProxy(t *testing.T)
 	proxyURL := mustParseURL(t, "http://127.0.0.1:3128")
 	var dialed []string
 	client := newProtectedFetchHTTPClientWithProxy(
-		staticSSRFResolver{},
+		staticSSRFResolver{"localhost": {{IP: net.ParseIP("127.0.0.1")}}},
 		func(ctx context.Context, network, address string) (net.Conn, error) {
 			dialed = append(dialed, address)
 			return nil, errors.New("proxy should not be dialed")
@@ -332,4 +332,83 @@ func TestProtectedFetchRoundTripperReusesTransportPerProxy(t *testing.T) {
 	require.NotSame(t, direct, proxied)
 	require.True(t, direct.ForceAttemptHTTP2)
 	require.False(t, direct.DisableKeepAlives)
+}
+
+func TestReactorUploadFakeDNS(t *testing.T) {
+	const bucket = "reactor-uploads-qdph.s3.us-west-2.amazonaws.com"
+	fake4, fake6 := "198.18.0.46", "2001:2::2e"
+	for _, tc := range []struct {
+		name, env, host, port     string
+		answers, denyIPs          []string
+		generalFetch, insecureTLS bool
+		wantDial                  []string
+	}{
+		{name: "local S3 dual stack", env: "dev", host: bucket, answers: []string{fake4, fake6}, wantDial: []string{fake4, fake6}},
+		{name: "local GCS IPv6", env: "dev", host: "storage.googleapis.com", answers: []string{fake6}, wantDial: []string{fake6}},
+		{name: "local S3 path style", env: "dev", host: "s3.amazonaws.com", answers: []string{"198.19.255.254"}, wantDial: []string{"198.19.255.254"}},
+		{name: "production", env: "production", host: bucket, answers: []string{fake4}},
+		{name: "unset environment", host: bucket, answers: []string{fake6}},
+		{name: "ordinary fetch in dev", env: "dev", host: bucket, answers: []string{fake4}, generalFetch: true},
+		{name: "other HTTPS port", env: "dev", host: bucket, port: "8443", answers: []string{fake4}},
+		{name: "TLS verification disabled", env: "dev", host: bucket, answers: []string{fake4}, insecureTLS: true},
+		{name: "lookalike host", env: "dev", host: bucket + ".example.com", answers: []string{fake4}},
+		{name: "literal URL", env: "dev", host: fake4},
+		{name: "mixed metadata and fake IPs", env: "dev", host: bucket, answers: []string{fake4, "169.254.169.254"}},
+		{name: "private IPv6", env: "dev", host: bucket, answers: []string{"fd00::1"}},
+		{name: "explicitly denied fake IP", env: "dev", host: bucket, answers: []string{fake4}, denyIPs: []string{"198.18.0.0/15"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ENV", tc.env)
+			configureSSRFTestFetchSetting(t)
+			system_setting.GetFetchSetting().IpList = tc.denyIPs
+			system_setting.GetFetchSetting().AllowedPorts = []string{"443", "8443"}
+			oldTLS := common.TLSInsecureSkipVerify
+			common.TLSInsecureSkipVerify = tc.insecureTLS
+			t.Cleanup(func() { common.TLSInsecureSkipVerify = oldTLS })
+			answers := make([]net.IPAddr, 0, len(tc.answers))
+			for _, raw := range tc.answers {
+				answers = append(answers, net.IPAddr{IP: net.ParseIP(raw)})
+			}
+			var dialed []string
+			endOfDial := errors.New("reached test dialer")
+			resolver := staticSSRFResolver{tc.host: answers}
+			dial := func(_ context.Context, _, address string) (net.Conn, error) {
+				dialed = append(dialed, address)
+				return nil, endOfDial
+			}
+			direct := func(*http.Request) (*url.URL, error) { return nil, nil }
+			originalFetch, originalDev := ssrfProtectedHTTPClient, reactorDevUploadClient
+			t.Cleanup(func() { ssrfProtectedHTTPClient, reactorDevUploadClient = originalFetch, originalDev })
+			ssrfProtectedHTTPClient = newProtectedFetchHTTPClientWithProxy(resolver, dial, currentFetchProtection, direct)
+			reactorDevUploadClient = func() *http.Client {
+				return newProtectedFetchHTTPClientWithProxy(resolver, dial, reactorDevUploadProtection, direct)
+			}
+			host := tc.host
+			if tc.port != "" {
+				host = net.JoinHostPort(host, tc.port)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "https://"+host+"/reference.png", nil)
+			require.NoError(t, err)
+			if tc.generalFetch {
+				_, err = GetSSRFProtectedHTTPClient().Do(req)
+			} else {
+				_, err = PutReactorStorage(req)
+			}
+			if len(tc.wantDial) > 0 {
+				require.ErrorIs(t, err, endOfDial)
+				var want []string
+				for _, ip := range tc.wantDial {
+					want = append(want, net.JoinHostPort(ip, "443"))
+				}
+				require.Equal(t, want, dialed)
+				return
+			}
+			require.Empty(t, dialed)
+			if len(tc.denyIPs) > 0 {
+				require.ErrorContains(t, err, "ip in blacklist")
+			} else {
+				require.ErrorIs(t, err, common.ErrPrivateIPNotAllowed)
+			}
+		})
+	}
 }

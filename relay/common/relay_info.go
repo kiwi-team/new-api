@@ -310,6 +310,9 @@ type RelayInfo struct {
 	WsRequestMessages []string
 	// WsResponseMessages collects non-binary upstream→client WebSocket messages for logging.
 	WsResponseMessages []string
+	WorldID            string
+	WorldMaxSeconds    int
+	WorldProviderUsage any
 	LiveStart          *LiveSessionStart
 	LiveUsageSeconds   *float64
 	LiveUsageSource    string

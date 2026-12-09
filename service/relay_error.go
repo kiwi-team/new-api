@@ -159,7 +159,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 
 	recordRelayErrorLog(c, channelError.ChannelId, err, relayInfo, upstreamRequestId)
 	if notifySlowError {
-		notifySlowChannelError(c, channelError, err, attemptUseTimeMs)
+		notifySlowChannelError(c, channelError, err, relayInfo, attemptUseTimeMs)
 	}
 }
 
@@ -256,7 +256,7 @@ func notifyPotentialChannelArrears(channelError types.ChannelError, err *types.N
 	}
 }
 
-func notifySlowChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, attemptUseTimeMs int64) {
+func notifySlowChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, attemptUseTimeMs int64) {
 	webhookURL := strings.TrimSpace(common.OptionMap["slow_error_feishu_webhook_url"])
 	if webhookURL == "" {
 		return
@@ -275,11 +275,19 @@ func notifySlowChannelError(c *gin.Context, channelError types.ChannelError, err
 		return
 	}
 
-	content := fmt.Sprintf("【慢错误预警】渠道 %s（%d）耗时 %d 秒后才报错，超过阈值 %d 秒\nStatusCode：%d\nRequestId：%s\n错误信息：%s",
+	modelName := relayInfo.GetOriginModelName()
+	if modelName == "" {
+		modelName = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	if modelName == "" {
+		modelName = "未知"
+	}
+	content := fmt.Sprintf("【慢错误预警】渠道 %s（%d）耗时 %d 秒后才报错，超过阈值 %d 秒\n模型：%s\nStatusCode：%d\nRequestId：%s\n错误信息：%s",
 		channelError.ChannelName,
 		channelError.ChannelId,
 		attemptUseTimeMs/1000,
 		thresholdSeconds,
+		modelName,
 		err.StatusCode,
 		c.GetString(common.RequestIdKey),
 		err.MaskSensitiveErrorWithStatusCode(),

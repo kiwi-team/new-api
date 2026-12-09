@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -253,7 +254,7 @@ func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {
 		assert.Empty(t, notifications, "the per-channel cooldown must suppress duplicate alerts")
 	})
 
-	t.Run("slow final error includes duration threshold and request id", func(t *testing.T) {
+	t.Run("slow final error includes model duration threshold and request id", func(t *testing.T) {
 		slowErrorAlertLimiter = channelAlertLimiter{lastSent: make(map[int]time.Time)}
 		common.AutomaticDisableChannelEnabled = false
 		common.OptionMap["slow_error_feishu_webhook_url"] = server.URL
@@ -263,11 +264,13 @@ func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {
 		channelError := types.ChannelError{ChannelId: 35, ChannelName: "nu-open-guan"}
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Set(common.RequestIdKey, "request-slow-35")
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "context-model")
+		relayInfo := &relaycommon.RelayInfo{OriginModelName: "requested-model"}
 
 		ProcessChannelError(c, channelError, apiErr, nil, "", 3000, false)
 		ProcessChannelError(c, channelError, apiErr, nil, "", 1999, true)
 		assert.Empty(t, notifications, "non-final and below-threshold errors must not send slow alerts")
-		ProcessChannelError(c, channelError, apiErr, nil, "", 3000, true)
+		ProcessChannelError(c, channelError, apiErr, relayInfo, "", 3000, true)
 
 		var notification kitdto.FeishuNotify
 		select {
@@ -277,9 +280,21 @@ func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {
 			t.Fatal("slow channel error notification was not delivered")
 		}
 		assert.Contains(t, notification.Content.Text, "生产环境\n【慢错误预警】渠道 nu-open-guan（35）耗时 3 秒后才报错，超过阈值 2 秒")
+		assert.Contains(t, notification.Content.Text, "模型：requested-model\n")
 		assert.Contains(t, notification.Content.Text, "StatusCode：502")
 		assert.Contains(t, notification.Content.Text, "RequestId：request-slow-35")
 		assert.NotContains(t, notification.Content.Text, "slow-secret")
+
+		// A missing relay info still reports the model from the request context.
+		channelError.ChannelId = 36
+		ProcessChannelError(c, channelError, apiErr, nil, "", 3000, true)
+		select {
+		case payload := <-notifications:
+			require.NoError(t, common.Unmarshal(payload, &notification))
+		case <-time.After(5 * time.Second):
+			t.Fatal("slow channel error notification was not delivered")
+		}
+		assert.Contains(t, notification.Content.Text, "模型：context-model\n")
 	})
 }
 

@@ -1,0 +1,17 @@
+// Genie 4's streamed-session subset of reactor_wire.v1, wire release 1.20261118.21.
+// Field numbers follow https://github.com/reactor-team/reactor-runtime/tree/1.20261118.21/proto/reactor_wire/v1
+syntax = "proto3";
+package newapi.reactorwire;
+option go_package = "github.com/QuantumNous/new-api/pkg/reactorwire";
+import "google/protobuf/struct.proto";
+import "google/protobuf/empty.proto";
+
+enum Kind { UNSPECIFIED = 0; REQUEST = 1; RESPONSE = 2; NOTIFICATION = 3; }
+message FileRef { string upload_id = 1; string name = 2; string mime_type = 3; int64 size = 4; }
+message Command { string type = 1; google.protobuf.Struct data = 2; map<string, FileRef> uploads = 3; }
+message DataRequest { string request_id = 1; Kind kind = 2; Command command = 10; }
+message ModelMessage { string type = 1; google.protobuf.Struct data = 2; }
+message Error { string code = 1; }
+message DataResponse { string request_id = 1; Kind kind = 2; ModelMessage message = 10; Error error = 40; }
+message ResumeTrack { string name = 1; }
+message Control { string request_id = 1; Kind kind = 2; google.protobuf.Empty ping = 10; FileRef file_uploaded = 12; ResumeTrack resume_track = 17; }

@@ -2,9 +2,70 @@ package helper
 
 import (
 	"io"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 )
+
+// ClientResponseRecorder observes writes after relay protocol conversion and
+// response rewriting. Headers and flushes still go to the original writer.
+type ClientResponseRecorder struct {
+	gin.ResponseWriter
+	// FinishReply drains any output held by the current attempt's reply checks.
+	FinishReply func()
+	mu          sync.Mutex
+	body        strings.Builder
+}
+
+// RecordChatStreamResponse installs the recorder below the reply writers. A
+// handler invoked inside an already instrumented request shares its recorder.
+func RecordChatStreamResponse(c *gin.Context, info *relaycommon.RelayInfo) (*ClientResponseRecorder, func()) {
+	if info.RelayFormat != types.RelayFormatOpenAI || info.RelayMode != relayconstant.RelayModeChatCompletions || !info.ClientIsStream || os.Getenv("SAVE_REQUEST_RESPONSE") != "true" {
+		return nil, func() {}
+	}
+	if r, ok := common.GetContextKeyType[*ClientResponseRecorder](c, constant.ContextKeyClientResponseForLog); ok {
+		return r, func() {}
+	}
+	r := &ClientResponseRecorder{ResponseWriter: c.Writer}
+	c.Writer = r
+	common.SetContextKey(c, constant.ContextKeyClientResponseForLog, r)
+	return r, func() {
+		c.Writer = r.ResponseWriter
+		common.SetContextKey(c, constant.ContextKeyClientResponseForLog, nil)
+	}
+}
+
+func (r *ClientResponseRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.ResponseWriter.Write(p)
+	r.body.Write(p[:n])
+	return n, err
+}
+
+func (r *ClientResponseRecorder) WriteString(s string) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.ResponseWriter.WriteString(s)
+	r.body.WriteString(s[:n])
+	return n, err
+}
+
+func (r *ClientResponseRecorder) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.body.String()
+}
+
+func (r *ClientResponseRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // recorderChunkSize is the fixed allocation unit used by the chunk pool.
 // 32 KiB matches typical SSE chunk batches and keeps individual pool entries

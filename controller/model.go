@@ -112,6 +112,10 @@ func init() {
 	}
 	channelId2Models = make(map[int][]string)
 	for i := 1; i <= constant.ChannelTypeDummy; i++ {
+		if i == constant.ChannelTypeReactor {
+			channelId2Models[i] = []string{"genie-4"}
+			continue
+		}
 		if i == constant.ChannelTypeHappyOyster {
 			channelId2Models[i] = []string{constant.HappyOysterAdventure, constant.HappyOysterDirecting}
 			continue

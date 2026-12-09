@@ -139,6 +139,7 @@
   "PasskeyLogin: userHandle parse error for credential, length: %d": "PasskeyLogin: 凭证的 userHandle 无法解析为用户 ID，长度: %d",
   "Please set SESSION_SECRET to a random string.": "请将 SESSION_SECRET 设置为随机字符串。",
   "REDIS_CONN_STRING not set, Redis is not enabled": "未设置 REDIS_CONN_STRING，Redis 未启用",
+  "Reactor upload destination check failed for host %q": "Reactor 参考图上传目标校验失败，主机名为 %q",
   "Redis connected to %s": "Redis 已连接到 %s",
   "Redis database: %d": "Redis 数据库: %d",
   "Redis is enabled": "Redis 已启用",

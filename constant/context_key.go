@@ -91,6 +91,8 @@ const (
 	ContextKeyAudioUrl       ContextKey = "audio_url"
 	ContextKeyTTSCount       ContextKey = "tts_word_count"
 	ContextKeySdkResponseStr ContextKey = "sdk_response_str"
+	// ContextKeyClientResponseForLog holds the recorder of the client-facing response body.
+	ContextKeyClientResponseForLog ContextKey = "client_response_for_log"
 	// ContextKeyTaskResponseStr carries the submission response to the consume
 	// log independently of task.data retention and plugin result conversion.
 	ContextKeyTaskResponseStr ContextKey = "task_response_str"

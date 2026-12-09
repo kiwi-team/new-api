@@ -52,6 +52,13 @@ export interface ChannelTypeConfig {
  * Configuration for each channel type
  */
 export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
+  83: {
+    id: 83,
+    name: CHANNEL_TYPES[83],
+    icon: '',
+    defaultBaseUrl: 'https://api.reactor.inc',
+    supportedModels: ['genie-4'],
+  },
   [CHANNEL_TYPE_HAPPY_OYSTER]: {
     id: CHANNEL_TYPE_HAPPY_OYSTER,
     name: CHANNEL_TYPES[CHANNEL_TYPE_HAPPY_OYSTER],

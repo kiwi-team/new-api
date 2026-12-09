@@ -18,6 +18,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestWorldTicketBrowserPreflight(t *testing.T) {
+	const page = "http://127.0.0.1:8080"
+	t.Setenv("WORLD_ALLOWED_ORIGINS", page)
+	engine := gin.New()
+	SetRelayRouter(engine)
+	for _, origin := range []string{page, "https://other.example"} {
+		req := httptest.NewRequest(http.MethodOptions, "http://127.0.0.1:3000/v1/worlds/tickets?model=genie-4", nil)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		req.Header.Set("Access-Control-Request-Headers", "authorization")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if origin == page {
+			require.Equal(t, http.StatusNoContent, rec.Code)
+			assert.Equal(t, page, rec.Header().Get("Access-Control-Allow-Origin"))
+			assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "Authorization")
+		} else {
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+		}
+	}
+}
+
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)
 

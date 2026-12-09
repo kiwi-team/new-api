@@ -154,7 +154,7 @@ func validateTaskDurationBounds(req TaskSubmitReq) *dto.TaskError {
 	// duration=-1 是「由模型自选时长」的约定值，Seedance 2.0 与 Wan 3.0 系列支持。
 	// 它不会直接进入计费：adaptor 会按该系列的时长上限预扣，任务完成后再按
 	// 上游返回的实际时长等比重算，因此这里放行，但仍然只放行 -1 这一个负值。
-	if seconds == -1 && (IsSeedance2Model(req.Model) || IsWan3VideoModel(req.Model)) {
+	if seconds == -1 && (IsSeedance2Model(req.Model) || IsWan3VideoModel(req.Model) || IsHappyWanModel(req.Model)) {
 		return nil
 	}
 	if seconds < 0 || seconds > MaxTaskDurationSeconds {
@@ -214,6 +214,9 @@ func ValidateMultipartDirect(c *gin.Context, info *RelayInfo) *dto.TaskError {
 	if err := common.UnmarshalBodyReusable(c, &req); err != nil {
 		return createTaskError(err, "invalid_json", http.StatusBadRequest, true)
 	}
+	if info.ChannelMeta != nil && info.ChannelType == constant.ChannelTypeAli && IsHappyWanModel(info.UpstreamModelName) && req.Model != "" {
+		req.Model = info.UpstreamModelName
+	}
 
 	prompt = req.Prompt
 	model = req.Model
@@ -245,7 +248,7 @@ func ValidateMultipartDirect(c *gin.Context, info *RelayInfo) *dto.TaskError {
 		hasInputReference = true
 	}
 
-	if taskErr := validatePrompt(prompt); taskErr != nil {
+	if taskErr := validatePrompt(prompt); taskErr != nil && !(info.ChannelMeta != nil && info.ChannelType == constant.ChannelTypeAli && IsHappyWanModel(req.Model)) {
 		return taskErr
 	}
 
@@ -255,6 +258,9 @@ func ValidateMultipartDirect(c *gin.Context, info *RelayInfo) *dto.TaskError {
 
 	action := constant.TaskActionTextToVideo
 	if hasInputReference {
+		action = constant.TaskActionImageToVideo
+	}
+	if IsHappyWanModel(req.Model) && explicitRefs {
 		action = constant.TaskActionImageToVideo
 	}
 	if strings.HasPrefix(model, "sora-2") {

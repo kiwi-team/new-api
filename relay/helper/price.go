@@ -112,6 +112,9 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 			!HasPriceOrRatioEntry(info.GetBillingModelName()) {
 			info.BillingModelName = "gpt-6-luna-decisions"
 		}
+		if info.RelayFormat == types.RelayFormatWorld && !HasPriceOrRatioEntry(info.GetBillingModelName()) {
+			info.BillingModelName = "genie-4"
+		}
 	}
 	billingModelName := info.GetBillingModelName()
 	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
@@ -122,9 +125,8 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
 	}
-
-	if info.RelayFormat == types.RelayFormatOpenAILive {
-		return hosttypes.PriceData{}, fmt.Errorf("Live model %s requires a session duration billing expression", billingModelName)
+	if info.RelayFormat.UsesSessionSeconds() {
+		return hosttypes.PriceData{}, fmt.Errorf("model %s requires a session duration billing expression", billingModelName)
 	}
 	// 优先检查阶梯价格（tiered price takes priority over ModelPrice and ModelRatio）
 	tieredPriceTiers, useTiered := ratio_setting.GetTieredPrice(info.OriginModelName)
@@ -450,7 +452,7 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 	usedVars := billingexpr.UsedVarsByHash(exprStr, exprHash)
 	imageRequest, isImage := info.Request.(*dto.ImageRequest)
 	seedreamUsage := isImage && (info.OriginModelName == relaycommon.Seedream55Model || info.ChannelMeta != nil && info.UpstreamModelName == relaycommon.Seedream55Model) && usedVars["u"]
-	live := info.RelayFormat == types.RelayFormatOpenAILive
+	live := info.RelayFormat.UsesSessionSeconds()
 	if usedVars["u"] && !seedreamUsage && !live {
 		return hosttypes.PriceData{}, errors.New(i18n.T(c, i18n.MsgRelayTaskUsagePriceUnsupported, map[string]any{"Model": billingModelName}))
 	}
@@ -501,7 +503,14 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 		if !billing_setting.TaskExprCompatible(exprStr, schema) {
 			return hosttypes.PriceData{}, fmt.Errorf("Live model %s requires a billing expression compatible with session seconds", billingModelName)
 		}
-		requestInput.Usage = map[string]any{"seconds": relaycommon.LiveReserveInterval.Seconds()}
+		seconds := relaycommon.LiveReserveInterval.Seconds()
+		if info.RelayFormat == types.RelayFormatWorld {
+			if info.WorldMaxSeconds < 1 || info.WorldMaxSeconds > 120 {
+				return hosttypes.PriceData{}, errors.New("invalid world duration")
+			}
+			seconds = float64(info.WorldMaxSeconds)
+		}
+		requestInput.Usage = map[string]any{"seconds": seconds}
 		usageBilling = true
 	}
 	if seedreamUsage {

@@ -19,6 +19,12 @@ const (
 	RelayFormatTypeSafe                              = "typesafe"
 	RelayFormatOpenAIDecisions                       = "openai_decisions"
 
+	RelayFormatWorld = "world"
+
 	RelayFormatTask    = "task"
 	RelayFormatMjProxy = "mj_proxy"
 )
+
+func (f RelayFormat) UsesSessionSeconds() bool {
+	return f == RelayFormatOpenAILive || f == RelayFormatWorld
+}

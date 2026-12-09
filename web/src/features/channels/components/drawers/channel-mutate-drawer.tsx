@@ -337,6 +337,7 @@ const SENSITIVE_FORM_FIELDS = [
   'aws_api_type',
   'azure_responses_version',
   'force_format',
+  'world_max_seconds',
   'thinking_to_content',
   'proxy',
   'http_protocol',
@@ -4429,6 +4430,32 @@ export function ChannelMutateDrawer({
                   )}
                 />
               </>
+            )}
+
+            {(currentType === 24 || currentType === 83) && (
+              <FormField
+                control={form.control}
+                name='world_max_seconds'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Genie 4 maximum duration (seconds)')}</FormLabel>
+                    <FormControl>
+                      <Input
+                        {...field}
+                        type='number'
+                        min={1}
+                        max={120}
+                        disabled={sensitiveLocked}
+                        value={field.value ?? ''}
+                        onChange={(e) => field.onChange(
+                          e.target.value === '' ? undefined : Number(e.target.value)
+                        )}
+                      />
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
             )}
 
             {/* VolcEngine (type 45) */}

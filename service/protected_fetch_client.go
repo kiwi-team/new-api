@@ -18,10 +18,25 @@ type ssrfResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
+// FetchURLValidationError identifies a destination rejected before the HTTP request.
+type FetchURLValidationError struct{ error }
+
+func (e *FetchURLValidationError) Unwrap() error { return e.error }
+
+type fetchProtectionSource func() (*common.SSRFProtection, bool, error)
+
+func (source fetchProtectionSource) validateURL(ctx context.Context, target *url.URL, resolver ssrfResolver) error {
+	protection, enabled, err := source()
+	if err != nil || !enabled {
+		return err
+	}
+	return protection.ValidateURLWithLookup(ctx, target.String(), resolver.LookupIPAddr)
+}
+
 type protectedFetchDialer struct {
 	resolver      ssrfResolver
 	dialContext   func(ctx context.Context, network, address string) (net.Conn, error)
-	getProtection func() (*common.SSRFProtection, bool, error)
+	getProtection fetchProtectionSource
 }
 
 type ssrfProtectedRoundTripper struct {
@@ -29,7 +44,7 @@ type ssrfProtectedRoundTripper struct {
 	tlsHandshakeTimeout   time.Duration
 	resolver              ssrfResolver
 	dialContext           func(ctx context.Context, network, address string) (net.Conn, error)
-	getProtection         func() (*common.SSRFProtection, bool, error)
+	getProtection         fetchProtectionSource
 	proxy                 func(*http.Request) (*url.URL, error)
 
 	mutex      sync.Mutex
@@ -61,11 +76,11 @@ func newProtectedFetchHTTPClient() *http.Client {
 	return newProtectedFetchHTTPClientWithDialer(nil, nil, nil)
 }
 
-func newProtectedFetchHTTPClientWithDialer(resolver ssrfResolver, dialContext func(ctx context.Context, network, address string) (net.Conn, error), getProtection func() (*common.SSRFProtection, bool, error)) *http.Client {
+func newProtectedFetchHTTPClientWithDialer(resolver ssrfResolver, dialContext func(ctx context.Context, network, address string) (net.Conn, error), getProtection fetchProtectionSource) *http.Client {
 	return newProtectedFetchHTTPClientWithProxy(resolver, dialContext, getProtection, http.ProxyFromEnvironment)
 }
 
-func newProtectedFetchHTTPClientWithProxy(resolver ssrfResolver, dialContext func(ctx context.Context, network, address string) (net.Conn, error), getProtection func() (*common.SSRFProtection, bool, error), proxy func(*http.Request) (*url.URL, error)) *http.Client {
+func newProtectedFetchHTTPClientWithProxy(resolver ssrfResolver, dialContext func(ctx context.Context, network, address string) (net.Conn, error), getProtection fetchProtectionSource, proxy func(*http.Request) (*url.URL, error)) *http.Client {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
@@ -103,8 +118,8 @@ func (t *ssrfProtectedRoundTripper) RoundTrip(req *http.Request) (*http.Response
 	if req == nil || req.URL == nil {
 		return nil, fmt.Errorf("invalid request")
 	}
-	if err := ValidateSSRFProtectedFetchURL(req.URL.String()); err != nil {
-		return nil, err
+	if err := t.getProtection.validateURL(req.Context(), req.URL, t.resolver); err != nil {
+		return nil, &FetchURLValidationError{err}
 	}
 
 	proxyURL, err := t.proxy(req)

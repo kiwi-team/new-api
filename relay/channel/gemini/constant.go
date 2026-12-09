@@ -33,6 +33,7 @@ var ModelList = []string{
 	"veo-3.1-generate-preview", "veo-3.1-fast-generate-preview",
 	// other models
 	"aqa",
+	"genie-4",
 }
 
 var SafetySettingList = []string{

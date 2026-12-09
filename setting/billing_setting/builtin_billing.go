@@ -16,6 +16,8 @@ const deepSeekFlashExpr = deepSeekPeak + ` ? tier("peak", p * 0.3 + cr * 0.006 +
 // Built-in token prices use actual USD per million tokens. Keep new model
 // defaults here instead of splitting them across the legacy ratio tables.
 var builtinBillingExpr = map[string]string{
+	"happywan":       `u("resolution") == "480P" ? tier("480P", u("seconds") * 0.04411764705882353) : u("resolution") == "720P" ? tier("720P", u("seconds") * 0.08823529411764706) : tier("1080P", u("seconds") * 0.17647058823529413)`,
+	"happywan-prime": `u("resolution") == "480P" ? tier("480P", u("input_seconds") * 0.03970588235294118 + u("output_seconds") * 0.0661764705882353) : u("resolution") == "720P" ? tier("720P", u("input_seconds") * 0.07941176470588236 + u("output_seconds") * 0.1323529411764706) : tier("1080P", u("input_seconds") * 0.15882352941176472 + u("output_seconds") * 0.2647058823529412)`,
 	// HeyGen Avatar 6 self-serve USD per generated second, by inference resolution.
 	// https://platform.heygen.com/pricing (2026-11-27).
 	"heygen-avatar-6":       `u("resolution") == "2k" ? tier("2k", u("seconds") * 0.145) : tier("1080p", u("seconds") * 0.10)`,
@@ -64,6 +66,8 @@ var builtinBillingExpr = map[string]string{
 	"qwen3.8-omni-flash-realtime":   `tier("beijing", p * 0.212 + ai * 0.848 + c * 0.636 + ao * 1.696)`,
 	"qwen-audio-3.1-realtime-plus":  `tier("beijing", p * 0.688 + ai * 5.501 + c * 5.501 + ao * 20.628)`,
 	"qwen-audio-3.1-realtime-flash": `tier("beijing", p * 0.212 + ai * 0.848 + c * 0.636 + ao * 1.696)`,
+	// Genie 4 interactive world generation, USD per second. https://aistudio.google.com/docs/genie
+	"genie-4": `tier("world", u("seconds") * 0.10)`,
 	// Primary WebSocket sessions are active voice time at USD 0.05/minute.
 	// https://developers.openai.com/api/docs/models/gpt-live-1
 	"gpt-live-1": `tier("live", u("seconds") * 0.05 / 60)`,
@@ -138,6 +142,17 @@ var builtinBillingExpr = map[string]string{
 // GetBuiltinTaskUsageSchema describes native task meters for the existing
 // pricing editor and expression validation. It does not select a task protocol.
 func GetBuiltinTaskUsageSchema(modelName string) map[string]jsplugin.UsageFieldSchema {
+	if relaycommon.IsHappyWanModel(modelName) {
+		return map[string]jsplugin.UsageFieldSchema{
+			"seconds":        {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Video generation unit price", "zh": "视频生成单价"}},
+			"input_seconds":  {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Input video unit price", "zh": "输入视频单价"}},
+			"output_seconds": {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Output video unit price", "zh": "输出视频单价"}},
+			"resolution":     {Enum: []string{"480P", "720P", "1080P"}, Description: jsplugin.LocalizedText{"en": "Output video resolution", "zh": "输出视频分辨率"}},
+		}
+	}
+	if modelName == "genie-4" {
+		return map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "World generation unit price", "zh": "世界生成单价"}}}
+	}
 	if modelName == "gpt-live-1" {
 		return map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Live session unit price", "zh": "实时语音会话单价"}}}
 	}

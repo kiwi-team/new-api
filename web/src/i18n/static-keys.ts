@@ -364,6 +364,7 @@ export const STATIC_I18N_KEYS = [
   'Connect to self-hosted models served by SGLang',
   'TypeSafe',
   'Connect to TypeSafe System One decision models',
+  'Reactor',
   'HappyOyster',
   'Create and explore interactive worlds with HappyOyster',
   'HappyOyster workspace API host, without the OpenAPI path',

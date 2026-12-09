@@ -115,6 +115,7 @@ func main() {
 	service.StartAlerting()
 	quotaCtx, stopQuotaWorkers := context.WithCancel(context.Background())
 	quotaWorkersDone := model.StartQuotaDataWorkers(quotaCtx)
+	go relay.RecoverWorldSessions(quotaCtx)
 	wsmanager.StartSubscriber(quotaCtx)
 	websocketChecksDone := wsmanager.StartChannelReconciler(quotaCtx, model.GetInactiveChannelIDs)
 	defer func() { stopQuotaWorkers(); <-quotaWorkersDone; <-websocketChecksDone }()
@@ -316,6 +317,9 @@ func main() {
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	if err := controller.DrainWorldSockets(ctx); err != nil {
+		common.SysError(common.LogText("world sockets did not finish before shutdown timeout"))
+	}
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 	}

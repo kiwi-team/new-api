@@ -161,6 +161,10 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if filter.RequestPath == "" {
 			return true
 		}
+		worldPath := filter.RequestPath == "/v1/worlds/realtime"
+		if (worldPath && ch.Type != constant.ChannelTypeGemini && ch.Type != constant.ChannelTypeReactor) || (!worldPath && ch.Type == constant.ChannelTypeReactor) {
+			return false
+		}
 		if !ch.MatchPath(filter.RequestPath) {
 			return false
 		}

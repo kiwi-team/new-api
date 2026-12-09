@@ -215,6 +215,7 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 						{name: "chat passthrough with URL", remote: true, passthrough: true},
 						{name: "chat error with URL", remote: true, failed: true},
 						{name: "chat logging disabled", disabled: true},
+						{name: "chat SSE logging disabled", stream: true, disabled: true},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
 							t.Setenv("SAVE_REQUEST_RESPONSE", fmt.Sprint(!tc.disabled))
@@ -257,6 +258,12 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 								const response = `{"candidates":[{"content":{"role":"model","parts":[{"text":"file received"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"totalTokenCount":14}}`
 								if tc.stream {
 									w.Header().Set("Content-Type", "text/event-stream")
+									if !tc.native {
+										const call = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"report_position","id":"call_1","args":{"side":"right"}},"thoughtSignature":"opaque-signature"}]}}],"usageMetadata":{"promptTokenCount":1205,"candidatesTokenCount":16,"thoughtsTokenCount":26,"totalTokenCount":1247}}`
+										const stop = `{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1205,"candidatesTokenCount":22,"thoughtsTokenCount":26,"totalTokenCount":1253}}`
+										_, _ = io.WriteString(w, "data: "+call+"\n\ndata: "+stop+"\n\n")
+										return
+									}
 									_, _ = io.WriteString(w, "data: "+response+"\n\n")
 								} else {
 									w.Header().Set("Content-Type", "application/json")
@@ -264,7 +271,8 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 								}
 							}))
 							t.Cleanup(upstream.Close)
-							c, _ := gin.CreateTestContext(httptest.NewRecorder())
+							client := httptest.NewRecorder()
+							c, _ := gin.CreateTestContext(client)
 							c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 							c.Request.Header.Set("Content-Type", "application/json")
 							t.Cleanup(func() { common.CleanupBodyStorage(c) })
@@ -311,12 +319,30 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 								require.Nil(t, apiErr)
 								var stored model.Log
 								require.NoError(t, logDB.Where("request_id = ?", requestID).Take(&stored).Error)
+								if tc.stream && !tc.native {
+									body := client.Body.String()
+									assert.Contains(t, body, `"role":"assistant"`)
+									assert.Contains(t, body, `"thought_signature":"opaque-signature"`)
+									assert.Contains(t, body, `"finish_reason":"tool_calls"`)
+									frames := strings.Split(strings.TrimSuffix(body, "\n\n"), "\n\n")
+									require.Len(t, frames, 6)
+									assert.Equal(t, "data: [DONE]", frames[5])
+									finalUsage := strings.TrimPrefix(frames[4], "data: ")
+									assert.Equal(t, "[]", gjson.Get(finalUsage, "choices").Raw)
+									assert.Equal(t, int64(1253), gjson.Get(finalUsage, "usage.total_tokens").Int())
+									assert.True(t, strings.HasSuffix(body, "\n\n"))
+									if !tc.disabled {
+										assert.Equal(t, body, stored.Response)
+									}
+								}
 								if tc.disabled {
 									assert.Empty(t, stored.Request)
 									assert.Empty(t, stored.Response)
 								} else {
 									assert.Equal(t, body, stored.Request)
-									assert.Contains(t, stored.Response, "file received")
+									if !tc.stream || tc.native {
+										assert.Contains(t, stored.Response, "file received")
+									}
 								}
 							}
 							wire := <-captured

@@ -35,6 +35,7 @@ const BRAND_AND_LITERAL_KEYS = new Set([
   'AIGC2D',
   'Alipay',
   'Anthropic',
+  'Reactor',
   'API URL',
   'API2GPT',
   'AccessKey / SecretAccessKey',

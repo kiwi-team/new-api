@@ -470,6 +470,13 @@ type RecordConsumeLogParams struct {
 }
 
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
+	response := strings.TrimSpace(params.Response)
+	if clientResponse, ok := common.GetContextKeyType[fmt.Stringer](c, constant.ContextKeyClientResponseForLog); ok {
+		// Preserve SSE framing. SDK channels can supply a fallback when no HTTP bytes were written.
+		if body := clientResponse.String(); body != "" {
+			params.Response, response = body, body
+		}
+	}
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
 	if c != nil && c.Request != nil {
 		if timing := common.TimingSnapshot(c.Request.Context(), "consume_log"); timing != nil {
@@ -560,7 +567,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		Ip:                c.ClientIP(),
 		Other:             otherStr,
 		Request:           sanitizeLogBody(params.Request),
-		Response:          sanitizeLogBody(params.Response),
+		Response:          sanitizeForPGText(response),
 		ClientUserId:      params.ClientUserId,
 		ClientScenairo:    params.ClientScenairo,
 		SessionId:         params.SessionId,

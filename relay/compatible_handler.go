@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -59,14 +60,37 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
 	}
+	saveRequestResponse := preview == nil && os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	var recorder *helper.ClientResponseRecorder
+	if saveRequestResponse {
+		var restore func()
+		recorder, restore = helper.RecordChatStreamResponse(c, info)
+		defer restore()
+	}
+	var finishModelReply func()
 	if preview == nil && info.ReplyIDFormat != "" {
-		restoreWriter := normalizeModelReply(c, info.ReplyIDFormat)
-		defer restoreWriter()
+		finishModelReply = sync.OnceFunc(normalizeModelReply(c, info.ReplyIDFormat))
+		defer finishModelReply()
 	}
 
-	saveRequestResponse := preview == nil && os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
-	requestStr := ""
-	responseStr := ""
+	var requestStr, responseStr string
+	consume := func(usage *dto.Usage, responseBody string) {
+		if recorder != nil {
+			// Flush writers from the handler outwards before the log reads the body.
+			if finishModelReply != nil {
+				finishModelReply()
+			}
+			if recorder.FinishReply != nil {
+				recorder.FinishReply()
+			}
+		}
+		hasAudio := usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
+		if hasAudio && (ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)) {
+			service.PostAudioConsumeQuota(c, info, usage, nil, requestStr, responseBody)
+		} else {
+			service.PostTextConsumeQuota(c, info, usage, nil, requestStr, responseBody)
+		}
+	}
 	if saveRequestResponse {
 		if info.BufferStreamResponse {
 			requestStr, err = bufferedClientRequestLog(c)
@@ -126,16 +150,7 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 			return newApiErr
 		}
 
-		var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
-		var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-		if containAudioTokens && containsAudioRatios {
-			service.PostAudioConsumeQuota(c, info, usage, nil, requestStr, info.BufferedResponseJSON)
-		} else {
-			//extraContent := []string{}
-			//postConsumeQuota(c, info, usage, extraContent, "", "")
-			service.PostTextConsumeQuota(c, info, usage, nil, requestStr, info.BufferedResponseJSON)
-		}
+		consume(usage, info.BufferedResponseJSON)
 		return nil
 	}
 
@@ -293,7 +308,7 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 
 	// 创建流式响应记录器（如果需要记录响应）
 	var streamRecorder *helper.StreamResponseRecorder
-	if saveRequestResponse && httpResp != nil && !info.BufferStreamResponse {
+	if saveRequestResponse && recorder == nil && httpResp != nil && !info.BufferStreamResponse {
 		// 使用流式记录器包装原始响应体，不影响实时传输
 		streamRecorder = helper.NewStreamResponseRecorder(httpResp.Body)
 		httpResp.Body = streamRecorder
@@ -314,33 +329,18 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 		return newApiErr
 	}
 	// 在流式传输完成后，从记录器中获取完整的响应数据
-	if saveRequestResponse && streamRecorder != nil {
+	if streamRecorder != nil {
 		responseStr = streamRecorder.GetRecordedString()
 	}
 	// 对于 SDK 渠道（如 AWS），从 context 获取响应字符串
-	if saveRequestResponse && responseStr == "" {
+	if saveRequestResponse && (recorder == nil || httpResp == nil) && responseStr == "" {
 		if sdkRespStr, exists := c.Get(string(constant.ContextKeySdkResponseStr)); exists {
 			responseStr = sdkRespStr.(string)
 		}
 	}
 
-	//if strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
-	//	service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "", requestStr, responseStr)
-	//} else {
-	//	postConsumeQuota(c, info, usage.(*dto.Usage), "", requestStr, responseStr)
-	//var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-	//var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-	if containAudioTokens && containsAudioRatios {
-		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), nil, requestStr, responseStr)
-	} else {
-		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil, requestStr, responseStr)
-	}
+	consume(usage.(*dto.Usage), responseStr)
 	return nil
-
 }
 
 func transParmas(textRequest *dto.GeneralOpenAIRequest, info *relaycommon.RelayInfo) error {

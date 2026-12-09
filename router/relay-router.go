@@ -14,6 +14,8 @@ import (
 
 func SetRelayRouter(router *gin.Engine) {
 	router.Use(middleware.RequestErrorLog())
+	// Browser ticket requests use Authorization, which a wildcard CORS header cannot grant.
+	router.OPTIONS("/v1/worlds/tickets", controller.WorldTicketPreflight)
 	router.Use(middleware.CORS())
 	router.Use(middleware.AlertLifecycle())
 	router.Use(middleware.DecompressRequestMiddleware())
@@ -73,6 +75,8 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router := router.Group("/v1")
 	relayV1Router.Use(middleware.RouteTag("relay"))
 	relayV1Router.Use(middleware.SystemPerformanceCheck())
+	relayV1Router.GET("/worlds/realtime", middleware.CriticalRateLimit(), controller.RedeemWorldTicket, middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), controller.WorldWebSocket)
+	relayV1Router.POST("/worlds/tickets", middleware.CriticalRateLimit(), middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), controller.IssueWorldTicket)
 	relayV1Router.Use(middleware.TokenAuth(), middleware.AlertAuthenticatedRequest())
 	{
 		// Responses WebSocket route. Channel selection happens after the first

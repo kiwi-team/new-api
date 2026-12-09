@@ -64,3 +64,11 @@ service/openaicompat/chat_responses_live_local_test.go
 go.work
 go.work.sum
 quota-data-spool/
+
+/world-journal/
+
+.codex
+.codex-home
+.ruff_cache
+py/
+debug/

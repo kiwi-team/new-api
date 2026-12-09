@@ -117,6 +117,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeMiniMaxVideo,
 		constant.ChannelTypeTaskPlugin,
 		constant.ChannelTypeHappyOyster,
+		constant.ChannelTypeReactor,
 	}
 	// A task plugin channel whose plugin has relay routes tests like an
 	// Advanced Custom channel.
@@ -147,6 +148,9 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	endpointType = normalizeChannelTestEndpoint(channel, endpointType)
+	if endpointType == string(constant.EndpointTypeWorld) || (channel.Type == constant.ChannelTypeGemini && testModel == "genie-4") {
+		return testResult{localErr: errors.New("Genie 4 requires a world WebSocket session")}
+	}
 
 	requestPath := "/v1/chat/completions"
 

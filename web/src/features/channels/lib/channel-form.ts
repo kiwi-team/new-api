@@ -267,6 +267,7 @@ export const channelFormSchema = z
       .array(z.string().trim().min(1))
       .optional(),
     force_format: z.boolean().optional(),
+    world_max_seconds: z.number().int().min(1).max(120).optional(),
     thinking_to_content: z.boolean().optional(),
     proxy: z
       .string()
@@ -588,6 +589,7 @@ export function transformChannelToFormDefaults(
 ): ChannelFormValues {
   // Parse channel extra settings from setting field
   let extraSettings = {
+    world_max_seconds: undefined as number | undefined,
     google_request_privacy:
       undefined as ChannelFormValues['google_request_privacy'],
     task_plugin_key: '',
@@ -638,6 +640,7 @@ export function transformChannelToFormDefaults(
             }
           : (privacy ?? undefined)
       extraSettings = {
+        world_max_seconds: parsed.world_max_seconds ?? undefined,
         google_request_privacy: privacyDefaults,
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
@@ -820,6 +823,9 @@ function linesFromList(value: unknown): string {
 
 export function buildSettingJSON(formData: ChannelFormValues): string {
   const settingObj: Record<string, unknown> = {
+    world_max_seconds: [24, 83].includes(formData.type)
+      ? formData.world_max_seconds
+      : undefined,
     google_request_privacy: formData.google_request_privacy,
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN

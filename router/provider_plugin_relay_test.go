@@ -2374,6 +2374,7 @@ export function egress(ctx, req) {
 // masked text, the request is billed from the upstream usage, a stop ends a
 // stream and its upstream request, and the logs show what the checks did.
 func TestReplyChecksThroughTheRelay(t *testing.T) {
+	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
 	harness := newRelayHarness(t)
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-reply-relay", name: "Reply", version: "1.0.0", author: {name: "Test"}};
 export function reply(ctx, res) {
@@ -2436,6 +2437,7 @@ export function reply(ctx, res) {
 	harness.upstream.respond = respondWith(http.StatusOK, "text/event-stream", stream)
 	streamed := harness.post(t, "/v1/chat/completions", streamBody)
 	require.Equal(t, http.StatusOK, streamed.status, streamed.body)
+	assert.Equal(t, streamed.body, streamed.log.Response)
 	assert.Equal(t, "Write to *** today, and that is the whole message.", streamText(streamed.body))
 	assert.NotContains(t, streamed.body, "example.com")
 	assert.Contains(t, streamed.body, "data: [DONE]")

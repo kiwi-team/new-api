@@ -8,6 +8,9 @@ import (
 
 // GetEndpointTypesByChannelType returns the endpoint protocols supported by a channel.
 func GetEndpointTypesByChannelType(channelType int, modelName string) []constant.EndpointType {
+	if channelType == constant.ChannelTypeReactor || channelType == constant.ChannelTypeGemini && (modelName == "genie-4" || modelName == "genie-4-google") {
+		return []constant.EndpointType{constant.EndpointTypeWorld}
+	}
 	if modelName == "qwen-audio-3.1-asr-flash" && (channelType == constant.ChannelTypeAli || channelType == constant.ChannelTypeAliDashScope) {
 		return []constant.EndpointType{constant.EndpointTypeAudioTranscription}
 	}

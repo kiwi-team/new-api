@@ -66,6 +66,13 @@ func getReferenceCapability(channelType int, model string) *referenceCapability 
 	switch channelType {
 	case constant.ChannelTypeAli:
 		switch {
+		case IsHappyWanModel(m):
+			return &referenceCapability{
+				name:          "HappyWan",
+				roles:         capRoles(RefRoleFirstFrame, RefRoleLastFrame, RefRoleReferenceImage, RefRoleReferenceVideo, RefRoleReferenceAudio),
+				maxFirstFrame: 1, maxLastFrame: 1, maxRefImage: 50, maxRefVideo: 10, maxRefAudio: 10,
+				exclusiveScenes: true, allowLastFrameAlone: true,
+			}
 		case IsWan3VideoModel(m):
 			return &referenceCapability{
 				name: "wan3.0 video",
@@ -231,6 +238,14 @@ func isSeedance2Model(model string) bool {
 // IsSeedance2Model 导出版本，供 doubao adaptor 复用。
 func IsSeedance2Model(model string) bool {
 	return isSeedance2Model(model)
+}
+
+func IsHappyWanModel(model string) bool {
+	switch strings.ToLower(strings.TrimSpace(model)) {
+	case "happywan", "happywan-prime", "happywan-prime-us":
+		return true
+	}
+	return false
 }
 
 // IsWan3VideoModel reports whether model is a Wan 3.0 All-in-One video model.

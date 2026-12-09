@@ -80,6 +80,7 @@ const (
 	ChannelTypeSGLang           = 80
 	ChannelTypeTypeSafe         = 81
 	ChannelTypeHappyOyster      = 82
+	ChannelTypeReactor          = 83
 	ChannelTypeDummy            // this one is only for count, do not add any channel after this
 
 )
@@ -171,6 +172,7 @@ var ChannelBaseURLs = []string{
 	"",                                     // 80 SGLang
 	"https://api.typesafe.ai",              // 81 TypeSafe
 	"",                                     // 82 HappyOyster (workspace-specific host)
+	"https://api.reactor.inc",              // 83
 }
 
 func GetChannelBaseURL(channelType int) string {
@@ -257,6 +259,7 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeSGLang:         "SGLang",
 	ChannelTypeTypeSafe:       "TypeSafe",
 	ChannelTypeHappyOyster:    "HappyOyster",
+	ChannelTypeReactor:        "Reactor",
 }
 
 func GetChannelTypeName(channelType int) string {

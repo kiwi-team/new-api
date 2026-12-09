@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -209,6 +210,9 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
+	clientResponse, restoreWriter := helper.RecordChatStreamResponse(c, relayInfo)
+	defer restoreWriter()
+
 	defer func() {
 		recovered := recover()
 		resultErr := newAPIError
@@ -341,6 +345,12 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
 		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
+		if clientResponse != nil {
+			// Reply checks can hold the last events until the attempt finishes.
+			// Drain them before the handler snapshots the body for settlement.
+			finishReply = sync.OnceFunc(finishReply)
+			clientResponse.FinishReply = finishReply
+		}
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime, types.RelayFormatOpenAILive:
 			newAPIError = relay.WssHelper(c, relayInfo)

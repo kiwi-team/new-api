@@ -118,6 +118,7 @@ export const CHANNEL_TYPES = {
   80: 'SGLang',
   81: 'TypeSafe',
   82: 'HappyOyster',
+  83: 'Reactor',
 } as const
 
 export type ChannelProviderPresentation = {
@@ -218,6 +219,7 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
   79: { descriptionKey: 'Connect to self-hosted models served by vLLM' },
   80: { descriptionKey: 'Connect to self-hosted models served by SGLang' },
   81: { descriptionKey: 'Connect to TypeSafe System One decision models' },
+  83: { descriptionKey: 'Reactor' },
   82: {
     descriptionKey: 'Create and explore interactive worlds with HappyOyster',
   },
@@ -230,7 +232,7 @@ const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   1, 14, 33, 65, 24, 43, 3, 41, 48, 76, 74, 42, 34, 20, 4, 40, 27, 25, 17, 60,
   26, 15, 46, 23, 18, 45, 31, 35, 49, 19, 47, 37, 38, 39, 8, 68, 75, 22, 44, 51,
   52, 2, 5, 36, 50, 53, 55, 56, 57, 58, 77, 61, 67, 62, 63, 64, 66, 69, 70, 71,
-  72, 73, 54, 59, 78, 79, 80, 81, 82,
+  72, 73, 54, 59, 78, 79, 80, 81, 82, 83,
 ]
 
 export const CHANNEL_TYPE_OPTIONS: { value: number; label: string }[] = (() => {

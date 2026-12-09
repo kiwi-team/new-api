@@ -155,6 +155,8 @@ Inside `relaykit/`, use `kitutil.*` from `relaykit/relayconvert/kitutil/json.go`
 
 **Relay and provider behavior:**
 
+- Genie 4 production upstreams (Google and Reactor) must run entirely in the Go gateway. Keep authentication, signaling, media conversion, controls, and recovery independent of any browser or sidecar. `examples/genie4/` is a debugging and functional verification client.
+
 - When implementing a new channel, confirm whether the provider supports `StreamOptions`; if supported, add the channel to `streamSupportedChannels`.
 - Preserve request/response logging for provider SDK paths. When `SAVE_REQUEST_RESPONSE=true`, an SDK adaptor that does not return an `*http.Response` for the shared `StreamResponseRecorder` MUST put its captured response in `constant.ContextKeySdkResponseStr` so the consume log writes `logs.response`. In particular, the legacy AWS Bedrock AK/SK implementation in `relay/channel/aws/` must retain this behavior for non-streaming Claude `InvokeModel`, streaming response chunks, and Nova responses; request conversion such as OpenAI Compatible → Claude Messages must not result in a populated `logs.request` with an empty `logs.response`. Keep `TestAwsHandlerStoresSdkResponseForConsumeLog` and the SDK response assertion in `TestAwsStreamHandlerUsesFinalUpstreamUsage` passing when updating or merging provider code.
 - For request structs parsed from client JSON and re-marshaled to upstream providers, optional scalar fields MUST use pointer types with `omitempty` (for example, `*int`, `*uint`, `*float64`, `*bool`).

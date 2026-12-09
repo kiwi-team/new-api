@@ -15,6 +15,12 @@ import (
 
 // Prefer the wire spelling of header names when a capture listener is available.
 func snapshotLogHeaders(c *gin.Context) {
+	if c.Request.URL.Path == "/v1/worlds/realtime" || c.Request.URL.Path == "/v1/worlds/tickets" {
+		// Consume the captured HTTP header block on keep-alive connections.
+		// Both the original subprotocol and the redeemed Authorization are credentials.
+		ExtractRawHeaders(c.Request)
+		return
+	}
 	headers := make(map[string]string)
 	if pairs, _ := ExtractRawHeaders(c.Request); pairs != nil {
 		for _, p := range pairs {

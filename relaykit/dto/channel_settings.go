@@ -14,6 +14,7 @@ import (
 )
 
 type ChannelSettings struct {
+	WorldMaxSeconds        *int                            `json:"world_max_seconds,omitempty"`
 	ModelBehaviors         map[string]ChannelModelBehavior `json:"model_behaviors,omitempty"`
 	GoogleRequestPrivacy   *GoogleRequestPrivacySettings   `json:"google_request_privacy,omitempty"`
 	ForceFormat            bool                            `json:"force_format,omitempty"`
