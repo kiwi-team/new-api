@@ -72,3 +72,4 @@ quota-data-spool/
 .ruff_cache
 py/
 debug/
+gitignore-doc/
