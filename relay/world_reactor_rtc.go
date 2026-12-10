@@ -318,7 +318,8 @@ func (r *reactorWorld) readMedia(pc *webrtc.PeerConnection, t *webrtc.TrackRemot
 }
 
 func (r *reactorWorld) videoFrame(w, h, yStride, uvStride int, y, u, v []byte) {
-	if w != 1280 || h != 720 || !r.live.Load() {
+	width, height := worldVideoSize(r.coordinator.model)
+	if w != width || h != height || !r.live.Load() {
 		return
 	}
 	img := &image.YCbCr{Y: y, Cb: u, Cr: v, YStride: yStride, CStride: uvStride, SubsampleRatio: image.YCbCrSubsampleRatio420, Rect: image.Rect(0, 0, w, h)}

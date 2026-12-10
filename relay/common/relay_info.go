@@ -1282,6 +1282,7 @@ type TaskSubmitReq struct {
 	GenerateAudio  *bool           `json:"generate_audio,omitempty"`
 	LastFrameURI   string          `json:"last_frame_uri,omitempty"`
 	Metadata       map[string]any  `json:"metadata,omitempty"`
+	durationSet    bool
 }
 
 func (t *TaskSubmitReq) GetPrompt() string {
@@ -1337,8 +1338,13 @@ func (t *TaskSubmitReq) HasReferenceMaterial() bool {
 		RefRoleBaseVideo, RefRoleReferenceAudio, RefRoleElement)
 }
 
+// HasDuration distinguishes an explicit zero from an omitted duration.
+func (t *TaskSubmitReq) HasDuration() bool {
+	return t.Seconds != "" || t.Duration != 0 || t.durationSet
+}
+
 // GetSeconds 返回归一化后的时长（秒）。
-// 返回 -1 表示由模型自行决定时长（Seedance 2.0）；返回 0 表示未指定。
+// 返回 -1 表示由模型自行决定时长；未指定时返回 0。
 func (t *TaskSubmitReq) GetSeconds() int {
 	if t.Seconds != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(t.Seconds)); err == nil {
@@ -1363,6 +1369,7 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 	}
 
 	if len(aux.Duration) > 0 {
+		t.durationSet = string(aux.Duration) != "null"
 		var durationInt int
 		if err := common.Unmarshal(aux.Duration, &durationInt); err == nil {
 			t.Duration = durationInt

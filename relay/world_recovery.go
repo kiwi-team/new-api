@@ -95,6 +95,9 @@ func recoverWorld(parent context.Context, path string) error {
 	c.Set(common.UpstreamRequestIdKey, j.ProviderID)
 	info := relaycommon.GenRelayInfoWs(c, nil)
 	info.InitChannelMeta(c)
+	if j.UpstreamModel != "" {
+		info.UpstreamModelName = j.UpstreamModel
+	}
 	info.RelayFormat = types.RelayFormatWorld
 	info.IsStream = true
 	info.ClientIsStream = true
@@ -115,6 +118,9 @@ func recoverWorld(parent context.Context, path string) error {
 			return err
 		}
 		info.ChannelType = channel.Type
+		if j.UpstreamModel == "" && channel.Type == constant.ChannelTypeReactor {
+			info.UpstreamModelName = constant.ReactorGenieModel
+		}
 		info.ChannelBaseUrl = channel.GetBaseURL()
 		if info.ChannelBaseUrl == "" {
 			info.ChannelBaseUrl = constant.GetChannelBaseURL(channel.Type)

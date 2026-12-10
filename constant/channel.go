@@ -1,6 +1,12 @@
 package constant
 
 const (
+	ABotWorldHaloModel = "abot-world-halo"
+	ReactorHaloModel   = "reactor/" + ABotWorldHaloModel
+	ReactorGenieModel  = "reactor/genie-4"
+)
+
+const (
 	ChannelTypeUnknown          = 0
 	ChannelTypeOpenAI           = 1
 	ChannelTypeMidjourney       = 2

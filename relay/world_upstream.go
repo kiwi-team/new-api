@@ -33,6 +33,8 @@ type worldUpstream struct {
 	pending []worldProviderEvent
 }
 type worldProviderEvent struct {
+	Chunk       map[string]any
+	EventID     string
 	ReadyAt     time.Time `json:"-"`
 	Type        string    `json:"type"`
 	ID          string    `json:"id,omitempty"`
@@ -185,8 +187,8 @@ func (s *worldUpstream) start(ctx context.Context, info *relaycommon.RelayInfo, 
 		return false, err
 	}
 	setup := map[string]any{"event_type": "world_setup"}
-	if world.Prompt != "" {
-		setup["world_prompt"] = map[string]string{"text": world.Prompt}
+	if world.Prompt != nil && *world.Prompt != "" {
+		setup["world_prompt"] = map[string]string{"text": *world.Prompt}
 	}
 	if world.ReferenceImage != nil {
 		setup["reference_image"] = world.ReferenceImage
@@ -201,7 +203,7 @@ func (s *worldUpstream) control(cmd dto.WorldCommand) error {
 	case "world.stop":
 		return WriteWorldEvent(s.conn, map[string]string{"event_type": "interaction.complete"})
 	case "world.instruct":
-		return WriteWorldEvent(s.conn, map[string]any{"event_type": "input", "content": []map[string]string{{"type": "text", "text": cmd.Text}}})
+		return WriteWorldEvent(s.conn, map[string]any{"event_type": "input", "content": []map[string]string{{"type": "text", "text": *cmd.Text}}})
 	default:
 		var events []map[string]string
 		appendKey := func(key, action string) {

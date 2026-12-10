@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -113,7 +114,12 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 			info.BillingModelName = "gpt-6-luna-decisions"
 		}
 		if info.RelayFormat == types.RelayFormatWorld && !HasPriceOrRatioEntry(info.GetBillingModelName()) {
-			info.BillingModelName = "genie-4"
+			switch info.UpstreamModelName {
+			case constant.ReactorHaloModel:
+				info.BillingModelName = constant.ABotWorldHaloModel
+			case constant.ReactorGenieModel, "genie-4":
+				info.BillingModelName = "genie-4"
+			}
 		}
 	}
 	billingModelName := info.GetBillingModelName()

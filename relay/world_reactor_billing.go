@@ -21,7 +21,7 @@ type reactorSessionMeter struct {
 
 var reactorUSD = regexp.MustCompile(`^[0-9]{1,9}(\.[0-9]{1,9})?$`)
 
-func (r *reactorCoordinator) genieRate(ctx context.Context) (string, error) {
+func (r *reactorCoordinator) sessionRate(ctx context.Context) (string, error) {
 	var catalog struct {
 		Models []struct {
 			Name string
@@ -37,14 +37,14 @@ func (r *reactorCoordinator) genieRate(ctx context.Context) (string, error) {
 	}
 	for _, model := range catalog.Models {
 		rate := model.Rate
-		if model.Name == "reactor/genie-4" && rate.Currency == "USD" && rate.Denomination == "second" && reactorUSD.MatchString(rate.USD) {
+		if model.Name == r.model && rate.Currency == "USD" && rate.Denomination == "second" && reactorUSD.MatchString(rate.USD) {
 			price, err := decimal.NewFromString(rate.USD)
 			if err == nil && price.IsPositive() {
 				return price.String(), nil
 			}
 		}
 	}
-	return "", errors.New("Genie-4 USD session price unavailable")
+	return "", errors.New("Reactor USD session price unavailable")
 }
 
 // Query closure with the original account credential. Minting another session

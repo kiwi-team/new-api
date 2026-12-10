@@ -67,7 +67,8 @@ var builtinBillingExpr = map[string]string{
 	"qwen-audio-3.1-realtime-plus":  `tier("beijing", p * 0.688 + ai * 5.501 + c * 5.501 + ao * 20.628)`,
 	"qwen-audio-3.1-realtime-flash": `tier("beijing", p * 0.212 + ai * 0.848 + c * 0.636 + ao * 1.696)`,
 	// Genie 4 interactive world generation, USD per second. https://aistudio.google.com/docs/genie
-	"genie-4": `tier("world", u("seconds") * 0.10)`,
+	constant.ABotWorldHaloModel: `tier("world", u("seconds") * 0.005)`,
+	"genie-4":                   `tier("world", u("seconds") * 0.10)`,
 	// Primary WebSocket sessions are active voice time at USD 0.05/minute.
 	// https://developers.openai.com/api/docs/models/gpt-live-1
 	"gpt-live-1": `tier("live", u("seconds") * 0.05 / 60)`,
@@ -150,7 +151,7 @@ func GetBuiltinTaskUsageSchema(modelName string) map[string]jsplugin.UsageFieldS
 			"resolution":     {Enum: []string{"480P", "720P", "1080P"}, Description: jsplugin.LocalizedText{"en": "Output video resolution", "zh": "输出视频分辨率"}},
 		}
 	}
-	if modelName == "genie-4" {
+	if modelName == "genie-4" || modelName == constant.ABotWorldHaloModel {
 		return map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "World generation unit price", "zh": "世界生成单价"}}}
 	}
 	if modelName == "gpt-live-1" {

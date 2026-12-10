@@ -106,6 +106,7 @@ func init() {
 	for _, name := range []string{constant.HappyOysterAdventure, constant.HappyOysterDirecting} {
 		openAIModels = append(openAIModels, dto.OpenAIModels{Id: name, Object: "model", Created: 1626777600, OwnedBy: "HappyOyster"})
 	}
+	openAIModels = append(openAIModels, dto.OpenAIModels{Id: constant.ABotWorldHaloModel, Object: "model", Created: 1626777600, OwnedBy: "Reactor"})
 	openAIModelsMap = make(map[string]dto.OpenAIModels)
 	for _, aiModel := range openAIModels {
 		openAIModelsMap[aiModel.Id] = aiModel
@@ -113,7 +114,7 @@ func init() {
 	channelId2Models = make(map[int][]string)
 	for i := 1; i <= constant.ChannelTypeDummy; i++ {
 		if i == constant.ChannelTypeReactor {
-			channelId2Models[i] = []string{"genie-4"}
+			channelId2Models[i] = []string{"genie-4", constant.ABotWorldHaloModel}
 			continue
 		}
 		if i == constant.ChannelTypeHappyOyster {

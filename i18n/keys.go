@@ -454,6 +454,10 @@ const (
 
 // Genie 4 WebSocket protocol errors.
 const (
+	MsgHaloImageBudget       = "world.halo_image_budget"
+	MsgHaloInputs            = "world.halo_inputs"
+	MsgHaloSettings          = "world.halo_settings"
+	MsgHaloImageSize         = "world.halo_image_size"
 	MsgWorldPrompt           = "world.prompt"
 	MsgWorldDuration         = "world.duration"
 	MsgWorldImageType        = "world.image_type"

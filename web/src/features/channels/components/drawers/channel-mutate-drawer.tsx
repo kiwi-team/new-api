@@ -4438,7 +4438,7 @@ export function ChannelMutateDrawer({
                 name='world_max_seconds'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{t('Genie 4 maximum duration (seconds)')}</FormLabel>
+                    <FormLabel>{t('World session maximum duration (seconds)')}</FormLabel>
                     <FormControl>
                       <Input
                         {...field}

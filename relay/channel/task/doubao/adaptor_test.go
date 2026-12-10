@@ -1,10 +1,16 @@
 package doubao
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,6 +131,57 @@ func TestConvertToRequestPayloadModelChosenDuration(t *testing.T) {
 	r, err = a.convertToRequestPayload(&legacy)
 	require.NoError(t, err)
 	assert.Nil(t, r.Duration)
+}
+
+func TestSeedanceVideoDuration(t *testing.T) {
+	const seedance25 = "doubao-seedance-2-5-260628"
+	const seedance20 = "doubao-seedance-2-0-260128"
+	for _, tc := range []struct {
+		name, model, fields string
+		wantSeconds         int
+		wantError           bool
+	}{
+		{name: "30 second text to video", model: seedance25, fields: `,"seconds":"30","aspect_ratio":"1:1","resolution":"1080p","metadata":{"watermark":true}`, wantSeconds: 30},
+		{name: "minimum", model: seedance25, fields: `,"duration":4`, wantSeconds: 4},
+		{name: "below minimum", model: seedance25, fields: `,"seconds":"3"`, wantError: true},
+		{name: "above maximum", model: seedance25, fields: `,"seconds":"31"`, wantError: true},
+		{name: "explicit zero seconds", model: seedance25, fields: `,"seconds":"0"`, wantError: true},
+		{name: "explicit zero duration", model: seedance25, fields: `,"duration":0`, wantError: true},
+		{name: "model chosen", model: seedance25, fields: `,"duration":-1`, wantSeconds: -1},
+		{name: "omitted", model: seedance25},
+		{name: "metadata override", model: seedance25, fields: `,"seconds":"10","metadata":{"duration":"30"}`, wantSeconds: 30},
+		{name: "metadata above maximum", model: seedance25, fields: `,"seconds":"10","metadata":{"duration":31}`, wantError: true},
+		{name: "2.0 maximum", model: seedance20, fields: `,"seconds":"15"`, wantSeconds: 15},
+		{name: "2.0 above maximum", model: seedance20, fields: `,"seconds":"16"`, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":%q,"prompt":"test"%s}`, tc.model, tc.fields)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			info := &relaycommon.RelayInfo{TaskRelayInfo: &relaycommon.TaskRelayInfo{}, ChannelMeta: &relaycommon.ChannelMeta{}}
+			adaptor := &TaskAdaptor{}
+			taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+			if tc.wantError {
+				require.NotNil(t, taskErr)
+				assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+				assert.Equal(t, "invalid_duration", taskErr.Code)
+				return
+			}
+			require.Nil(t, taskErr)
+			reader, err := adaptor.BuildRequestBody(c, info)
+			require.NoError(t, err)
+			var upstream requestPayload
+			require.NoError(t, common.DecodeJson(reader, &upstream))
+			if tc.wantSeconds == 0 {
+				assert.Nil(t, upstream.Duration)
+			} else {
+				require.NotNil(t, upstream.Duration)
+				assert.Equal(t, tc.wantSeconds, int(*upstream.Duration))
+			}
+		})
+	}
 }
 
 // 统一层的 resolution / aspect_ratio / audio 需要翻译成方舟方言。

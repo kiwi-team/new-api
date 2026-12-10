@@ -57,7 +57,7 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     name: CHANNEL_TYPES[83],
     icon: '',
     defaultBaseUrl: 'https://api.reactor.inc',
-    supportedModels: ['genie-4'],
+    supportedModels: ['genie-4', 'abot-world-halo'],
   },
   [CHANNEL_TYPE_HAPPY_OYSTER]: {
     id: CHANNEL_TYPE_HAPPY_OYSTER,

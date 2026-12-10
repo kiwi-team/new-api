@@ -461,6 +461,10 @@ alert.card.coverage.unknown: "❔ Unknown"
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
 
 # Genie 4 WebSocket
+world.halo_image_budget: "the first frame and all character images together must be at most 2 MiB"
+world.halo_inputs: "Halo requires a first frame and an explicit scene prompt"
+world.halo_settings: "provide up to five character images and a seed between -1 and 2147483647"
+world.halo_image_size: "Halo images must fit within 4096 pixels per side and 9437184 pixels total per image. Character images must also fit within a 2:1 aspect ratio"
 world.prompt: "provide a prompt of up to 2000 characters or a reference image"
 world.duration: "world duration must be between 1 and 120 seconds"
 world.image_type: "reference image must be JPEG or PNG up to 2 MiB"

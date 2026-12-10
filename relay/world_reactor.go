@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/reactorwire"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -52,7 +53,7 @@ func newReactorWorld(parent context.Context, info *relaycommon.RelayInfo) (*reac
 	httpClient := *client
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ctx, cancel := context.WithCancel(parent)
-	return &reactorWorld{coordinator: reactorCoordinator{base: strings.TrimRight(base.String(), "/"), http: &httpClient}, ctx: ctx, cancel: cancel, ack: make(chan struct{}), stop: make(chan struct{}), commands: make(chan dto.WorldCommand, 16), responses: make(chan *reactorwire.DataResponse, 64), events: make(chan worldProviderEvent, 16), done: make(chan struct{}), lost: make(chan struct{})}, nil
+	return &reactorWorld{coordinator: reactorCoordinator{model: info.UpstreamModelName, base: strings.TrimRight(base.String(), "/"), http: &httpClient}, ctx: ctx, cancel: cancel, ack: make(chan struct{}), stop: make(chan struct{}), commands: make(chan dto.WorldCommand, 16), responses: make(chan *reactorwire.DataResponse, 64), events: make(chan worldProviderEvent, 16), done: make(chan struct{}), lost: make(chan struct{})}, nil
 }
 
 func (r *reactorWorld) emit(e worldProviderEvent) {
@@ -93,15 +94,12 @@ func (r *reactorWorld) sendControl(cmd dto.WorldCommand) error {
 	}
 }
 
-func (r *reactorWorld) command(name string, args map[string]any, file *reactorwire.FileRef) (string, error) {
+func (r *reactorWorld) command(name string, args map[string]any, uploads map[string]*reactorwire.FileRef) (string, error) {
 	body, err := structpb.NewStruct(args)
 	if err != nil {
 		return "", err
 	}
-	command := &reactorwire.Command{Type: name, Data: body}
-	if file != nil {
-		command.Uploads = map[string]*reactorwire.FileRef{"reference_image": file}
-	}
+	command := &reactorwire.Command{Type: name, Data: body, Uploads: uploads}
 	r.nextID++
 	id := "data_" + strconv.Itoa(r.nextID)
 	b, err := proto.Marshal(&reactorwire.DataRequest{RequestId: id, Kind: reactorwire.Kind_REQUEST, Command: command})
@@ -164,7 +162,7 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			ID string `json:"session_id"`
 		}
 		status, err = r.coordinator.request(setup, http.MethodPost, "/sessions", map[string]any{
-			"model": map[string]string{"name": "reactor/genie-4"}, "client_info": reactorClientInfo,
+			"model": map[string]string{"name": r.coordinator.model}, "client_info": reactorClientInfo,
 			"supported_transports": []map[string]string{{"protocol": "webrtc", "version": "1.0"}},
 		}, &session, "")
 		if err != nil || !validReactorID(session.ID) {
@@ -222,16 +220,20 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 				return
 			}
 		}
-		var ref *reactorwire.FileRef
+		if r.coordinator.model == constant.ReactorHaloModel {
+			r.runHalo(setup, world)
+			return
+		}
+		var uploads map[string]*reactorwire.FileRef
 		if world.ReferenceImage != nil {
-			var detail string
-			ref, detail = r.coordinator.upload(setup, world.ReferenceImage)
+			ref, detail := r.coordinator.upload(setup, world.ReferenceImage)
 			if detail != "" {
 				r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "image_upload_failed", ErrorDetail: detail})
 				return
 			}
 			// Like the Reactor SDK, send this advisory notification best effort.
 			// start_world carries the confirmed upload reference on the data channel.
+			uploads = map[string]*reactorwire.FileRef{"reference_image": ref}
 			_ = r.notify(&reactorwire.Control{FileUploaded: ref})
 		}
 		select {
@@ -240,7 +242,11 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			return
 		default:
 		}
-		startID, err = r.command("start_world", map[string]any{"prompt": world.Prompt}, ref)
+		prompt := ""
+		if world.Prompt != nil {
+			prompt = *world.Prompt
+		}
+		startID, err = r.command("start_world", map[string]any{"prompt": prompt}, uploads)
 	}
 	if err != nil {
 		return
@@ -274,7 +280,7 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			}
 		case cmd := <-commands:
 			if cmd.Type == "world.instruct" {
-				_, err = r.command("instruct", map[string]any{"text": cmd.Text}, nil)
+				_, err = r.command("instruct", map[string]any{"text": *cmd.Text}, nil)
 			} else {
 				keys := make([]any, len(cmd.Keys))
 				for i, k := range cmd.Keys {

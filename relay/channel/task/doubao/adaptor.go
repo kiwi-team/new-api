@@ -116,12 +116,8 @@ func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo) {
 	a.apiKey = info.ApiKey
 }
 
-// seedance2MaxSeconds 是 Seedance 2.0 系列的时长上限，用于校验 duration 的取值范围。
-const seedance2MaxSeconds = 15
-
 // ValidateRequestAndSetAction parses body, validates fields and sets default action.
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) (taskErr *taskdto.TaskError) {
-	// Accept only POST /v1/video/generations as "generate" action.
 	if taskErr = relaycommon.ValidateBasicTaskRequest(c, info, constant.TaskActionGenerate); taskErr != nil {
 		return taskErr
 	}
@@ -130,17 +126,37 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		return service.TaskErrorWrapper(err, "get_task_request_failed", http.StatusBadRequest)
 	}
 
-	// duration=-1 表示由模型自选时长，只有 Seedance 2.0 系列支持。
-	// 方舟按 token 计费（见 videoPriceTable），时长不参与倍率，因此这里只做能力校验，
-	// 不需要按假定时长预扣、也无需事后按实际时长重算。
-	if req.GetSeconds() == -1 && !relaycommon.IsSeedance2Model(req.Model) {
+	const seedance20MaxSeconds = 15
+	seconds := req.GetSeconds()
+	isSeedance2 := relaycommon.IsSeedance2Model(req.Model)
+	switch {
+	case strings.EqualFold(strings.TrimSpace(req.Model), "doubao-seedance-2-5-260628"):
+		const minSeconds, maxSeconds = 4, 30
+		// The upstream payload merges metadata over the top-level duration.
+		var params struct {
+			Duration *dto.IntValue `json:"duration"`
+		}
+		if req.HasDuration() {
+			params.Duration = common.GetPointer(dto.IntValue(seconds))
+		}
+		if err := req.UnmarshalMetadata(&params); err != nil {
+			return service.TaskErrorWrapperLocal(err, "invalid_duration", http.StatusBadRequest)
+		}
+		if params.Duration == nil || *params.Duration == -1 {
+			return nil
+		}
+		if *params.Duration < minSeconds || *params.Duration > maxSeconds {
+			return service.TaskErrorWrapperLocal(
+				fmt.Errorf("model %s supports durations from %d to %d seconds or -1 (model-chosen duration)", req.Model, minSeconds, maxSeconds),
+				"invalid_duration", http.StatusBadRequest)
+		}
+	case seconds == -1 && !isSeedance2:
 		return service.TaskErrorWrapperLocal(
 			fmt.Errorf("model %s does not support duration=-1 (model-chosen duration)", req.Model),
 			"invalid_duration", http.StatusBadRequest)
-	}
-	if req.GetSeconds() > seedance2MaxSeconds && relaycommon.IsSeedance2Model(req.Model) {
+	case seconds > seedance20MaxSeconds && isSeedance2:
 		return service.TaskErrorWrapperLocal(
-			fmt.Errorf("model %s supports at most %d seconds", req.Model, seedance2MaxSeconds),
+			fmt.Errorf("model %s supports at most %d seconds", req.Model, seedance20MaxSeconds),
 			"invalid_duration", http.StatusBadRequest)
 	}
 	return nil
@@ -357,7 +373,7 @@ func (a *TaskAdaptor) convertToRequestPayload(req *relaycommon.TaskSubmitReq) (*
 	}
 	isSeedance2 := relaycommon.IsSeedance2Model(req.Model)
 
-	// duration=-1 表示由模型自选时长（仅 Seedance 2.0 系列支持），需原样透传。
+	// duration=-1 表示由 Seedance 2 系列模型自选时长，需原样透传。
 	duration := req.GetSeconds()
 	if duration > 0 || (duration == -1 && isSeedance2) {
 		r.Duration = common.GetPointer(dto.IntValue(duration))

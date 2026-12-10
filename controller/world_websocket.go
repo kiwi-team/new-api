@@ -284,9 +284,6 @@ func WorldWebSocket(c *gin.Context) {
 			req.ContentLength = int64(len(body))
 			requestID := common.NewRequestId()
 			apiErr := runner(req, requestID, func(inner *gin.Context) *types.NewAPIError {
-				if err := relay.ValidateWorld(cmd.World); err != nil {
-					return types.NewErrorWithStatusCode(errors.New(i18n.T(inner, err.Error())), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-				}
 				info := relaycommon.GenRelayInfoWs(inner, ws)
 				plan := service.GetChannelRetryPlan(inner)
 				retry := service.RetryParam{Ctx: inner, TokenGroup: info.TokenGroup, ModelName: info.OriginModelName, RequestPath: req.URL.Path, Retry: common.GetPointer(0), ChannelIds: plan.ChannelIds}

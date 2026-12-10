@@ -24,6 +24,7 @@ import (
 // The channel key authorizes token issuance and reconciliation on the configured
 // Reactor origin. Signaling uses a scoped JWT. Presigned uploads carry neither credential.
 type reactorCoordinator struct {
+	model   string
 	base    string
 	http    *http.Client
 	jwt     string
@@ -105,7 +106,7 @@ func (r *reactorCoordinator) request(ctx context.Context, method, path string, b
 }
 
 func (r *reactorCoordinator) authorize(ctx context.Context, key, existing string, seconds int) (int, error) {
-	resources := map[string]any{"models": map[string]any{"match": []string{"reactor/genie-4"}}}
+	resources := map[string]any{"models": map[string]any{"match": []string{r.model}}}
 	scope := map[string]any{"type": "session", "resources": resources}
 	if existing == "" {
 		scope["constraints"] = map[string]int{"max_sessions": 1, "max_session_duration_seconds": seconds + relaycommon.ReactorSessionGraceSeconds}

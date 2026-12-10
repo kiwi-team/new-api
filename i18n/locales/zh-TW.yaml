@@ -462,6 +462,10 @@ alert.card.coverage.unknown: "❔ 狀態未知"
 channel.notify_scheduled_subject: "渠道「{{.Name}}」(#{{.Id}}) 外掛通知"
 
 # Genie 4 WebSocket
+world.halo_image_budget: "首幀與所有角色圖合計最多 2 MiB"
+world.halo_inputs: "Halo 需要首幀圖片和明確指定的場景描述"
+world.halo_settings: "角色圖最多五張，種子範圍為 -1 至 2147483647"
+world.halo_image_size: "Halo 圖片單邊最多 4096 像素，每張最多 9437184 像素，角色圖長邊不能超過短邊的兩倍"
 world.prompt: "請提供不超過 2000 字的提示詞或參考圖"
 world.duration: "世界時長須為 1 至 120 秒"
 world.image_type: "參考圖須為 JPEG 或 PNG，最大 2 MiB"

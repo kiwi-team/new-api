@@ -67,14 +67,20 @@ func TestGenieWorldSocket(t *testing.T) {
 	journal := t.TempDir()
 	t.Setenv("WORLD_JOURNAL_DIR", journal)
 	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
-	for _, provider := range []string{"reactor", "google"} {
+	for _, provider := range []string{"reactor", "google", "halo"} {
 		t.Run(provider, func(t *testing.T) {
-			const name = "genie-4"
+			name := "genie-4"
+			if provider == "halo" {
+				name = "halo-test-alias"
+				require.NoError(t, model.DB.Model(token).Update("model_limits", name).Error)
+			}
 			require.NoError(t, model.DB.First(user, user.Id).Error)
 			require.NoError(t, model.DB.First(token, token.Id).Error)
 			expectedSpend := 100000
 			if provider == "reactor" {
 				expectedSpend = 800195 + 306250 + 225000 + 4
+			} else if provider == "halo" {
+				expectedSpend = 40010 + 15313 + 11250 + 5000
 			}
 			startWallet, startToken := user.Quota, token.RemainQuota
 			defer func() {
@@ -83,7 +89,7 @@ func TestGenieWorldSocket(t *testing.T) {
 				require.NoError(t, model.DB.First(token, token.Id).Error)
 				assert.Equal(t, startToken-expectedSpend, token.RemainQuota)
 			}()
-			reactor := provider == "reactor"
+			reactor := provider != "google"
 			accepted := make(chan *websocket.Conn, 1)
 			var reject atomic.Bool
 			up := websocket.Upgrader{}
@@ -111,6 +117,9 @@ func TestGenieWorldSocket(t *testing.T) {
 				}
 			}))
 			rtc := newWorldRTCFixture(t)
+			if provider == "halo" {
+				rtc.model = constant.ReactorHaloModel
+			}
 			chType := constant.ChannelTypeGemini
 			if reactor {
 				fetch := system_setting.GetFetchSetting()
@@ -123,12 +132,33 @@ func TestGenieWorldSocket(t *testing.T) {
 			fake.Start()
 			defer fake.Close()
 			ch := model.Channel{Name: "world-test", Type: chType, Status: common.ChannelStatusEnabled, Group: "default", Models: name, Key: "test-world-key", BaseURL: &fake.URL}
+			if provider == "halo" {
+				ch.ModelMapping = common.GetPointer(`{"halo-test-alias":"reactor/abot-world-halo"}`)
+			}
 			require.NoError(t, model.DB.Create(&ch).Error)
 			defer model.DB.Delete(&ch)
 			ability := model.Ability{ChannelId: ch.Id, Model: name, Group: "default", Enabled: true}
 			require.NoError(t, model.DB.Create(&ability).Error)
 			defer model.DB.Where("channel_id = ?", ch.Id).Delete(&model.Ability{})
-			r, _ := http.NewRequest("POST", server.URL+"/v1/worlds/tickets?model=genie-4", nil)
+			r, _ := http.NewRequest("POST", server.URL+"/v1/worlds/tickets?model="+name, nil)
+			var allocation model.ProjectAllocation
+			const haloProject = "halo-world-test-project"
+			if provider == "halo" {
+				require.NoError(t, model.DB.AutoMigrate(&model.Project{}, &model.ProjectAllocationPlan{}, &model.ProjectAllocation{}))
+				project := model.Project{ProjectName: haloProject}
+				require.NoError(t, model.DB.Create(&project).Error)
+				defer model.DB.Delete(&project)
+				plan := model.ProjectAllocationPlan{ProjectId: project.Id, PlanName: "Halo test", StartDate: "20260101", EndDate: "20991231"}
+				require.NoError(t, model.DB.Create(&plan).Error)
+				defer model.DB.Delete(&plan)
+				require.NoError(t, model.SetActivePlanId(project.Id, plan.Id))
+				allocation = model.ProjectAllocation{ProjectId: project.Id, PlanId: plan.Id, ClientUserId: "halo-world-test-uid", AllocatedQuota: 100}
+				require.NoError(t, model.DB.Create(&allocation).Error)
+				defer model.DB.Delete(&allocation)
+				r.Header.Set("Uid", allocation.ClientUserId)
+				r.Header.Set("Scenario", "halo-test")
+				r.Header.Set("X-Project", haloProject)
+			}
 			r.Header.Set("Authorization", "Bearer sk-"+token.Key)
 			resp, err := http.DefaultClient.Do(r)
 			require.NoError(t, err)
@@ -155,12 +185,27 @@ func TestGenieWorldSocket(t *testing.T) {
 				t.Helper()
 				require.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(msg)))
 			}
+			if provider == "halo" {
+				defer model.LOG_DB.Where("channel_id=? AND token_id=? AND model_name=?", ch.Id, token.Id, name).Delete(&model.Log{})
+				testHaloWorldSocket(t, rtc, client, name, journal)
+				var logs []model.Log
+				require.NoError(t, model.LOG_DB.Where("channel_id=? AND model_name=? AND type=?", ch.Id, name, model.LogTypeConsume).Find(&logs).Error)
+				require.Len(t, logs, 4)
+				for _, row := range logs {
+					assert.Equal(t, allocation.ClientUserId, row.ClientUserId)
+					assert.Equal(t, "halo-test", row.ClientScenairo)
+					assert.Equal(t, haloProject, row.ProjectName)
+					assert.Equal(t, allocation.PlanId, row.PlanId)
+					assert.Equal(t, token.Id, row.TokenId)
+				}
+				return
+			}
 			send(client, `{"type":"world.create","world":{"prompt":"hello","max_duration_seconds":-1}}`)
 			require.Equal(t, "error", read(client)["type"])
 			var ref bytes.Buffer
 			require.NoError(t, png.Encode(&ref, image.NewRGBA(image.Rect(0, 0, 16, 9))))
 			if reactor {
-				require.NoError(t, relay.WriteWorldEvent(client, dto.WorldCommand{Type: "world.create", World: &dto.WorldCreate{Prompt: "hello", ReferenceImage: &dto.WorldImage{MimeType: "image/png", Data: ref.Bytes()}, MaxDurationSeconds: common.GetPointer(5)}}))
+				require.NoError(t, relay.WriteWorldEvent(client, dto.WorldCommand{Type: "world.create", World: &dto.WorldCreate{Prompt: common.GetPointer("hello"), ReferenceImage: &dto.WorldImage{MimeType: "image/png", Data: ref.Bytes()}, MaxDurationSeconds: common.GetPointer(5)}}))
 			} else {
 				send(client, `{"type":"world.create","world":{"prompt":"hello","max_duration_seconds":5}}`)
 			}
@@ -243,17 +288,7 @@ func TestGenieWorldSocket(t *testing.T) {
 					require.NoError(t, model.DB.Where("task_id = ? AND type LIKE ?", strings.TrimPrefix(worldID, "world_"), "reactor:bill:%").Delete(&model.SystemTaskLock{}).Error)
 				})
 			}
-			recoverBill := func(worldID string) {
-				t.Helper()
-				path := filepath.Join(journal, worldID+".json")
-				older := time.Now().Add(-6 * time.Minute)
-				require.NoError(t, os.Chtimes(path, older, older))
-				ctx, cancel := context.WithCancel(context.Background())
-				done := make(chan struct{})
-				go func() { defer close(done); relay.RecoverWorldSessions(ctx) }()
-				defer func() { cancel(); <-done }()
-				require.Eventually(t, func() bool { _, err := os.Stat(path); return os.IsNotExist(err) }, 5*time.Second, 20*time.Millisecond)
-			}
+
 			if reactor {
 				cleanupClaim(id)
 				send(client, `{"type":"world.stop","world_id":"`+id+`"}`)
@@ -338,7 +373,7 @@ func TestGenieWorldSocket(t *testing.T) {
 				// Recovery must charge the price locked at creation.
 				rtc.priceChanged.Store(true)
 				rtc.closeFailures.Store(true)
-				recoverBill(failedID)
+				recoverWorldBill(t, journal, failedID)
 				rtc.priceChanged.Store(false)
 				var failedRow model.Log
 				require.NoError(t, model.LOG_DB.Where("request_id=? AND type=?", strings.TrimPrefix(failedID, "world_"), model.LogTypeConsume).First(&failedRow).Error)
@@ -369,7 +404,7 @@ func TestGenieWorldSocket(t *testing.T) {
 				}
 				cleanupClaim(lostID)
 				rtc.closeDetached.Store(true)
-				recoverBill(lostID)
+				recoverWorldBill(t, journal, lostID)
 				require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("request_id=? AND type=?", strings.TrimPrefix(failedID, "world_"), model.LogTypeConsume).Count(&pendingCount).Error)
 				assert.EqualValues(t, 1, pendingCount)
 				require.NoError(t, os.Remove(path))
@@ -499,10 +534,13 @@ func TestWorldTicketExpiryAndOrigin(t *testing.T) {
 // The fixture speaks the coordinator's HTTP contract and the model's protobuf
 // data channel over an actual DTLS/SRTP connection. No hosted GPU is involved.
 type worldRTCFixture struct {
+	model         string
+	uploadCount   int
 	t             *testing.T
 	commands      chan *reactorwire.Command
 	uploads       chan []byte
 	haveVideo     chan struct{}
+	timedVideo    chan struct{}
 	closeChecked  chan struct{}
 	closeReads    atomic.Int32
 	closeFailures atomic.Bool
@@ -516,7 +554,7 @@ type worldRTCFixture struct {
 }
 
 func newWorldRTCFixture(t *testing.T) *worldRTCFixture {
-	f := &worldRTCFixture{t: t, commands: make(chan *reactorwire.Command, 16), uploads: make(chan []byte, 4), haveVideo: make(chan struct{}), closeChecked: make(chan struct{}), sessions: map[string]*webrtc.PeerConnection{}, answers: map[string]string{}}
+	f := &worldRTCFixture{model: constant.ReactorGenieModel, t: t, commands: make(chan *reactorwire.Command, 16), uploads: make(chan []byte, 8), haveVideo: make(chan struct{}), timedVideo: make(chan struct{}), closeChecked: make(chan struct{}), sessions: map[string]*webrtc.PeerConnection{}, answers: map[string]string{}}
 	t.Cleanup(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -542,11 +580,11 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if path == "/pricing" {
 		assert.Empty(t, r.Header.Get("Authorization"))
-		rate := "0.1000"
+		rate, haloRate := "0.1000", "0.0050"
 		if f.priceChanged.Load() {
-			rate = "0.9000"
+			rate, haloRate = "0.9000", "0.0200"
 		}
-		fmt.Fprintf(w, `{"models":[{"name":"reactor/genie-4","rate":{"amount_per_sec_usd":%q,"currency_code":"USD","denomination":"second"}}]}`, rate)
+		fmt.Fprintf(w, `{"models":[{"name":"reactor/abot-world-halo","rate":{"amount_per_sec_usd":%q,"currency_code":"USD","denomination":"second"}},{"name":"reactor/genie-4","rate":{"amount_per_sec_usd":%q,"currency_code":"USD","denomination":"second"}}]}`, haloRate, rate)
 		return
 	}
 	if r.Header.Get("Authorization") == "Bearer test-world-key" {
@@ -556,7 +594,7 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		require.Equal(t, http.MethodGet, r.Method)
 		id := strings.TrimPrefix(path, "/sessions/")
-		if id == "id2" && !f.closeFailures.Load() {
+		if f.model != constant.ReactorHaloModel && id == "id2" && !f.closeFailures.Load() {
 			// The first closed response lacks created_at. It cannot be billed yet.
 			fmt.Fprintf(w, `{"session_id":%q,"closed":true,"updated_at":"2026-12-09T16:32:23.532402905Z"}`, id)
 			return
@@ -574,6 +612,9 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"id3": "2026-12-09T16:32:21.907402905Z",
 			"id4": "2026-12-09T16:32:17.407402905Z",
 			"id5": "2026-12-09T16:32:17.407472905Z",
+		}
+		if f.model == constant.ReactorHaloModel {
+			endTimes["id4"] = "2026-12-09T16:32:19.407402905Z"
 		}
 		end, ok := endTimes[id]
 		require.True(t, ok)
@@ -600,7 +641,7 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, []any{"id3"}, bound.(map[string]any)["bind"])
 			assert.NotContains(t, details, "constraints")
 		} else {
-			assert.Equal(t, []any{"reactor/genie-4"}, resources["models"].(map[string]any)["match"])
+			assert.Equal(t, []any{f.model}, resources["models"].(map[string]any)["match"])
 			assert.Equal(t, float64(1), details["constraints"].(map[string]any)["max_sessions"])
 		}
 		fmt.Fprint(w, `{"jwt":"fixture-scoped-token"}`)
@@ -613,7 +654,7 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
 		f.uploads <- b
-		if path == "/blob/id2" {
+		if path == "/blob/id2" && f.model != constant.ReactorHaloModel {
 			w.WriteHeader(400)
 		}
 		return
@@ -626,7 +667,7 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if path == "/sessions" && r.Method == "POST" {
 		var req struct{ Model struct{ Name string } }
 		require.NoError(t, common.DecodeJson(r.Body, &req))
-		assert.Equal(t, "reactor/genie-4", req.Model.Name)
+		assert.Equal(t, f.model, req.Model.Name)
 		f.count++
 		fmt.Fprintf(w, `{"session_id":"id%d"}`, f.count)
 		return
@@ -643,7 +684,7 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			delete(f.sessions, id)
 		}
 	case strings.HasSuffix(path, "/uploads"):
-		if id == "id4" {
+		if id == "id4" && f.model != constant.ReactorHaloModel {
 			http.Error(w, "fixture placement unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -652,7 +693,12 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, `{"presigned_id":"fixture-upload","presigned_url":"https://198.18.0.1/blob?signature=fixture"}`)
 			return
 		}
-		fmt.Fprintf(w, `{"presigned_id":"fixture-upload","presigned_url":"http://%s/blob/%s"}`, r.Host, id)
+		upload := "fixture-upload"
+		if f.model == constant.ReactorHaloModel {
+			f.uploadCount++
+			upload = fmt.Sprintf("image-%d", f.uploadCount)
+		}
+		fmt.Fprintf(w, `{"presigned_id":%q,"presigned_url":"http://%s/blob/%s"}`, upload, r.Host, id)
 	case strings.HasSuffix(path, "/ice_servers"):
 		fmt.Fprint(w, `{"ice_servers":[]}`)
 	case strings.HasSuffix(path, "/connections"):
@@ -708,6 +754,52 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				require.NoError(t, proto.Unmarshal(msg.Data, &req))
 				require.NotNil(t, req.Command)
 				f.commands <- req.Command
+				if f.model == constant.ReactorHaloModel {
+					reply := &reactorwire.DataResponse{RequestId: req.RequestId, Kind: reactorwire.Kind_RESPONSE}
+					if req.Command.Type == "set_prompt" && req.Command.Data.AsMap()["prompt"] == "rejected scene" {
+						reply.Error = &reactorwire.Error{Code: "prompt_too_long"}
+					}
+					raw, err := proto.Marshal(reply)
+					require.NoError(t, err)
+					require.NoError(t, dc.Send(raw))
+					var state map[string]any
+					switch req.Command.Type {
+					case "start":
+						state = map[string]any{"state": "running"}
+						if id == "id2" {
+							state = map[string]any{"state": "idle", "error": map[string]any{"code": "start_failed"}}
+						}
+					case "set_paused":
+						phase := "running"
+						if req.Command.Data.AsMap()["paused"] == true {
+							phase = "paused"
+						}
+						state = map[string]any{"state": phase}
+					}
+					if state != nil {
+						snap, err := structpb.NewStruct(state)
+						require.NoError(t, err)
+						raw, err := proto.Marshal(&reactorwire.DataResponse{Kind: reactorwire.Kind_NOTIFICATION, Message: &reactorwire.ModelMessage{Type: "state_update", Data: snap}})
+						require.NoError(t, err)
+						require.NoError(t, dc.Send(raw))
+					}
+					if req.Command.Type == "set_action" && req.Command.Data.AsMap()["name"] == "jump" {
+						chunk, err := structpb.NewStruct(map[string]any{"index": 2, "action": "jump", "scene_live": true, "scene": "snow", "internal": "private"})
+						require.NoError(t, err)
+						raw, err := proto.Marshal(&reactorwire.DataResponse{Kind: reactorwire.Kind_NOTIFICATION, Message: &reactorwire.ModelMessage{Type: "chunk_complete", Data: chunk}})
+						require.NoError(t, err)
+						require.NoError(t, dc.Send(raw))
+					}
+					if req.Command.Type == "start" {
+						switch id {
+						case "id1":
+							go f.sendMedia(video, audio, &videoResumed, &audioResumed, f.haveVideo)
+						case "id3":
+							go f.sendMedia(video, audio, &videoResumed, &audioResumed, f.timedVideo)
+						}
+					}
+					return
+				}
 				if id == "id3" && req.Command.Type == "start_world" {
 					return
 				}
@@ -734,7 +826,7 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if req.Command.Type == "start_world" {
-					go f.sendMedia(video, audio, &videoResumed, &audioResumed)
+					go f.sendMedia(video, audio, &videoResumed, &audioResumed, f.haveVideo)
 				}
 			})
 		})
@@ -755,9 +847,13 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample, videoResumed, audioResumed *atomic.Bool) {
-	im := image.NewYCbCr(image.Rect(0, 0, 1280, 720), image.YCbCrSubsampleRatio420)
-	pic := vp8.Picture{Width: 1280, Height: 720, YStride: im.YStride, UVStride: im.CStride, Y: im.Y, U: im.Cb, V: im.Cr}
+func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample, videoResumed, audioResumed *atomic.Bool, delivered <-chan struct{}) {
+	w, h := 1280, 720
+	if f.model == constant.ReactorHaloModel {
+		w, h = 832, 480
+	}
+	im := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	pic := vp8.Picture{Width: w, Height: h, YStride: im.YStride, UVStride: im.CStride, Y: im.Y, U: im.Cb, V: im.Cr}
 	var enc vp8.Encoder
 	data, err := enc.Encode(&pic, vp8.EncodeOptions{Quality: 40})
 	if !assert.NoError(f.t, err) {
@@ -772,7 +868,7 @@ func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample,
 			return
 		case <-ticker.C:
 			select {
-			case <-f.haveVideo:
+			case <-delivered:
 				if !audioResumed.Load() {
 					continue
 				}
@@ -787,4 +883,222 @@ func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample,
 			}
 		}
 	}
+}
+
+func testHaloWorldSocket(t *testing.T, rtc *worldRTCFixture, client *websocket.Conn, modelAlias, journal string) {
+	t.Helper()
+	readEvent := func(kind string) map[string]any {
+		t.Helper()
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(6*time.Second)))
+		for {
+			frame, data, err := client.ReadMessage()
+			require.NoError(t, err)
+			if frame != websocket.TextMessage {
+				continue
+			}
+			var event map[string]any
+			require.NoError(t, common.Unmarshal(data, &event))
+			if event["type"] == "world.status" && kind != "world.status" {
+				continue
+			}
+			require.Equal(t, kind, event["type"], "%v", event)
+			return event
+		}
+	}
+	var frame bytes.Buffer
+	require.NoError(t, png.Encode(&frame, image.NewRGBA(image.Rect(0, 0, 832, 480))))
+	img := dto.WorldImage{MimeType: "image/png", Data: frame.Bytes()}
+	world := dto.WorldCreate{ReferenceImage: &img, MaxDurationSeconds: common.GetPointer(10)}
+	create := dto.WorldCommand{Type: "world.create", World: &world}
+	// A mapped Halo accepts an explicitly empty scene and rejects omitted inputs
+	// and invalid character pictures before issuing an upstream session.
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+	world.Prompt = common.GetPointer("")
+	world.ReferenceImage = nil
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+	world.ReferenceImage = &img
+	world.CharacterImages = make([]dto.WorldImage, 6)
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+	world.CharacterImages = []dto.WorldImage{{MimeType: "image/png", Data: frame.Bytes()[:30]}}
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+	var elongated bytes.Buffer
+	require.NoError(t, png.Encode(&elongated, image.NewRGBA(image.Rect(0, 0, 3, 1))))
+	world.CharacterImages = []dto.WorldImage{{MimeType: "image/png", Data: elongated.Bytes()}}
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+	world.CharacterImages = []dto.WorldImage{{MimeType: "image/png", Data: make([]byte, 2<<20)}}
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+
+	world.CharacterImages = []dto.WorldImage{img, img, img, img, img}
+	world.Seed = common.GetPointer(-2)
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("error")
+	world.Seed = common.GetPointer(0)
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	created := readEvent("world.created")["world"].(map[string]any)
+	id := created["id"].(string)
+	assert.Equal(t, "0.005", created["billing"].(map[string]any)["rate_usd_per_second"])
+	cmd := rtc.next(t)
+	require.Equal(t, "set_first_frame", cmd.Type)
+	require.Equal(t, "image-1", cmd.Uploads["image"].GetUploadId())
+	refs := rtc.next(t)
+	require.Equal(t, "set_references", refs.Type)
+	items := refs.Data.AsMap()["items"].([]any)
+	require.Len(t, items, 5)
+	for i, item := range items {
+		assert.Equal(t, fmt.Sprintf("image-%d", i+2), item.(map[string]any)["upload_id"])
+	}
+	for range 6 {
+		assert.Equal(t, frame.Bytes(), <-rtc.uploads)
+	}
+	cmd = rtc.next(t)
+	require.Equal(t, "set_prompt", cmd.Type)
+	assert.Equal(t, "", cmd.Data.AsMap()["prompt"])
+	cmd = rtc.next(t)
+	require.Equal(t, "set_seed", cmd.Type)
+	assert.Equal(t, 0., cmd.Data.AsMap()["seed"])
+	require.Equal(t, "start", rtc.next(t).Type)
+	started := readEvent("world.started")
+	assert.Equal(t, map[string]any{"codec": "jpeg", "width": 832., "height": 480., "fps": 24.}, started["video"])
+	assert.Equal(t, map[string]any{"codec": "pcm_s16le", "sample_rate": 48000., "channels": 1.}, started["audio"])
+	kind, data, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Equal(t, websocket.BinaryMessage, kind)
+	require.Greater(t, len(data), 16)
+	pic, err := jpeg.Decode(bytes.NewReader(data[16:]))
+	require.NoError(t, err)
+	assert.Equal(t, image.Rect(0, 0, 832, 480), pic.Bounds())
+	close(rtc.haveVideo)
+	for {
+		_, data, err = client.ReadMessage()
+		require.NoError(t, err)
+		if len(data) > 16 && data[1] == 2 {
+			assert.Len(t, data[16:], 1920)
+			break
+		}
+	}
+	send := func(event map[string]any) {
+		t.Helper()
+		event["world_id"] = id
+		require.NoError(t, relay.WriteWorldEvent(client, event))
+	}
+	send(map[string]any{"type": "world.control", "keys": []string{"w", "a", "arrowright"}})
+	assert.Equal(t, map[string]any{"forward": 1., "right": -1.}, rtc.next(t).Data.AsMap())
+	assert.Equal(t, map[string]any{"yaw": 1., "pitch": 0.}, rtc.next(t).Data.AsMap())
+	send(map[string]any{"type": "world.control", "keys": []string{"w", "s", "arrowright"}})
+	assert.Equal(t, map[string]any{"forward": 0., "right": 0.}, rtc.next(t).Data.AsMap())
+	require.NoError(t, relay.WriteWorldEvent(client, dto.WorldCommand{Type: "world.control", WorldID: id, Keys: []string{}}))
+	assert.Equal(t, map[string]any{"yaw": 0., "pitch": 0.}, rtc.next(t).Data.AsMap())
+	for _, action := range []string{"jump", "none"} {
+		send(map[string]any{"type": "world.action", "name": action})
+		assert.Equal(t, action, rtc.next(t).Data.AsMap()["name"])
+		if action == "jump" {
+			chunk := readEvent("world.chunk_complete")
+			assert.Equal(t, id, chunk["world_id"])
+			assert.Equal(t, map[string]any{"index": 2., "action": "jump", "scene_live": true, "scene": "snow"}, chunk["chunk"])
+		}
+	}
+	send(map[string]any{"type": "world.instruct", "event_id": "scene-request", "text": "rejected scene"})
+	require.Equal(t, "set_prompt", rtc.next(t).Type)
+	refusal := readEvent("error")
+	assert.Equal(t, "scene-request", refusal["event_id"])
+	assert.Equal(t, "prompt_too_long", refusal["error"].(map[string]any)["code"])
+	for _, paused := range []bool{true, false, true} {
+		send(map[string]any{"type": "world.pause", "paused": paused})
+		assert.Equal(t, paused, rtc.next(t).Data.AsMap()["paused"])
+		want := "live"
+		if paused {
+			want = "paused"
+		}
+		for readEvent("world.status")["status"] != want {
+		}
+	}
+	send(map[string]any{"type": "world.stop"})
+	assert.Equal(t, "reset", rtc.next(t).Type)
+	end := readEvent("world.completed")
+	assert.Equal(t, "settled", end["settlement"])
+	assert.Equal(t, "0.080019536375", end["usage"].(map[string]any)["amount_usd"])
+	// Reuse the client connection for another independent session. Even a
+	// generation that fails asynchronously must close and settle its GPU.
+	world.CharacterImages = nil
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	readEvent("world.created")
+	failed := readEvent("world.failed")
+	assert.Equal(t, "start_failed", failed["error_code"])
+	assert.Equal(t, "settled", failed["settlement"])
+	assert.Equal(t, "0.030625", failed["usage"].(map[string]any)["amount_usd"])
+	for _, name := range []string{"set_first_frame", "set_prompt", "set_seed", "start"} {
+		require.Equal(t, name, rtc.next(t).Type)
+	}
+	world.MaxDurationSeconds = common.GetPointer(1)
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	id = readEvent("world.created")["world"].(map[string]any)["id"].(string)
+	for _, name := range []string{"set_first_frame", "set_prompt", "set_seed", "start"} {
+		require.Equal(t, name, rtc.next(t).Type)
+	}
+	readEvent("world.started")
+	close(rtc.timedVideo)
+	send(map[string]any{"type": "world.pause", "paused": true})
+	require.Equal(t, "set_paused", rtc.next(t).Type)
+	for readEvent("world.status")["status"] != "paused" {
+	}
+	expired := readEvent("world.completed")
+	require.Equal(t, "max_duration", expired["reason"])
+	require.Equal(t, "pending", expired["settlement"])
+	require.Equal(t, "reset", rtc.next(t).Type)
+	// Keep the original published rate and model alias during recovery.
+	rtc.priceChanged.Store(true)
+	rtc.closeDetached.Store(true)
+	recoverWorldBill(t, journal, id)
+	req := strings.TrimPrefix(id, "world_")
+	var recovered model.Log
+	require.NoError(t, model.LOG_DB.Where("request_id=? AND type=?", req, model.LogTypeConsume).First(&recovered).Error)
+	assert.Equal(t, 11250, recovered.Quota)
+	assert.Equal(t, modelAlias, recovered.ModelName)
+	require.NoError(t, model.DB.Where("task_id=? AND type LIKE ?", req, "reactor:bill:%").Delete(&model.SystemTaskLock{}).Error)
+	rtc.priceChanged.Store(false)
+
+	require.NoError(t, relay.WriteWorldEvent(client, create))
+	detached := readEvent("world.created")["world"].(map[string]any)["id"].(string)
+	for _, name := range []string{"set_first_frame", "set_prompt", "set_seed", "start"} {
+		require.Equal(t, name, rtc.next(t).Type)
+	}
+	require.NoError(t, relay.WriteWorldEvent(client, dto.WorldCommand{Type: "world.instruct", WorldID: detached, EventID: "early", Text: common.GetPointer("new scene")}))
+	early := readEvent("error")
+	assert.Equal(t, "early", early["event_id"])
+	assert.Equal(t, "not_ready", early["error"].(map[string]any)["code"])
+	require.NoError(t, client.Close())
+	require.Equal(t, "reset", rtc.next(t).Type)
+	req = strings.TrimPrefix(detached, "world_")
+	var detachedRow model.Log
+	require.Eventually(t, func() bool {
+		return model.LOG_DB.Where("request_id=? AND type=?", req, model.LogTypeConsume).First(&detachedRow).Error == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, 5000, detachedRow.Quota)
+	require.NoError(t, model.DB.Where("task_id=? AND type LIKE ?", req, "reactor:bill:%").Delete(&model.SystemTaskLock{}).Error)
+	for _, result := range []map[string]any{end, failed} {
+		req := strings.TrimPrefix(result["world_id"].(string), "world_")
+		var row model.Log
+		require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", req, model.LogTypeConsume).First(&row).Error)
+		assert.Equal(t, modelAlias, row.ModelName)
+		assert.Contains(t, row.Usage, "0.005")
+		require.NoError(t, model.DB.Where("task_id = ? AND type LIKE ?", req, "reactor:bill:%").Delete(&model.SystemTaskLock{}).Error)
+	}
+}
+
+func recoverWorldBill(t *testing.T, journal, worldID string) {
+	t.Helper()
+	path := filepath.Join(journal, worldID+".json")
+	older := time.Now().Add(-6 * time.Minute)
+	require.NoError(t, os.Chtimes(path, older, older))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); relay.RecoverWorldSessions(ctx) }()
+	defer func() { cancel(); <-done }()
+	require.Eventually(t, func() bool { _, err := os.Stat(path); return os.IsNotExist(err) }, 5*time.Second, 20*time.Millisecond)
 }

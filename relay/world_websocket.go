@@ -41,26 +41,77 @@ import (
 const WorldMessageLimit = 3 << 20
 
 func ValidateWorld(w *dto.WorldCreate) error {
-	if w == nil || strings.TrimSpace(w.Prompt) == "" && w.ReferenceImage == nil || utf8.RuneCountInString(w.Prompt) > 2000 {
+	return validateWorld(w, false)
+}
+
+func validateWorld(w *dto.WorldCreate, halo bool) error {
+	if halo && (w == nil || w.ReferenceImage == nil || w.Prompt == nil) {
+		return errors.New(i18n.MsgHaloInputs)
+	}
+	if w == nil {
 		return errors.New(i18n.MsgWorldPrompt)
 	}
 	if w.MaxDurationSeconds != nil && (*w.MaxDurationSeconds < 1 || *w.MaxDurationSeconds > min(120, relaycommon.MaxTaskDurationSeconds)) {
 		return errors.New(i18n.MsgWorldDuration)
 	}
-	if img := w.ReferenceImage; img != nil {
-		if len(img.Data) == 0 || len(img.Data) > 2<<20 || (img.MimeType != "image/jpeg" && img.MimeType != "image/png") {
+	if halo {
+		if len(w.CharacterImages) > 5 || w.Seed != nil && (*w.Seed < -1 || *w.Seed > math.MaxInt32) {
+			return errors.New(i18n.MsgHaloSettings)
+		}
+	} else {
+		if w.Seed != nil || w.CharacterImages != nil {
+			return errors.New(i18n.MsgWorldControl)
+		}
+		prompt := ""
+		if w.Prompt != nil {
+			prompt = *w.Prompt
+		}
+		if strings.TrimSpace(prompt) == "" && w.ReferenceImage == nil || utf8.RuneCountInString(prompt) > 2000 {
+			return errors.New(i18n.MsgWorldPrompt)
+		}
+	}
+	if w.ReferenceImage == nil {
+		return nil
+	}
+	total := len(w.ReferenceImage.Data)
+	for _, img := range w.CharacterImages {
+		total += len(img.Data)
+	}
+	if total > 2<<20 {
+		if halo {
+			return errors.New(i18n.MsgHaloImageBudget)
+		}
+		return errors.New(i18n.MsgWorldImageType)
+	}
+	images := append([]dto.WorldImage{*w.ReferenceImage}, w.CharacterImages...)
+	for i, img := range images {
+		if len(img.Data) == 0 || img.MimeType != "image/jpeg" && img.MimeType != "image/png" {
 			return errors.New(i18n.MsgWorldImageType)
 		}
 		cfg, format, err := image.DecodeConfig(bytes.NewReader(img.Data))
-		if err != nil || img.MimeType != "image/"+format || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 2304 || cfg.Width*9 != cfg.Height*16 {
+		if err != nil || img.MimeType != "image/"+format || cfg.Width <= 0 || cfg.Height <= 0 {
+			return errors.New(i18n.MsgWorldImageInvalid)
+		}
+		if halo {
+			long, short := max(cfg.Width, cfg.Height), min(cfg.Width, cfg.Height)
+			if long > 4096 || long*short > 4096*2304 || i > 0 && long > 2*short {
+				return errors.New(i18n.MsgHaloImageSize)
+			}
+		} else if cfg.Width > 4096 || cfg.Height > 2304 || cfg.Width*9 != cfg.Height*16 {
 			return errors.New(i18n.MsgWorldImageSize)
 		}
-		// Decode after dimension checks to reject corrupt/truncated images before reserving quota.
 		if _, _, err = image.Decode(bytes.NewReader(img.Data)); err != nil {
 			return errors.New(i18n.MsgWorldImageInvalid)
 		}
 	}
 	return nil
+}
+
+func worldVideoSize(model string) (int, int) {
+	if model == constant.ReactorHaloModel {
+		return 832, 480
+	}
+	return 1280, 720
 }
 
 func worldAPIError(c *gin.Context, status int, msg string) *types.NewAPIError {
@@ -71,6 +122,7 @@ type worldJournal struct {
 	WorldID               string
 	RequestID             string
 	Model                 string
+	UpstreamModel         string `json:",omitempty"`
 	ProviderID            string
 	CredentialFingerprint string
 	Status                string
@@ -170,7 +222,6 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	if err := helper.ModelMappedHelper(c, info, nil); err != nil {
 		return worldAPIError(c, 400, i18n.MsgWorldMapping)
 	}
-	world := *create.World
 	limit := 120
 	switch info.ChannelType {
 	case constant.ChannelTypeReactor:
@@ -178,7 +229,12 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		if info.ChannelSetting.Proxy != "" {
 			return worldAPIError(c, 400, i18n.MsgWorldDirectWebrtc)
 		}
-		if info.UpstreamModelName != "reactor/genie-4" && info.UpstreamModelName != "genie-4" {
+		switch info.UpstreamModelName {
+		case constant.ReactorGenieModel, "genie-4":
+			info.UpstreamModelName = constant.ReactorGenieModel
+		case constant.ReactorHaloModel, constant.ABotWorldHaloModel:
+			info.UpstreamModelName = constant.ReactorHaloModel
+		default:
 			return worldAPIError(c, 400, i18n.MsgWorldReactorModel)
 		}
 	case constant.ChannelTypeGemini:
@@ -188,6 +244,11 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	default:
 		return worldAPIError(c, 400, i18n.MsgWorldChannel)
 	}
+	halo := info.UpstreamModelName == constant.ReactorHaloModel
+	if err := validateWorld(create.World, halo); err != nil {
+		return worldAPIError(c, 400, err.Error())
+	}
+	world := *create.World
 	if v := info.ChannelSetting.WorldMaxSeconds; v != nil {
 		if *v < 1 || *v > 120 {
 			return worldAPIError(c, 400, i18n.MsgWorldChannelDuration)
@@ -241,7 +302,7 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	}
 	defer s.close()
 	j := worldJournal{
-		WorldID: id, RequestID: info.RequestId, Model: info.OriginModelName,
+		WorldID: id, RequestID: info.RequestId, Model: info.OriginModelName, UpstreamModel: info.UpstreamModelName,
 		ChannelID: info.ChannelId, KeyIndex: info.ChannelMultiKeyIndex, CredentialFingerprint: worldAccountFingerprint(info),
 		UserID: info.UserId, TokenID: info.TokenId, TokenName: c.GetString("token_name"),
 		UID: common.GetContextKeyString(c, constant.ContextKeyClientUserId), Scenario: common.GetContextKeyString(c, constant.ContextKeyClientScenairo),
@@ -251,7 +312,7 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	}
 	if !s.google {
 		priceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		rate, priceErr := s.reactor.coordinator.genieRate(priceCtx)
+		rate, priceErr := s.reactor.coordinator.sessionRate(priceCtx)
 		cancel()
 		if priceErr != nil {
 			return worldAPIError(c, http.StatusBadGateway, i18n.MsgWorldPrice)
@@ -368,6 +429,8 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	if gone {
 		stop("client_disconnected")
 	}
+	width, height := worldVideoSize(info.UpstreamModelName)
+	liveStatus := "live"
 	channels := 1
 	if s.google {
 		channels = 2
@@ -397,13 +460,17 @@ session:
 				continue
 			}
 			elapsed := min(float64(seconds), time.Since(started).Seconds())
-			if WriteWorldEvent(client, gin.H{"type": "world.status", "world_id": id, "status": "live", "elapsed_seconds": elapsed, "remaining_seconds": float64(seconds) - elapsed}) != nil {
+			if WriteWorldEvent(client, gin.H{"type": "world.status", "world_id": id, "status": liveStatus, "elapsed_seconds": elapsed, "remaining_seconds": float64(seconds) - elapsed}) != nil {
 				gone = true
 				stop("client_disconnected")
 			}
 		case cmd := <-input:
-			if cmd.WorldID != id || cmd.Type != "world.stop" && (started.IsZero() || stopping || !validWorldControl(cmd)) {
-				if !gone && WriteWorldEvent(client, gin.H{"type": "error", "event_id": cmd.EventID, "error": gin.H{"code": "invalid_request", "message": i18n.T(c, i18n.MsgWorldControl)}}) != nil {
+			if cmd.WorldID != id || cmd.Type != "world.stop" && (started.IsZero() || stopping || !validWorldControl(cmd, halo)) {
+				code := "invalid_request"
+				if halo && cmd.WorldID == id && started.IsZero() && !stopping && cmd.Type == "world.instruct" && cmd.Text != nil {
+					code = "not_ready"
+				}
+				if !gone && WriteWorldEvent(client, gin.H{"type": "error", "event_id": cmd.EventID, "error": gin.H{"code": code, "message": i18n.T(c, i18n.MsgWorldControl)}}) != nil {
 					gone = true
 					stop("client_disconnected")
 				}
@@ -439,6 +506,24 @@ session:
 						stop("journal_unavailable")
 					}
 				}
+			case "paused", "live":
+				liveStatus = e.Type
+				if !started.IsZero() && !gone && !stopping {
+					if WriteWorldEvent(client, gin.H{"type": "world.status", "world_id": id, "status": liveStatus}) != nil {
+						gone = true
+						stop("client_disconnected")
+					}
+				}
+			case "chunk_complete":
+				if !gone && !stopping && WriteWorldEvent(client, gin.H{"type": "world.chunk_complete", "world_id": id, "chunk": e.Chunk}) != nil {
+					gone = true
+					stop("client_disconnected")
+				}
+			case "control_error":
+				if !gone && WriteWorldEvent(client, gin.H{"type": "error", "world_id": id, "event_id": e.EventID, "error": gin.H{"code": e.ErrorCode, "message": i18n.T(c, i18n.MsgWorldControl) + " (" + e.ErrorCode + ")"}}) != nil {
+					gone = true
+					stop("client_disconnected")
+				}
 			case "uncertain":
 				terminal = &e
 				reason = "start_failed"
@@ -468,7 +553,7 @@ session:
 					j.Media.FirstFrameMS = started.Sub(info.StartTime).Milliseconds()
 					timer.Reset(time.Duration(seconds) * time.Second)
 					info.SetFirstResponseTime()
-					err = WriteWorldEvent(client, gin.H{"type": "world.started", "world_id": id, "video": gin.H{"codec": "jpeg", "width": 1280, "height": 720, "fps": 24}, "audio": gin.H{"codec": "pcm_s16le", "sample_rate": 48000, "channels": channels}})
+					err = WriteWorldEvent(client, gin.H{"type": "world.started", "world_id": id, "video": gin.H{"codec": "jpeg", "width": width, "height": height, "fps": 24}, "audio": gin.H{"codec": "pcm_s16le", "sample_rate": 48000, "channels": channels}})
 					if err != nil {
 						gone = true
 						stop("client_disconnected")
@@ -685,10 +770,20 @@ func (j *worldJournal) settle(c *gin.Context, info *relaycommon.RelayInfo) (floa
 	return actual, nil
 }
 
-func validWorldControl(cmd dto.WorldCommand) bool {
+func validWorldControl(cmd dto.WorldCommand, halo bool) bool {
 	switch cmd.Type {
 	case "world.instruct":
-		return strings.TrimSpace(cmd.Text) != "" && utf8.RuneCountInString(cmd.Text) <= 2000
+		return cmd.Text != nil && (halo || strings.TrimSpace(*cmd.Text) != "" && utf8.RuneCountInString(*cmd.Text) <= 2000)
+	case "world.pause":
+		return halo && cmd.Paused != nil
+	case "world.action":
+		if !halo {
+			return false
+		}
+		if cmd.Name == "custom" {
+			return cmd.Text != nil && strings.TrimSpace(*cmd.Text) != ""
+		}
+		return (cmd.Text == nil || *cmd.Text == "") && slices.Contains([]string{"none", "sprint", "jump", "crouch", "shield", "energy_projectile", "repeated_casting"}, cmd.Name)
 	case "world.control":
 		if cmd.Keys == nil || len(cmd.Keys) > 8 {
 			return false
