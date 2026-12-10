@@ -247,6 +247,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
+	if !relayInfo.WorldClosedAt.IsZero() {
+		useTimeSeconds = max(0, relayInfo.WorldClosedAt.Unix()-relayInfo.StartTime.Unix())
+	}
 	textInputTokens := billingUsage.InputTokenDetails.TextTokens
 	textOutTokens := billingUsage.OutputTokenDetails.TextTokens
 

@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 )
 
 // TieredResultWrapper wraps billingexpr.TieredResult for use at the service layer.
@@ -269,6 +270,14 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 			quota = snap.EstimatedQuotaAfterGroup
 		}
 		return true, quota, nil
+	}
+
+	if usd := relayInfo.ReactorSessionCostUSD; usd != nil {
+		// Preserve the decimal USD result through the final half-quota-unit
+		// boundary. The Reactor price snapshot always uses a group ratio of one.
+		exact := usd.Mul(decimal.NewFromFloat(snap.QuotaPerUnit))
+		tr.ActualQuotaBeforeGroup = exact.InexactFloat64()
+		tr.ActualQuotaAfterGroup, tr.Clamp = common.QuotaFromDecimalChecked(exact)
 	}
 
 	// Surface any single-request saturation from settlement onto RelayInfo so the

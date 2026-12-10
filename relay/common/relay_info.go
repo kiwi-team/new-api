@@ -24,6 +24,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/shopspring/decimal"
 )
 
 // RequestTimingContext retains only the existing request context for outbound attribution.
@@ -106,6 +107,8 @@ type LiveSessionStart struct {
 	EventID string                       `json:"event_id,omitempty"`
 	Session map[string]common.RawMessage `json:"session"`
 }
+
+const ReactorSessionGraceSeconds = 30
 
 type RelayInfo struct {
 	TokenId           int
@@ -309,13 +312,16 @@ type RelayInfo struct {
 	// WsRequestMessages collects non-binary client→upstream WebSocket messages for logging.
 	WsRequestMessages []string
 	// WsResponseMessages collects non-binary upstream→client WebSocket messages for logging.
-	WsResponseMessages []string
-	WorldID            string
-	WorldMaxSeconds    int
-	WorldProviderUsage any
-	LiveStart          *LiveSessionStart
-	LiveUsageSeconds   *float64
-	LiveUsageSource    string
+	WsResponseMessages    []string
+	WorldID               string
+	WorldMaxSeconds       int
+	ReactorRateUSD        string
+	ReactorSessionCostUSD *decimal.Decimal
+	WorldClosedAt         time.Time
+	WorldProviderUsage    any
+	LiveStart             *LiveSessionStart
+	LiveUsageSeconds      *float64
+	LiveUsageSource       string
 	// RealtimeUsageIncomplete marks sessions whose upstream usage could not be fully verified.
 	RealtimeUsageIncomplete bool
 	// RealtimeBillingUsage is a provider-normalized copy used by both reservation

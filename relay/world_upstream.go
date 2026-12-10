@@ -33,15 +33,16 @@ type worldUpstream struct {
 	pending []worldProviderEvent
 }
 type worldProviderEvent struct {
-	Type        string   `json:"type"`
-	ID          string   `json:"id,omitempty"`
-	Data        []byte   `json:"data,omitempty"`
-	Seconds     *float64 `json:"seconds,omitempty"`
-	Reason      string   `json:"reason,omitempty"`
-	ErrorCode   string   `json:"error_code,omitempty"`
-	ErrorDetail string   `json:"error_detail,omitempty"`
-	Failed      bool     `json:"failed,omitempty"`
-	Usage       any      `json:"-"`
+	ReadyAt     time.Time `json:"-"`
+	Type        string    `json:"type"`
+	ID          string    `json:"id,omitempty"`
+	Data        []byte    `json:"data,omitempty"`
+	Seconds     *float64  `json:"seconds,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	ErrorCode   string    `json:"error_code,omitempty"`
+	ErrorDetail string    `json:"error_detail,omitempty"`
+	Failed      bool      `json:"failed,omitempty"`
+	Usage       any       `json:"-"`
 }
 
 func WriteWorldEvent(ws *websocket.Conn, v any) error {

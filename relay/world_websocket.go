@@ -10,6 +10,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -34,6 +35,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/shopspring/decimal"
 )
 
 const WorldMessageLimit = 3 << 20
@@ -89,6 +91,7 @@ type worldJournal struct {
 	Funding               string
 	Started               time.Time
 	Snapshot              *billingexpr.BillingSnapshot
+	Reactor               *reactorSessionMeter `json:",omitempty"`
 	Seconds               *float64
 	ProviderUsage         any
 	CreationRejected      bool
@@ -246,6 +249,16 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		PlanID: common.GetContextKeyInt(c, constant.ContextKeyProjectPlanId), Group: info.UsingGroup,
 		MaxSeconds: seconds, Started: info.StartTime, Status: "reserving",
 	}
+	if !s.google {
+		priceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rate, priceErr := s.reactor.coordinator.genieRate(priceCtx)
+		cancel()
+		if priceErr != nil {
+			return worldAPIError(c, http.StatusBadGateway, i18n.MsgWorldPrice)
+		}
+		info.ReactorRateUSD = rate
+		j.Reactor = &reactorSessionMeter{RateUSD: rate}
+	}
 	if err = j.save(); err != nil {
 		return worldAPIError(c, 503, i18n.MsgWorldJournal)
 	}
@@ -292,7 +305,11 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		return worldAPIError(c, 502, i18n.MsgWorldStartPending)
 	}
 	c.Set(common.UpstreamRequestIdKey, s.id)
-	err = WriteWorldEvent(client, gin.H{"type": "world.created", "event_id": create.EventID, "world": gin.H{"id": id, "status": "starting"}})
+	created := gin.H{"id": id, "status": "starting"}
+	if j.Reactor != nil {
+		created["billing"] = gin.H{"rate_usd_per_second": j.Reactor.RateUSD, "session_limit_seconds": seconds + relaycommon.ReactorSessionGraceSeconds}
+	}
+	err = WriteWorldEvent(client, gin.H{"type": "world.created", "event_id": create.EventID, "world": created})
 	readerCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type result struct {
@@ -415,8 +432,19 @@ session:
 				} else if !stopping {
 					close(s.reactor.ack)
 				}
+			case "ready":
+				if j.Reactor != nil && j.Reactor.ReadyObservedAt == nil {
+					j.Reactor.ReadyObservedAt = &e.ReadyAt
+					if j.save() != nil {
+						stop("journal_unavailable")
+					}
+				}
+			case "uncertain":
+				terminal = &e
+				reason = "start_failed"
+				break session
 			case "rejected":
-				j.CreationRejected = true
+				j.CreationRejected = j.ProviderID == ""
 				zero := 0.
 				e.Type, e.Seconds, e.Failed = "ended", &zero, true
 				terminal = &e
@@ -479,7 +507,9 @@ session:
 	// Preserve the reservation on an uncertain close. Never replay a world or
 	// invent an authoritative meter from delivered media or client wall time.
 	if terminal != nil {
-		j.Seconds = terminal.Seconds
+		if j.Reactor == nil || j.CreationRejected {
+			j.Seconds = terminal.Seconds
+		}
 		j.ProviderUsage = terminal.Usage
 		if terminal.Failed && terminal.ErrorCode != "" {
 			code := terminal.ErrorCode
@@ -502,6 +532,36 @@ session:
 	if err = j.save(); err != nil {
 		return worldAPIError(c, 503, i18n.MsgWorldJournal)
 	}
+	if j.Reactor != nil && !j.CreationRejected {
+		// Stop the owned transport; the independently queried CLOSED record is
+		// authoritative even if the client went away before end_world replied.
+		s.close()
+		<-s.reactor.done
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+		checkErr := j.confirmReactorClosure(checkCtx, &s.reactor.coordinator, info.ApiKey)
+		cancel()
+		if checkErr != nil {
+			logger.LogWarn(c, fmt.Sprintf("Reactor billing pending for %s: %v", id, checkErr))
+		}
+		if checkErr != nil || !j.confirmed() {
+			if !gone {
+				event := gin.H{"type": "world.failed", "world_id": id, "reason": reason, "settlement": "pending"}
+				if terminal != nil {
+					if !terminal.Failed {
+						event["type"] = "world.completed"
+					}
+					if terminal.ErrorCode != "" {
+						event["error_code"] = terminal.ErrorCode
+					}
+					if terminal.ErrorDetail != "" {
+						event["error_detail"] = terminal.ErrorDetail
+					}
+				}
+				_ = WriteWorldEvent(client, event)
+			}
+			return nil
+		}
+	}
 	if !j.confirmed() {
 		logger.LogWarn(c, "world pending reconciliation: "+id)
 		if !gone {
@@ -516,11 +576,16 @@ session:
 	}
 	if !gone {
 		eventType := "world.completed"
-		if terminal.Failed {
+		if terminal == nil || terminal.Failed {
 			eventType = "world.failed"
 		}
-		event := gin.H{"type": eventType, "world_id": id, "reason": reason, "settlement": "settled", "usage": gin.H{"duration_seconds": actual, "estimated": false}}
-		if terminal.Failed && terminal.ErrorCode != "" {
+		usage := gin.H{"duration_seconds": actual, "estimated": false}
+		if info.ReactorSessionCostUSD != nil {
+			usage["amount_usd"] = info.ReactorSessionCostUSD.String()
+			usage["source"] = info.LiveUsageSource
+		}
+		event := gin.H{"type": eventType, "world_id": id, "reason": reason, "settlement": "settled", "usage": usage}
+		if terminal != nil && terminal.Failed && terminal.ErrorCode != "" {
 			event["error_code"] = terminal.ErrorCode
 			if terminal.ErrorDetail != "" {
 				event["error_detail"] = terminal.ErrorDetail
@@ -531,14 +596,34 @@ session:
 	return nil
 }
 
+func (j *worldJournal) billableUsage() (float64, *decimal.Decimal, bool) {
+	if j.Reactor != nil {
+		if j.CreationRejected {
+			return 0, nil, j.ProviderID == "" && j.Seconds != nil && *j.Seconds == 0
+		}
+		if !validReactorID(j.ProviderID) {
+			return 0, nil, false
+		}
+		return j.Reactor.usage()
+	}
+	if j.Seconds == nil || !(*j.Seconds >= 0 && *j.Seconds <= 130) {
+		return 0, nil, false
+	}
+	return min(*j.Seconds, float64(j.MaxSeconds)), nil, true
+}
+
 func (j *worldJournal) confirmed() bool {
-	return j.Seconds != nil && !math.IsNaN(*j.Seconds) && *j.Seconds >= 0 && *j.Seconds <= 130
+	_, _, ok := j.billableUsage()
+	return ok
 }
 
 // Persist the intent before the first monetary write. On an interrupted settle,
 // funding and token adjustments may already have committed independently.
 func (j *worldJournal) settle(c *gin.Context, info *relaycommon.RelayInfo) (float64, error) {
-	actual := min(*j.Seconds, float64(j.MaxSeconds))
+	actual, amount, confirmed := j.billableUsage()
+	if !confirmed {
+		return 0, errors.New("world billing evidence unavailable")
+	}
 	info.LiveUsageSeconds = &actual
 	info.LiveUsageSource = "provider_final"
 	info.WorldProviderUsage = j.ProviderUsage
@@ -550,6 +635,37 @@ func (j *worldJournal) settle(c *gin.Context, info *relaycommon.RelayInfo) (floa
 		info.WsResponseMessages = []string{string(resp)}
 	}
 	info.BillingRequestInput.Usage = map[string]any{"seconds": actual}
+	if amount != nil {
+		info.ReactorSessionCostUSD = amount
+		ok, _, result := service.TryTieredSettle(info, billingexpr.TokenParams{})
+		if !ok || result == nil || result.Clamp != nil {
+			return 0, errors.New("invalid Reactor GPU session charge")
+		}
+		info.LiveUsageSource = "reactor_created_to_close"
+		info.WorldClosedAt = *j.Reactor.ClosedAt
+		if j.Media.FirstFrameMS > 0 {
+			info.FirstResponseTime = j.Started.Add(time.Duration(j.Media.FirstFrameMS) * time.Millisecond)
+		}
+		facts := map[string]any{
+			"session_id": j.ProviderID, "amount_usd": amount.String(),
+			"rate_usd_per_second": j.Reactor.RateUSD, "closed_at": j.Reactor.ClosedAt,
+			"created_at": j.Reactor.CreatedAt, "observed_seconds": actual,
+		}
+		if modelUsage, ok := j.ProviderUsage.(map[string]any); ok {
+			maps.Copy(facts, modelUsage)
+		}
+		if j.Reactor.ReadyObservedAt != nil {
+			facts["ready_observed_at"] = j.Reactor.ReadyObservedAt
+		}
+		info.WorldProviderUsage = facts
+		// Permanent cross-node claim. Funding writes are independent; ambiguous
+		// partial writes require ledger review and must never be replayed.
+		digest := sha256.Sum256([]byte("reactor/session/" + j.ProviderID))
+		claimed, err := model.AcquireResourceLease(c.Request.Context(), fmt.Sprintf("reactor:bill:%x", digest[:20]), j.RequestID, math.MaxInt64)
+		if err != nil || !claimed {
+			return 0, errors.New("Reactor settlement claim unavailable; requires ledger review")
+		}
+	}
 	j.Status = "settling"
 	if err := j.save(); err != nil {
 		return 0, err

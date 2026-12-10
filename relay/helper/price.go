@@ -122,6 +122,10 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	groupRatioInfo := HandleGroupRatio(c, info)
 
 	// Check if this model uses tiered_expr billing
+	if info.ReactorRateUSD != "" {
+		// Reactor GPU sessions are charged at the frozen upstream USD price.
+		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, hosttypes.GroupRatioInfo{GroupRatio: 1, OriginalGroupRatio: 1, GroupSpecialRatio: -1})
+	}
 	if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
 	}
@@ -445,7 +449,9 @@ func resolveBillingModelName(origin string) string {
 
 func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billingModelName string, promptTokens int, groupRatioInfo hosttypes.GroupRatioInfo) (hosttypes.PriceData, error) {
 	exprStr, ok := billing_setting.GetBillingExpr(billingModelName)
-	if !ok {
+	if info.ReactorRateUSD != "" {
+		exprStr = fmt.Sprintf(`tier("world", u("seconds") * %s)`, info.ReactorRateUSD)
+	} else if !ok {
 		return hosttypes.PriceData{}, fmt.Errorf("model %s is configured as tiered_expr but has no billing expression", billingModelName)
 	}
 	exprHash := billingexpr.ExprHashString(exprStr)
@@ -509,6 +515,9 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 				return hosttypes.PriceData{}, errors.New("invalid world duration")
 			}
 			seconds = float64(info.WorldMaxSeconds)
+			if info.ReactorRateUSD != "" {
+				seconds += relaycommon.ReactorSessionGraceSeconds
+			}
 		}
 		requestInput.Usage = map[string]any{"seconds": seconds}
 		usageBilling = true

@@ -16,12 +16,13 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/reactorwire"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 )
 
-// A channel key is used only at /tokens. The short-lived JWT authorizes the
-// coordinator and signaling calls. Neither credential accompanies a presigned PUT.
+// The channel key authorizes token issuance and reconciliation on the configured
+// Reactor origin. Signaling uses a scoped JWT. Presigned uploads carry neither credential.
 type reactorCoordinator struct {
 	base    string
 	http    *http.Client
@@ -76,7 +77,7 @@ func (r *reactorCoordinator) request(ctx context.Context, method, path string, b
 	}
 	if key != "" {
 		req.Header.Set("Reactor-API-Key", key)
-	} else {
+	} else if r.jwt != "" {
 		req.Header.Set("Authorization", "Bearer "+r.jwt)
 		req.Header.Set("Reactor-API-Version", "1")
 		req.Header.Set("Reactor-API-Accept-Version", "1")
@@ -107,7 +108,7 @@ func (r *reactorCoordinator) authorize(ctx context.Context, key, existing string
 	resources := map[string]any{"models": map[string]any{"match": []string{"reactor/genie-4"}}}
 	scope := map[string]any{"type": "session", "resources": resources}
 	if existing == "" {
-		scope["constraints"] = map[string]int{"max_sessions": 1, "max_session_duration_seconds": seconds + 30}
+		scope["constraints"] = map[string]int{"max_sessions": 1, "max_session_duration_seconds": seconds + relaycommon.ReactorSessionGraceSeconds}
 	} else {
 		resources["models"] = map[string]bool{"all": true}
 		resources["sessions"] = map[string]any{"bind": []string{existing}}

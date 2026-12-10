@@ -125,3 +125,41 @@ func runRealtimeLogSession(t *testing.T, userID, channelID int, requests, respon
 		t.Fatal("timed out waiting for the consume log")
 	}
 }
+
+func TestReactorPendingWorldMeterUpgrade(t *testing.T) {
+	const created = "2026-12-09T16:32:17.407402905Z"
+	const closed = "2026-12-09T16:32:33.41131018Z"
+	for _, tc := range []struct {
+		name, start, end string
+		valid            bool
+	}{
+		{"both recorded", created, closed, true},
+		{"legacy ready and close without creation", "", closed, false},
+		{"missing close", created, "", false},
+		{"close before creation", closed, created, false},
+		{"impossible duration", created, "2026-12-10T14:43:49Z", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meter := map[string]any{"RateUSD": "0.1", "ReadyObservedAt": "2026-12-09T16:32:25.737975Z", "ObservedSeconds": 1, "Bill": map[string]string{"amount_usd": "0.10"}}
+			if tc.start != "" {
+				meter["CreatedAt"] = tc.start
+			}
+			if tc.end != "" {
+				meter["ClosedAt"] = tc.end
+			}
+			raw, err := common.Marshal(map[string]any{"Reactor": meter, "Seconds": 1, "MaxSeconds": 1, "ProviderID": "original", "Status": "pending"})
+			require.NoError(t, err)
+			var journal worldJournal
+			require.NoError(t, common.Unmarshal(raw, &journal))
+			seconds, amount, ok := journal.billableUsage()
+			require.Equal(t, tc.valid, ok)
+			if tc.valid {
+				assert.Equal(t, 16.003907275, seconds)
+				require.NotNil(t, amount)
+				assert.Equal(t, "1.6003907275", amount.String())
+			} else {
+				assert.Nil(t, amount)
+			}
+		})
+	}
+}

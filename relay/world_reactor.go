@@ -168,20 +168,24 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			"supported_transports": []map[string]string{{"protocol": "webrtc", "version": "1.0"}},
 		}, &session, "")
 		if err != nil || !validReactorID(session.ID) {
-			r.emit(worldProviderEvent{Type: "rejected", ErrorCode: reactorHTTPCode("session_create", status)})
+			kind := "uncertain"
+			if status >= 400 && status < 500 && status != http.StatusRequestTimeout {
+				kind = "rejected"
+			}
+			r.emit(worldProviderEvent{Type: kind, Failed: true, ErrorCode: reactorHTTPCode("session_create", status)})
 			return
 		}
 		r.coordinator.session = session.ID
 	}
-	// An unconfirmed start or stop may still be running. Leave that original
-	// session available for reconciliation and let its server-side cap apply.
-	canTerminate := !recovering
+	// Terminate every owned GPU session, even when the model channel was lost.
+	// Older recovery journals still need the terminal model snapshot.
+	terminateSession := !recovering
 	defer func() {
 		r.live.Store(false)
 		if r.peer != nil {
 			_ = r.peer.Close()
 		}
-		if canTerminate {
+		if terminateSession {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			_, _ = r.coordinator.request(ctx, http.MethodDelete, "/sessions/"+r.coordinator.session, nil, nil, "")
@@ -209,6 +213,7 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 	if recovering {
 		stateID, err = r.command("get_state", nil, nil)
 	} else {
+		r.emit(worldProviderEvent{Type: "ready", ReadyAt: time.Now().UTC()})
 		// Reactor starts outbound tracks paused, even after SDP negotiation.
 		// Resume both on the control channel before asking the model to generate.
 		for _, name := range []string{"main_video", "main_audio"} {
@@ -235,7 +240,6 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			return
 		default:
 		}
-		canTerminate = false
 		startID, err = r.command("start_world", map[string]any{"prompt": world.Prompt}, ref)
 	}
 	if err != nil {
@@ -286,7 +290,6 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 				if reply.RequestId == startID && startID != "" && reply.Kind == reactorwire.Kind_RESPONSE {
 					switch reply.Error.Code {
 					case "invalid_image", "busy", "invalid_command", "invalid_input":
-						canTerminate = true
 						r.emit(worldProviderEvent{Type: "rejected", ErrorCode: reply.Error.Code})
 						return
 					}
@@ -321,7 +324,9 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 						event.ErrorCode = code
 					}
 				}
-				canTerminate = hasSeconds && elapsed >= 0 && elapsed <= 130
+				if recovering {
+					terminateSession = hasSeconds && elapsed >= 0 && elapsed <= 130
+				}
 				r.emit(event)
 				return
 			}

@@ -104,6 +104,8 @@ func recoverWorld(parent context.Context, path string) error {
 	info.TieredBillingSnapshot = j.Snapshot
 	info.BillingRequestInput = &billingexpr.RequestInput{}
 	info.PriceData.GroupRatioInfo.GroupRatio = j.Snapshot.GroupRatio
+	// Older Reactor journals may already have ClosedAt but lack the provider's
+	// CreatedAt. Fetch both from the original session before settling.
 	if !j.confirmed() {
 		if j.ProviderID == "" {
 			return errors.New("upstream id unavailable")
@@ -129,6 +131,22 @@ func recoverWorld(parent context.Context, path string) error {
 		if worldAccountFingerprint(info) != j.CredentialFingerprint {
 			return errors.New("channel account changed")
 		}
+		if j.Reactor != nil {
+			if info.ChannelType != constant.ChannelTypeReactor {
+				return errors.New("world provider changed")
+			}
+			s, err := openWorldTransport(ctx, info)
+			if err != nil {
+				return err
+			}
+			defer s.close()
+			if err = j.confirmReactorClosure(ctx, &s.reactor.coordinator, info.ApiKey); err != nil {
+				return err
+			}
+			if !j.confirmed() {
+				return nil
+			}
+		}
 		if info.ChannelType == constant.ChannelTypeGemini {
 			// Completed worlds may already refuse a live reconnect. Fetch the stored
 			// interaction with its original account before attempting to stop it.
@@ -149,7 +167,7 @@ func recoverWorld(parent context.Context, path string) error {
 				resp.Body.Close()
 			}
 		}
-		if !j.confirmed() {
+		if j.Reactor == nil && !j.confirmed() {
 			s, err := openWorldTransport(ctx, info)
 			if err != nil {
 				return err
@@ -179,13 +197,15 @@ func recoverWorld(parent context.Context, path string) error {
 				}
 			}
 		}
-		if !j.confirmed() {
-			return errors.New("upstream meter unavailable")
+		if j.Reactor == nil && j.confirmed() {
+			j.Status = "pending"
+			if err := j.save(); err != nil {
+				return err
+			}
 		}
-		j.Status = "pending"
-		if err = j.save(); err != nil {
-			return err
-		}
+	}
+	if !j.confirmed() {
+		return errors.New("upstream meter unavailable")
 	}
 	// Expressions referring to the original headers/body must be reconciled
 	// separately. A journal never contains client credentials or raw prompts.
