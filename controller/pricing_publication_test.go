@@ -121,7 +121,6 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 			grant, err := env.PricingRegistration(sourceSite)
 			require.NoError(t, err)
 			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(token))), grant.Digest)
-			grant.IPs = []string{"127.0.0.1"}
 			writeGrants := func(grants []model.PricingGrant) {
 				model.DB = target
 				defer func() { model.DB = source }()
@@ -137,18 +136,18 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, target.Create(&model.Option{Key: strings.ToLower(model.PricingTokensOption), Value: string(registration)}).Error)
 			model.DB = target
-			authorized, err := model.AuthorizePriceSync(t.Context(), token, sourceSite, "127.0.0.1")
+			authorized, err := model.AuthorizePriceSync(t.Context(), token, sourceSite)
 			require.NoError(t, err)
 			assert.False(t, authorized)
 			model.DB = source
 			writeGrants([]model.PricingGrant{*grant})
-			t.Run("receiver matches a single grant and checks the proxy chain", func(t *testing.T) {
+			t.Run("receiver authenticates tokens without source IP restrictions", func(t *testing.T) {
 				model.DB = target
 				defer func() { model.DB = source }()
-				probe := func(sourceID, peer, forwarded string) int {
+				probe := func(sourceID, bearer, peer, forwarded string) int {
 					r := httptest.NewRequest(http.MethodGet, "/api/sync/pricing/capabilities", nil)
 					r.RemoteAddr = peer
-					r.Header.Set("Authorization", "Bearer "+token)
+					r.Header.Set("Authorization", "Bearer "+bearer)
 					r.Header.Set("X-Pricing-Source", sourceID)
 					r.Header.Set("X-Forwarded-For", forwarded)
 					w := httptest.NewRecorder()
@@ -157,22 +156,44 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 				}
 				t.Setenv("TRUSTED_PROXIES", "")
 				require.NoError(t, middleware.ConfigureTrustedProxies(receiver))
-				assert.Equal(t, 200, probe(sourceSite, "127.0.0.1:4100", ""))
-				assert.Equal(t, 401, probe("another-source", "127.0.0.1:4100", ""))
-				assert.Equal(t, 401, probe(sourceSite, "10.1.1.5:4100", "127.0.0.1"))
+				assert.Equal(t, 200, probe(sourceSite, token, "127.0.0.1:4100", ""))
+				assert.Equal(t, 200, probe(sourceSite, token, "10.1.1.5:4100", "127.0.0.1"))
+				assert.Equal(t, 200, probe(sourceSite, token, "[2001:db8::1]:4100", "203.0.113.9"))
+				assert.Equal(t, 401, probe("another-source", token, "127.0.0.1:4100", ""))
+				assert.Equal(t, 401, probe(sourceSite, "", "127.0.0.1:4100", ""))
+				assert.Equal(t, 401, probe(sourceSite, "psync_"+strings.Repeat("a", 43), "127.0.0.1:4100", ""))
+				for _, headers := range []http.Header{
+					{"Authorization": {"Bearer " + token, "Bearer " + token}, "X-Pricing-Source": {sourceSite}},
+					{"Authorization": {"Bearer " + token}, "X-Pricing-Source": {sourceSite, sourceSite}},
+				} {
+					r := httptest.NewRequest(http.MethodGet, "/api/sync/pricing/capabilities", nil)
+					r.Header = headers
+					w := httptest.NewRecorder()
+					receiver.ServeHTTP(w, r)
+					assert.Equal(t, http.StatusUnauthorized, w.Code)
+				}
 				t.Setenv("TRUSTED_PROXIES", "10.1.1.5")
 				require.NoError(t, middleware.ConfigureTrustedProxies(receiver))
 				defer func() { require.NoError(t, receiver.SetTrustedProxies(nil)) }()
-				assert.Equal(t, 200, probe(sourceSite, "10.1.1.5:4100", "127.0.0.1"))
-				assert.Equal(t, 401, probe(sourceSite, "10.1.1.6:4100", "127.0.0.1"))
+				assert.Equal(t, 200, probe(sourceSite, token, "10.1.1.5:4100", "127.0.0.1"))
+				assert.Equal(t, 200, probe(sourceSite, token, "10.1.1.6:4100", "127.0.0.1"))
 
 				raw, err := model.PricingGrantConfig(t.Context())
 				require.NoError(t, err)
 				version := fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
 				assert.ErrorIs(t, model.SavePricingGrants(t.Context(), "[]", empty), model.ErrPricingGrantConflict)
+				legacy := *grant
+				legacy.IPs = []string{"203.0.113.8", "0.0.0.0/0"}
+				legacyRaw, err := common.Marshal([]model.PricingGrant{legacy})
+				require.NoError(t, err)
+				require.NoError(t, model.SavePricingGrants(t.Context(), string(legacyRaw), version))
+				assert.Equal(t, 200, probe(sourceSite, token, "10.1.1.6:4100", ""))
+				raw, err = model.PricingGrantConfig(t.Context())
+				require.NoError(t, err)
+				version = fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
 				for _, invalid := range []model.PricingGrant{
 					{Source: sourceSite, Digest: grant.Digest, Scope: "option:write", IPs: grant.IPs},
-					{Source: sourceSite, Digest: grant.Digest, Scope: "price", IPs: []string{"0.0.0.0/0"}},
+					{Source: "", Digest: grant.Digest, Scope: "price"},
 					{Source: sourceSite, Digest: token, Scope: "price", IPs: grant.IPs},
 				} {
 					data, err := common.Marshal([]model.PricingGrant{invalid})
@@ -180,7 +201,7 @@ func TestPricingPublicationDatabaseMatrix(t *testing.T) {
 					assert.ErrorIs(t, model.SavePricingGrants(t.Context(), string(data), version), model.ErrPricingGrantsInvalid)
 				}
 				require.NoError(t, target.Model(&model.Option{}).Where(&model.Option{Key: model.PricingTokensOption}).Update("value", "invalid").Error)
-				assert.Equal(t, 503, probe(sourceSite, "127.0.0.1:4100", ""))
+				assert.Equal(t, 503, probe(sourceSite, token, "127.0.0.1:4100", ""))
 				require.NoError(t, target.Model(&model.Option{}).Where(&model.Option{Key: model.PricingTokensOption}).Update("value", raw).Error)
 			})
 			ignored := model.SyncEnvironment{Name: "Unselected", ApiUrl: "https://other.example.com", RootToken: "channel-only", NewApiUser: "1", Status: 1}

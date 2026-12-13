@@ -366,7 +366,11 @@ export function RatioSettingsCard({
   }, [groupDefaults, groupForm])
 
   const saveModelRatios = useCallback(
-    async (values: ModelFormValues, deletedNames?: ReadonlySet<string>) => {
+    async (
+      values: ModelFormValues,
+      deletedNames?: ReadonlySet<string>,
+      submittedNames?: ReadonlySet<string>
+    ) => {
       const normalized = {
         ModelPrice: normalizeJsonString(values.ModelPrice),
         ModelRatio: normalizeJsonString(values.ModelRatio),
@@ -387,15 +391,13 @@ export function RatioSettingsCard({
         const changes = buildPricingChanges(
           pricingBaseline,
           pricingOptions(modelNormalizedDefaults.current),
-          pricingOptions(normalized)
+          pricingOptions(normalized),
+          submittedNames
         )
         const visibilityChanged =
           normalized.ExposeRatioEnabled !==
           modelNormalizedDefaults.current.ExposeRatioEnabled
-        if (!changes.length && !visibilityChanged) {
-          toast.info(t('No model price changes to save'))
-          return
-        }
+        if (!changes.length && !visibilityChanged) return
         const rows = buildPriceChangeRows(
           pricingOptions(modelNormalizedDefaults.current),
           pricingOptions(normalized)

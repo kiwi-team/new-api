@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/netip"
 	"os"
 	"strings"
 
@@ -28,15 +27,16 @@ var (
 	ErrPricingTokenMissing  = errors.New("Generate a price sync token for this environment")
 	ErrPricingTokenKey      = errors.New("A persistent CRYPTO_SECRET or SESSION_SECRET is required for price sync tokens")
 	ErrPricingTokenOpen     = errors.New("Cannot decrypt the price sync token with this deployment key")
-	ErrPricingGrantsInvalid = errors.New("Each price authorization requires a source site, a unique SHA-256 digest, exact IP addresses and the price scope")
+	ErrPricingGrantsInvalid = errors.New("Each price authorization requires a source site, a unique SHA-256 digest and the price scope")
 	ErrPricingGrantConflict = errors.New("The price sync configuration changed. Reopen it and try again.")
 )
 
 type PricingGrant struct {
-	Source string   `json:"source_site_id"`
-	Digest string   `json:"token_sha256"`
-	IPs    []string `json:"allowed_ips"`
-	Scope  string   `json:"scope"`
+	Source string `json:"source_site_id"`
+	Digest string `json:"token_sha256"`
+	// Retained for compatibility with existing registrations; not used for authorization.
+	IPs   []string `json:"allowed_ips,omitempty"`
+	Scope string   `json:"scope"`
 }
 
 func pricingTokenCipher() (cipher.AEAD, error) {
@@ -129,7 +129,7 @@ func (env *SyncEnvironment) PricingRegistration(site string) (*PricingGrant, err
 	if err != nil {
 		return nil, err
 	}
-	return &PricingGrant{Source: site, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(token))), IPs: []string{}, Scope: "price"}, nil
+	return &PricingGrant{Source: site, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(token))), Scope: "price"}, nil
 }
 
 func ParsePricingGrants(raw string) ([]PricingGrant, error) {
@@ -141,7 +141,7 @@ func ParsePricingGrants(raw string) ([]PricingGrant, error) {
 	for i := range grants {
 		g := &grants[i]
 		hash, err := hex.DecodeString(g.Digest)
-		if err != nil || len(hash) != sha256.Size || len(g.Source) == 0 || len(g.Source) > 128 || strings.TrimSpace(g.Source) != g.Source || strings.ContainsAny(g.Source, "\r\n") || g.Scope != "price" || len(g.IPs) == 0 || len(g.IPs) > 64 {
+		if err != nil || len(hash) != sha256.Size || len(g.Source) == 0 || len(g.Source) > 128 || strings.TrimSpace(g.Source) != g.Source || strings.ContainsAny(g.Source, "\r\n") || g.Scope != "price" {
 			return nil, ErrPricingGrantsInvalid
 		}
 		g.Digest = hex.EncodeToString(hash)
@@ -149,13 +149,6 @@ func ParsePricingGrants(raw string) ([]PricingGrant, error) {
 			return nil, ErrPricingGrantsInvalid
 		}
 		seen[g.Digest] = true
-		for j, s := range g.IPs {
-			ip, err := netip.ParseAddr(s)
-			if err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() {
-				return nil, ErrPricingGrantsInvalid
-			}
-			g.IPs[j] = ip.Unmap().String()
-		}
 	}
 	return grants, nil
 }
@@ -201,9 +194,8 @@ func SavePricingGrants(ctx context.Context, raw, version string) error {
 	})
 }
 
-func AuthorizePriceSync(ctx context.Context, token, source, clientIP string) (bool, error) {
-	ip, err := netip.ParseAddr(clientIP)
-	if err != nil || ip.Zone() != "" || source == "" || len(source) > 128 || !strings.HasPrefix(token, pricingTokenPrefix) || len(token) != len(pricingTokenPrefix)+43 {
+func AuthorizePriceSync(ctx context.Context, token, source string) (bool, error) {
+	if source == "" || len(source) > 128 || !strings.HasPrefix(token, pricingTokenPrefix) || len(token) != len(pricingTokenPrefix)+43 {
 		return false, nil
 	}
 	raw, err := PricingGrantConfig(ctx)
@@ -219,11 +211,7 @@ func AuthorizePriceSync(ctx context.Context, token, source, clientIP string) (bo
 		if g.Source != source || subtle.ConstantTimeCompare([]byte(sum), []byte(g.Digest)) != 1 {
 			continue
 		}
-		for _, allowed := range g.IPs {
-			if ip.Unmap().String() == allowed {
-				return true, nil
-			}
-		}
+		return true, nil
 	}
 	return false, nil
 }

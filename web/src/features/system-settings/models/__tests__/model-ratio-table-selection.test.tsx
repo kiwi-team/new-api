@@ -25,8 +25,11 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import type { ModelPricingConfig } from '@/features/model-pricing/api'
+import { pricingOptions } from '@/features/model-pricing/pricing'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -55,6 +58,8 @@ type EditorFixture = {
   pluginBillingExpr?: string
   filterMode?: 'all' | 'unset'
   candidateModelNames?: string[]
+  pricingConfig?: ModelPricingConfig
+  publicationError?: string
 }
 
 async function renderEditor(fixture: EditorFixture = {}) {
@@ -73,14 +78,41 @@ async function renderEditor(fixture: EditorFixture = {}) {
       return {
         data: {
           success: true,
-          data: { entries: [], options: {}, empty_version: '' },
+          data: fixture.pricingConfig ?? {
+            entries: [],
+            options: {},
+            empty_version: '',
+          },
         },
       }
     }
+    if (url === '/api/sync/pricing-targets') {
+      return {
+        data: {
+          success: true,
+          data: [
+            { id: 8, name: 'Shanghai', ready: true },
+            { id: 9, name: 'Singapore', ready: true },
+          ],
+        },
+      }
+    }
+    if (url === '/api/sync/price-publications/7') {
+      return { data: { success: true, data: [] } }
+    }
     return { data: { success: true, data: {} } }
   })
-  vi.spyOn(api, 'post').mockResolvedValue({
-    data: { success: true, data: { effective: {} } },
+  vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/sync/price-publications') {
+      return {
+        data: {
+          success: !fixture.publicationError,
+          message: fixture.publicationError,
+          data: { publication_id: 7 },
+        },
+      }
+    }
+    return { data: { success: true, data: { effective: {} } } }
   })
   if (fixture.issues) {
     useAuthStore
@@ -136,6 +168,88 @@ async function renderEditor(fixture: EditorFixture = {}) {
   await waitFor(() => expect(queryClient.isFetching()).toBe(0))
   return { ...view, queryClient }
 }
+
+it.each([false, true])(
+  'publishes only checked saved prices after target confirmation and retains selections on cancellation or failure (retry: %s)',
+  async (retry) => {
+    const expression = 'tier("standard", p * 5 + c * 25)'
+    const values = {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': expression,
+    }
+    const names = ['claude-sonnet', 'gpt-4.1-mini', 'untouched']
+    const fixture: EditorFixture = {
+      issues: [],
+      billingMode: JSON.stringify(
+        Object.fromEntries(names.map((name) => [name, 'tiered_expr']))
+      ),
+      billingExpr: JSON.stringify(
+        Object.fromEntries(names.map((name) => [name, expression]))
+      ),
+      pricingConfig: {
+        entries: names.map((name) => ({
+          model_name: name,
+          version: `version-${name}`,
+          configured: values,
+          effective: values,
+        })),
+        options: pricingOptions({}),
+        empty_version: 'empty',
+      },
+      publicationError: retry ? 'Price publication rejected' : undefined,
+    }
+    const notify = vi.spyOn(toast, 'error').mockReturnValue('publication-error')
+    await renderEditor(fixture)
+    const user = userEvent.setup()
+    for (const name of names.slice(0, 2)) {
+      const row = screen.getByRole('row', { name: new RegExp(name) })
+      await user.click(
+        within(row).getByRole('checkbox', { name: 'Select row' })
+      )
+    }
+    const publish = screen.getByRole('button', { name: 'Sync selected prices' })
+    await user.click(publish)
+    expect(
+      await screen.findByRole('checkbox', { name: 'Shanghai' })
+    ).toBeChecked()
+    expect(api.post).not.toHaveBeenCalled()
+    expect(
+      screen.queryByRole('button', { name: 'Save locally' })
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(api.post).not.toHaveBeenCalled()
+    expect(publish).toBeEnabled()
+
+    await user.click(publish)
+    await user.click(await screen.findByRole('checkbox', { name: 'Singapore' }))
+    await user.click(screen.getByRole('button', { name: /Save and sync/ }))
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith('/api/sync/price-publications', {
+        changes: names.slice(0, 2).map((name) => ({
+          model_name: name,
+          expected_version: `version-${name}`,
+        })),
+        publish: { request_id: expect.any(String), environment_ids: [8] },
+      })
+    )
+    if (retry) {
+      await waitFor(() =>
+        expect(notify).toHaveBeenCalledWith('Price publication rejected')
+      )
+      expect(publish).toBeEnabled()
+      fixture.publicationError = undefined
+      await user.click(publish)
+      await user.click(
+        await screen.findByRole('checkbox', { name: 'Singapore' })
+      )
+      await user.click(screen.getByRole('button', { name: /Save and sync/ }))
+      const calls = vi.mocked(api.post).mock.calls
+      await waitFor(() => expect(calls).toHaveLength(2))
+      expect(calls[1][1]).toEqual(calls[0][1])
+    }
+    expect(await screen.findByText('Sync results')).toBeVisible()
+  }
+)
 
 // A drag-select ends with mousedown/mouseup inside the row and the browser
 // then fires `click` on the row. Only that final `click` is dispatched here so

@@ -198,12 +198,13 @@ export function useSaveModelPricing() {
   })
 }
 
-// Only dirty model fields are applied to stored configuration. Display-only
-// built-in expressions for other models never become administrator overrides.
+// Apply dirty fields and explicitly submitted models. Display-only built-in
+// expressions for other models never become administrator overrides.
 export function buildPricingChanges(
   snapshot: ModelPricingConfig,
   before: PricingOptions,
-  after: PricingOptions
+  after: PricingOptions,
+  submittedNames?: ReadonlySet<string>
 ): ModelPricingChange[] {
   const previous = pricingValuesByModel(before)
   const next = pricingValuesByModel(after)
@@ -219,7 +220,7 @@ export function buildPricingChanges(
         ? !pluginExpressionsEqual(oldValues[key], newValues[key])
         : oldValues[key] !== newValues[key]
     )
-    if (!dirty.length) continue
+    if (!dirty.length && !submittedNames?.has(name)) continue
     const entry = entries.get(name)
     const pricing = { ...entry?.configured }
     for (const key of dirty) {
@@ -231,7 +232,8 @@ export function buildPricingChanges(
     if (
       newValues['billing_setting.billing_mode'] === 'tiered_expr' &&
       (dirty.includes('billing_setting.billing_expr') ||
-        dirty.includes('billing_setting.billing_mode'))
+        dirty.includes('billing_setting.billing_mode') ||
+        submittedNames?.has(name))
     ) {
       pricing['billing_setting.billing_mode'] = 'tiered_expr'
       pricing['billing_setting.billing_expr'] =

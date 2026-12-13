@@ -24,7 +24,7 @@ import type {
   VisibilityState,
   SortingState,
 } from '@tanstack/react-table'
-import { Copy, Plus } from 'lucide-react'
+import { Copy, Plus, RefreshCw } from 'lucide-react'
 import {
   useState,
   useMemo,
@@ -48,6 +48,7 @@ import {
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
 import { useModelPricing } from '@/features/model-pricing/api'
+import { usePublishSavedPrices } from '@/features/model-pricing/price-publication'
 import {
   applyPricingDraft,
   PRICING_KEYS,
@@ -110,6 +111,7 @@ type ModelRatioVisualEditorProps = {
   candidateModelsLoading?: boolean
   filterMode?: 'all' | 'unset'
   onChange: (field: string, value: string) => void
+  onApplyPricing?: (names: string[]) => void
   onRemovePrice?: (name: string) => void
   onSave: () => void | Promise<void>
   isSaving: boolean
@@ -155,6 +157,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     candidateModelsLoading,
     filterMode = 'all',
     onChange,
+    onApplyPricing,
     onSave,
     onRemovePrice,
     isSaving,
@@ -164,6 +167,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
 ) {
   const { t } = useTranslation()
   const { models: pricingModels } = usePricingData()
+  const publication = usePublishSavedPrices()
   const isMobile = useMediaQuery('(max-width: 767px)')
   const [sheetOpen, setSheetOpen] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
@@ -687,8 +691,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
     (data: ModelRatioData, targetNames: string[] = [data.name]) => {
       const updated = applyPricingDraft(draftOptions, data, targetNames)
       for (const [key, value] of Object.entries(updated)) onChange(key, value)
+      onApplyPricing?.(targetNames)
     },
-    [draftOptions, onChange]
+    [draftOptions, onChange, onApplyPricing]
   )
 
   const handleBatchCopy = useCallback(async () => {
@@ -963,6 +968,28 @@ const ModelRatioVisualEditorComponent = forwardRef<
       </div>
 
       <DataTableBulkActions table={table} entityName={t('model')}>
+        {filterMode === 'all' && (
+          <Button
+            size='sm'
+            variant='outline'
+            disabled={publication.isPending || isSaving}
+            onClick={() =>
+              publication.mutate(
+                table
+                  .getFilteredSelectedRowModel()
+                  .rows.map((row) => row.original.name),
+                {
+                  onSuccess: (id) => {
+                    if (id) table.resetRowSelection()
+                  },
+                }
+              )
+            }
+          >
+            <RefreshCw data-icon='inline-start' />
+            {t('Sync selected prices')}
+          </Button>
+        )}
         <Button size='sm' disabled={!editData} onClick={handleBatchCopy}>
           <Copy data-icon='inline-start' />
           {editData
@@ -970,6 +997,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
             : t('Open a source model first')}
         </Button>
       </DataTableBulkActions>
+      {publication.dialog}
 
       {isMobile && (
         <ModelPricingSheet
@@ -1029,6 +1057,7 @@ export const ModelRatioVisualEditor = memo(
       prevProps.candidateModelsLoading === nextProps.candidateModelsLoading &&
       prevProps.filterMode === nextProps.filterMode &&
       prevProps.onChange === nextProps.onChange &&
+      prevProps.onApplyPricing === nextProps.onApplyPricing &&
       prevProps.onSave === nextProps.onSave &&
       prevProps.onRemovePrice === nextProps.onRemovePrice &&
       prevProps.isSaving === nextProps.isSaving &&

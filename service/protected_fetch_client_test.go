@@ -344,6 +344,7 @@ func TestReactorUploadFakeDNS(t *testing.T) {
 		wantDial                  []string
 	}{
 		{name: "local S3 dual stack", env: "dev", host: bucket, answers: []string{fake4, fake6}, wantDial: []string{fake4, fake6}},
+		{name: "local Halo S3 us-east-2", env: "dev", host: "reactor-uploads-fpcx.s3.us-east-2.amazonaws.com", answers: []string{fake4, fake6}, wantDial: []string{fake4, fake6}},
 		{name: "local GCS IPv6", env: "dev", host: "storage.googleapis.com", answers: []string{fake6}, wantDial: []string{fake6}},
 		{name: "local S3 path style", env: "dev", host: "s3.amazonaws.com", answers: []string{"198.19.255.254"}, wantDial: []string{"198.19.255.254"}},
 		{name: "production", env: "production", host: bucket, answers: []string{fake4}},

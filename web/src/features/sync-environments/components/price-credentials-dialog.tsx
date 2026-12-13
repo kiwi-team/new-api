@@ -42,7 +42,7 @@ import type { SyncEnvironment } from '../types'
 type PriceRegistration = {
   source_site_id: string
   token_sha256: string
-  allowed_ips: string[]
+  allowed_ips?: string[]
   scope: string
 }
 
@@ -154,7 +154,7 @@ export function PriceCredentialsDialog({
               <>
                 <p>
                   {t(
-                    'Copy the registration to the receiving site and add the sending server’s outbound IP addresses.'
+                    'Copy the registration to the receiving site to authorize price synchronization.'
                   )}
                 </p>
                 {view.registration && (
@@ -179,7 +179,7 @@ export function PriceCredentialsDialog({
               <>
                 <p>
                   {t(
-                    'Paste registrations as a JSON array. Fill allowed_ips with exact outbound IP addresses. Keep existing entries to retain their access, or save [] to revoke all.'
+                    'Paste registrations as a JSON array. Authorization uses the price sync token without IP restrictions. Keep existing entries to retain their access, or save [] to revoke all.'
                   )}
                 </p>
                 <JsonCodeEditor

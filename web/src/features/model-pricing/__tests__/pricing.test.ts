@@ -116,6 +116,66 @@ describe('shared model pricing', () => {
     ])
   })
 
+  it('submits explicitly selected unchanged prices while leaving other built-in prices untouched', () => {
+    const expression = 'tier("standard", p * 5 + c * 25)'
+    const options = pricingOptions({
+      BillingMode:
+        '{"configured":"tiered_expr","builtin":"tiered_expr","untouched":"tiered_expr"}',
+      BillingExpr: JSON.stringify({
+        configured: expression,
+        builtin: expression,
+        untouched: expression,
+      }),
+    })
+    const values = {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': expression,
+    }
+    const snapshot: ModelPricingConfig = {
+      options,
+      empty_version: 'empty',
+      entries: [
+        {
+          model_name: 'configured',
+          version: 'v1',
+          configured: {
+            ...values,
+            'billing_setting.plugin_billing_expr': { alpha: 'u("seconds")' },
+          },
+          effective: values,
+        },
+        {
+          model_name: 'builtin',
+          version: 'empty',
+          configured: {},
+          effective: values,
+        },
+        {
+          model_name: 'untouched',
+          version: 'empty',
+          configured: {},
+          effective: values,
+        },
+      ],
+    }
+
+    expect(
+      buildPricingChanges(
+        snapshot,
+        options,
+        options,
+        new Set(['configured', 'builtin'])
+      )
+    ).toEqual([
+      {
+        model_name: 'configured',
+        expected_version: 'v1',
+        pricing: snapshot.entries[0].configured,
+      },
+      { model_name: 'builtin', expected_version: 'empty', pricing: values },
+    ])
+  })
+
   it('clears conflicting expression settings when a fixed price is selected for sync', () => {
     const options = pricingOptions({
       ModelRatio: '{"example":1}',

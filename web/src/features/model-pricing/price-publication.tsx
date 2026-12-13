@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { nanoid } from 'nanoid'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -25,8 +25,10 @@ import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { api } from '@/lib/api'
+import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
 
+import { getModelPricing } from './api'
 import { PriceDeliveryResults } from './price-delivery-results'
 
 export type PublicationOptions = {
@@ -208,4 +210,40 @@ export function usePricePublisher() {
     </>
   )
   return { choose, completed, dialog }
+}
+
+export function usePublishSavedPrices() {
+  const publisher = usePricePublisher()
+  const publication = useMutation({
+    mutationFn: async (names: string[]) => {
+      const models = [...new Set(names)]
+      if (!models.length) return
+      const snapshot = await getModelPricing(models)
+      const entries = new Map(
+        snapshot.entries.map((entry) => [entry.model_name, entry])
+      )
+      const changes = models.map((name) => ({
+        model_name: name,
+        expected_version: entries.get(name)?.version ?? snapshot.empty_version,
+      }))
+      const options = await publisher.choose({
+        models,
+        intent: JSON.stringify(changes),
+        confirm: true,
+        deleting: false,
+        remoteOnly: true,
+      })
+      if (!options) return
+      const { data } = await api.post('/api/sync/price-publications', {
+        changes,
+        publish: options,
+      })
+      if (!data.success) throw createServerError(data, 'Operation failed')
+      const id = data.data.publication_id as number
+      publisher.completed(id)
+      return id
+    },
+    onError: (error) => handleServerError(error),
+  })
+  return { ...publication, dialog: publisher.dialog }
 }

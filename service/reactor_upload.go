@@ -11,6 +11,7 @@ import (
 )
 
 var reactorStorageHosts = []string{
+	"reactor-uploads-fpcx.s3.us-east-2.amazonaws.com",
 	"reactor-uploads-qdph.s3.us-west-2.amazonaws.com",
 	"s3.amazonaws.com",
 	"storage.googleapis.com",

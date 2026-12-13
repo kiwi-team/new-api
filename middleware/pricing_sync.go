@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
@@ -17,13 +16,7 @@ func PricingSyncAuth(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
-	// The general gateway accepts private proxy ranges by default. Price grants
-	// use the TCP peer unless the operator explicitly configured trusted proxies.
-	ip := c.RemoteIP()
-	if strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")) != "" {
-		ip = c.ClientIP()
-	}
-	allowed, err := model.AuthorizePriceSync(c.Request.Context(), token, source, ip)
+	allowed, err := model.AuthorizePriceSync(c.Request.Context(), token, source)
 	if err != nil {
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return

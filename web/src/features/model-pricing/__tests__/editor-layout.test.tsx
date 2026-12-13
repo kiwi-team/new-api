@@ -25,7 +25,7 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
+import { useState, type ComponentProps } from 'react'
 import { useForm } from 'react-hook-form'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -287,7 +287,7 @@ it('updates the preview for explicit zero and disabled prices and explains depen
 
 function PricingFormFixture(props: {
   variant: 'default' | 'unset'
-  onSave: () => Promise<void>
+  onSave: ComponentProps<typeof ModelRatioForm>['onSave']
 }) {
   const values = {
     ModelPrice: props.variant === 'default' ? '{"example-model":0.1}' : '{}',
@@ -330,7 +330,9 @@ it.each(['default', 'unset'] as const)(
   'keeps the %s pricing workspace shrinkable and saves from its fixed action bar',
   async (variant) => {
     const user = userEvent.setup()
-    const save = vi.fn(async () => undefined)
+    const save = vi.fn<ComponentProps<typeof ModelRatioForm>['onSave']>(
+      async () => undefined
+    )
     vi.spyOn(api, 'get').mockImplementation(async (url) => ({
       data: {
         success: true,
@@ -414,9 +416,8 @@ it.each(['default', 'unset'] as const)(
       within(dialog).getByRole('button', { name: 'Confirm and save' })
     )
     await waitFor(() => expect(save).toHaveBeenCalledOnce())
-    expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({ ExposeRatioEnabled: variant === 'default' }),
-      undefined
-    )
+    expect(save.mock.calls[0][0]).toMatchObject({
+      ExposeRatioEnabled: variant === 'default',
+    })
   }
 )

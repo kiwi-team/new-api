@@ -23,6 +23,8 @@ import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import type { ModelPricingConfig } from '@/features/model-pricing/api'
+import { pricingOptions } from '@/features/model-pricing/pricing'
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -30,6 +32,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { SettingsPageProvider } from '../../components/settings-page-context'
 import { ModelRatioForm } from '../model-ratio-form'
 import type { ModelPricingIssue } from '../pricing-issues'
+import { RatioSettingsCard } from '../ratio-settings-card'
 
 let client: QueryClient | undefined
 
@@ -321,4 +324,168 @@ it('keeps save in the phone top bar and moves the other actions into a menu', as
       .getAllByRole('menuitem')
       .map((item) => item.textContent)
   ).toEqual(['Reset prices', 'Switch to JSON', 'Discard changes'])
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  )
 })
+
+it.each(['configured', 'builtin', 'batch'])(
+  'syncs an unchanged %s price only after environment confirmation and leaves other models untouched',
+  async (kind) => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+    const expression = 'tier("standard", p * 5 + c * 25)'
+    const values = {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': expression,
+    }
+    const snapshot: ModelPricingConfig = {
+      supports_price_publication: true,
+      options: pricingOptions({
+        BillingMode:
+          '{"example":"tiered_expr","copy-target":"tiered_expr","untouched":"tiered_expr"}',
+        BillingExpr: JSON.stringify({
+          example: expression,
+          'copy-target': expression,
+          untouched: expression,
+        }),
+      }),
+      empty_version: 'empty',
+      entries: [
+        {
+          model_name: 'example',
+          version: 'v1',
+          configured: kind === 'builtin' ? {} : values,
+          effective: values,
+        },
+        {
+          model_name: 'copy-target',
+          version: 'v2',
+          configured: values,
+          effective: values,
+        },
+        {
+          model_name: 'untouched',
+          version: 'empty',
+          configured: {},
+          effective: values,
+        },
+      ],
+    }
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/option/model_pricing') {
+        return { data: { success: true, data: snapshot } }
+      }
+      if (url === '/api/sync/pricing-targets') {
+        return {
+          data: {
+            success: true,
+            data: [
+              { id: 8, name: 'Shanghai', ready: true },
+              { id: 9, name: 'Singapore', ready: true },
+            ],
+          },
+        }
+      }
+      if (
+        url === '/api/pricing' ||
+        url === '/api/option/model_pricing/issues'
+      ) {
+        return { data: { success: true, data: [], vendors: [] } }
+      }
+      return { data: { success: true, data: {} } }
+    })
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: { effective: values } },
+    })
+    const patch = vi
+      .spyOn(api, 'patch')
+      .mockResolvedValue({ data: { success: true } })
+    client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    })
+    const queryClient = client
+    render(
+      <QueryClientProvider client={client}>
+        <RatioSettingsCard
+          modelDefaults={{
+            ...saved,
+            ...snapshot.options,
+            BillingMode: snapshot.options['billing_setting.billing_mode'],
+            BillingExpr: snapshot.options['billing_setting.billing_expr'],
+          }}
+          groupDefaults={{
+            GroupRatio: '{}',
+            TopupGroupRatio: '{}',
+            UserUsableGroups: '{}',
+            GroupGroupRatio: '{}',
+            AutoGroups: '[]',
+            MaxTokenAutoGroups: 8,
+            DefaultUseAutoGroup: false,
+            GroupSpecialUsableGroup: '{}',
+          }}
+          toolPricesDefault='{}'
+          visibleTabs={['models']}
+        />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0))
+    const row = await screen.findByRole('row', { name: /example/ })
+    await user.click(within(row).getByRole('button', { name: 'Edit' }))
+    const editor = await screen.findByRole('region', {
+      name: 'Edit model pricing',
+    })
+    const editorForm = editor.closest('form')
+    if (!editorForm) throw new Error('Model pricing form not found')
+    const save = within(editorForm).getByRole('button', {
+      name: 'Save model prices',
+    })
+    if (kind === 'batch') {
+      const target = screen.getByRole('row', { name: /copy-target/ })
+      await user.click(
+        within(target).getByRole('checkbox', { name: 'Select row' })
+      )
+      await user.click(
+        screen.getByRole('button', { name: 'Copy example pricing' })
+      )
+      const pageSave = screen
+        .getAllByRole('button', { name: 'Save model prices' })
+        .find((button) => !button.closest('form'))
+      expect(pageSave).toBeEnabled()
+    }
+    await user.click(save)
+
+    expect(
+      await screen.findByRole('checkbox', { name: 'Shanghai' })
+    ).toBeChecked()
+    expect(patch).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(patch).not.toHaveBeenCalled()
+
+    await user.click(save)
+    await user.click(await screen.findByRole('checkbox', { name: 'Singapore' }))
+    await user.click(screen.getByRole('button', { name: /Save and sync/ }))
+    await waitFor(() => expect(patch).toHaveBeenCalledOnce())
+    expect(patch).toHaveBeenCalledWith('/api/option/model_pricing', {
+      changes: [
+        { model_name: 'example', expected_version: 'v1', pricing: values },
+        ...(kind === 'batch'
+          ? [
+              {
+                model_name: 'copy-target',
+                expected_version: 'v2',
+                pricing: values,
+              },
+            ]
+          : []),
+      ],
+      publish: { request_id: expect.any(String), environment_ids: [8] },
+    })
+  }
+)

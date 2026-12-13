@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { Plug, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -30,15 +30,10 @@ import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { getModelPricing } from '@/features/model-pricing/api'
 import { PriceDeliveryResults } from '@/features/model-pricing/price-delivery-results'
-import { usePricePublisher } from '@/features/model-pricing/price-publication'
-import { api } from '@/lib/api'
+import { usePublishSavedPrices } from '@/features/model-pricing/price-publication'
 import { formatTimestampToDate } from '@/lib/format'
-import {
-  createServerError,
-  getServerErrorMessage,
-} from '@/lib/server-error-message'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import {
   deleteSyncEnvironment,
@@ -304,31 +299,8 @@ export function SyncEnvironmentsPage() {
 
 function PricePublicationHistory() {
   const { t } = useTranslation()
-  const publisher = usePricePublisher()
+  const send = usePublishSavedPrices()
   const [name, setName] = useState('')
-  const send = useMutation({
-    mutationFn: async () => {
-      const model = name.trim()
-      const snapshot = await getModelPricing([model])
-      const changes = [
-        { model_name: model, expected_version: snapshot.entries[0].version },
-      ]
-      const opts = await publisher.choose({
-        models: [model],
-        intent: JSON.stringify(changes),
-        confirm: true,
-        deleting: false,
-        remoteOnly: true,
-      })
-      if (!opts) return
-      const { data } = await api.post('/api/sync/price-publications', {
-        changes,
-        publish: opts,
-      })
-      if (!data.success) throw createServerError(data, 'Operation failed')
-      publisher.completed(data.data.publication_id)
-    },
-  })
   return (
     <section className='space-y-3'>
       <div className='flex gap-2'>
@@ -341,14 +313,14 @@ function PricePublicationHistory() {
         <Button
           variant='outline'
           disabled={!name.trim() || send.isPending}
-          onClick={() => send.mutate()}
+          onClick={() => send.mutate([name.trim()])}
         >
           {t('Publish saved price')}
         </Button>
       </div>
       {send.isError && <p role='alert'>{send.error.message}</p>}
       <PriceDeliveryResults />
-      {publisher.dialog}
+      {send.dialog}
     </section>
   )
 }

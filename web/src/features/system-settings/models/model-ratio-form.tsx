@@ -88,7 +88,8 @@ type ModelRatioFormProps = {
   publishInSave?: boolean
   onSave: (
     values: ModelFormValues,
-    deletedNames?: ReadonlySet<string>
+    deletedNames?: ReadonlySet<string>,
+    submittedNames?: ReadonlySet<string>
   ) => Promise<void>
   onReset: () => void
   isSaving: boolean
@@ -204,17 +205,26 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   const [editMode, setEditMode] = useState<'visual' | 'json'>('visual')
   const visualEditorRef = useRef<ModelRatioVisualEditorHandle>(null)
   const deletedNames = useRef(new Set<string>())
+  const submittedNames = useRef(new Set<string>())
+  const [hasSubmittedPrices, setHasSubmittedPrices] = useState(false)
+  const markSubmitted = useCallback((names: string[]) => {
+    for (const name of names) submittedNames.current.add(name)
+    setHasSubmittedPrices(submittedNames.current.size > 0)
+  }, [])
   const markDeleted = useCallback((name: string) => {
     deletedNames.current.add(name)
   }, [])
   useEffect(() => {
     deletedNames.current.clear()
+    submittedNames.current.clear()
+    setHasSubmittedPrices(false)
   }, [savedValues])
   const submitDraft = useCallback(
     (values: ModelFormValues) =>
       onSave(
         values,
-        deletedNames.current.size ? deletedNames.current : undefined
+        deletedNames.current.size ? deletedNames.current : undefined,
+        submittedNames.current.size ? submittedNames.current : undefined
       ),
     [onSave]
   )
@@ -238,6 +248,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   const hasChanges =
     changeRows.length > 0 ||
     pendingEditor ||
+    hasSubmittedPrices ||
     exposeRatioEnabled !== savedValues.ExposeRatioEnabled
 
   const enabledModelsQuery = useQuery({
@@ -316,6 +327,8 @@ export const ModelRatioForm = memo(function ModelRatioForm({
 
   const handleDiscard = useCallback(() => {
     deletedNames.current.clear()
+    submittedNames.current.clear()
+    setHasSubmittedPrices(false)
     visualEditorRef.current?.closeEditor()
     form.reset({
       ...savedValues,
@@ -498,6 +511,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               }
               filterMode={isUnsetVariant ? 'unset' : 'all'}
               onSave={handleSave}
+              onApplyPricing={markSubmitted}
               onRemovePrice={markDeleted}
               isSaving={isSaving}
               onEditorDirtyChange={setEditorDirty}

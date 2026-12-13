@@ -52,7 +52,6 @@ afterEach(() => {
 const registration = {
   source_site_id: 'source-a',
   token_sha256: 'a'.repeat(64),
-  allowed_ips: [],
   scope: 'price',
 }
 
@@ -110,12 +109,12 @@ it('generates a token after verification and copies the receiver registration', 
   ).toBeVisible()
 })
 
-it('binds the receiving authorization proof to the version and exact edited IP list', async () => {
+it('binds the receiving authorization proof to the version and exact token registration without an IP list', async () => {
   const user = userEvent.setup()
   vi.spyOn(api, 'get').mockResolvedValue({
     data: { success: true, data: { version: 'v1', registrations: [] } },
   })
-  const grant = { ...registration, allowed_ips: ['203.0.113.8'] }
+  const grant = { ...registration }
   const put = vi.spyOn(api, 'put').mockResolvedValue({
     data: { success: true, data: { version: 'v2', registrations: [grant] } },
   })
