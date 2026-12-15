@@ -586,6 +586,7 @@ export function ChannelsTable() {
                 title: t('Group'),
                 options: groupFilterOptions,
                 singleSelect: true,
+                translateOptionLabels: false,
               },
             ],
             preActions: (

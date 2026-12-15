@@ -151,15 +151,22 @@ type worldJournal struct {
 }
 
 type worldMediaStats struct {
-	VideoFrames     uint32 `json:"video_frames"`
-	AudioChunks     uint32 `json:"audio_chunks"`
-	MediaBytes      int64  `json:"media_bytes"`
-	DroppedVideo    uint64 `json:"gateway_dropped_video"`
-	ControlMessages uint32 `json:"control_messages"`
-	FirstFrameMS    int64  `json:"first_frame_ms"`
-	StreamMS        int64  `json:"stream_ms"`
-	StopLatencyMS   int64  `json:"stop_latency_ms"`
-	EndReason       string `json:"end_reason"`
+	VideoFrames        uint32 `json:"video_frames"`
+	AudioChunks        uint32 `json:"audio_chunks"`
+	MediaBytes         int64  `json:"media_bytes"`
+	DroppedVideo       uint64 `json:"gateway_dropped_video"`
+	DroppedAudio       uint64 `json:"gateway_dropped_audio"`
+	VideoRTPDrops      uint64 `json:"video_rtp_dropped_packets"`
+	VideoRTPPadding    uint64 `json:"video_rtp_padding_packets"`
+	VideoAssemblyLagMS int64  `json:"video_assembly_peak_lag_ms"`
+	VideoErrors        uint64 `json:"video_decode_errors"`
+	VideoPeakLagMS     int64  `json:"video_peak_lag_ms"`
+	VideoTailFrames    uint32 `json:"video_tail_frames"`
+	ControlMessages    uint32 `json:"control_messages"`
+	FirstFrameMS       int64  `json:"first_frame_ms"`
+	StreamMS           int64  `json:"stream_ms"`
+	StopLatencyMS      int64  `json:"stop_latency_ms"`
+	EndReason          string `json:"end_reason"`
 }
 
 func worldAccountFingerprint(info *relaycommon.RelayInfo) string {
@@ -378,18 +385,20 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		err   error
 	}
 	events := make(chan result, 2)
-	var droppedVideo atomic.Uint64
+	var googleDroppedVideo atomic.Uint64
 	go func() {
 		haveVideo := false
 		for {
 			e, err := s.receive()
-			if err == nil && e.Type == "video" && haveVideo {
+			// Reactor already bounds each track in its own media buffer. Let
+			// pressure reach that FIFO instead of dropping again here.
+			if s.google && err == nil && e.Type == "video" && haveVideo {
 				select {
 				case <-readerCtx.Done():
 					return
 				case events <- result{event: e}:
 				default:
-					droppedVideo.Add(1)
+					googleDroppedVideo.Add(1)
 				}
 				continue
 			}
@@ -411,11 +420,14 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	done := ctx.Done()
 	var started time.Time
 	var stopTime time.Time
-	var sequence [3]uint32
+	var sent [3]uint32
+	var lastVideoUS uint64
+	limitUS := uint64(seconds) * 1_000_000
 	var terminal *worldProviderEvent
 	reason := "upstream_ended"
 	stopping := false
 	gone := err != nil
+	liveStatus := "live"
 	stop := func(why string) {
 		if stopping {
 			return
@@ -423,6 +435,13 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		stopping = true
 		stopTime = time.Now()
 		reason = why
+		if r := s.reactor; r != nil && why == "max_duration" && liveStatus == "live" && lastVideoUS+41_667 < limitUS {
+			r.drain.Store(&reactorMediaDrain{
+				limitUS:  limitUS,
+				deadline: stopTime.Add(2 * time.Second),
+				caughtUp: make(chan struct{}, 1),
+			})
+		}
 		_ = s.control(dto.WorldCommand{Type: "world.stop"})
 		timer.Reset(8 * time.Second)
 	}
@@ -430,7 +449,6 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		stop("client_disconnected")
 	}
 	width, height := worldVideoSize(info.UpstreamModelName)
-	liveStatus := "live"
 	channels := 1
 	if s.google {
 		channels = 2
@@ -542,7 +560,12 @@ session:
 				}
 				break session
 			case "audio", "video":
-				if gone || stopping {
+				// At the duration limit send stop immediately, but keep delayed
+				// media within the requested RTP window until the terminal event.
+				if gone || (stopping && (s.google || reason != "max_duration")) {
+					continue
+				}
+				if s.reactor != nil && e.mediaTimeUS >= limitUS {
 					continue
 				}
 				if started.IsZero() {
@@ -566,24 +589,35 @@ session:
 					media = 2
 					codec = "pcm_s16le"
 				}
-				ts := uint64(time.Since(started).Microseconds())
+				seq, ts := e.mediaSequence, e.mediaTimeUS
+				if s.google {
+					seq, ts = sent[media], uint64(time.Since(started).Microseconds())
+				}
 				if transport == "binary" {
 					b := make([]byte, 16+len(e.Data))
 					b[0] = 1
 					b[1] = media
 					b[2] = media
-					binary.BigEndian.PutUint32(b[4:8], sequence[media])
+					binary.BigEndian.PutUint32(b[4:8], seq)
 					binary.BigEndian.PutUint64(b[8:16], ts)
 					copy(b[16:], e.Data)
 					err = writeWorldFrame(client, websocket.BinaryMessage, b)
 				} else {
-					err = WriteWorldEvent(client, gin.H{"type": "world." + e.Type + ".delta", "world_id": id, "sequence": sequence[media], "timestamp_us": ts, "format": codec, "data": e.Data})
+					err = WriteWorldEvent(client, gin.H{"type": "world." + e.Type + ".delta", "world_id": id, "sequence": seq, "timestamp_us": ts, "format": codec, "data": e.Data})
 				}
 				if err != nil {
 					gone = true
 					stop("client_disconnected")
 				} else {
-					sequence[media]++
+					sent[media]++
+					if media == 1 && s.reactor != nil {
+						lastVideoUS = ts
+						lag := time.Since(started).Milliseconds() - int64(ts/1000)
+						j.Media.VideoPeakLagMS = max(j.Media.VideoPeakLagMS, lag)
+						if stopping {
+							j.Media.VideoTailFrames++
+						}
+					}
 					j.Media.MediaBytes += int64(len(e.Data))
 				}
 			}
@@ -604,8 +638,17 @@ session:
 			logger.LogWarn(c, common.LogText("Reactor world %s failed (%s): %s", id, reason, code))
 		}
 	}
-	j.Media.VideoFrames, j.Media.AudioChunks = sequence[1], sequence[2]
-	j.Media.DroppedVideo = droppedVideo.Load()
+	j.Media.VideoFrames, j.Media.AudioChunks = sent[1], sent[2]
+	if r := s.reactor; r != nil {
+		j.Media.DroppedVideo = r.video.dropped.Load()
+		j.Media.DroppedAudio = r.audio.dropped.Load()
+		j.Media.VideoRTPDrops = r.videoRTPDrops.Load()
+		j.Media.VideoRTPPadding = r.videoRTPPadding.Load()
+		j.Media.VideoAssemblyLagMS = r.videoAssemblyLagMS.Load()
+		j.Media.VideoErrors = r.videoErrors.Load()
+	} else {
+		j.Media.DroppedVideo = googleDroppedVideo.Load()
+	}
 	j.Media.EndReason = reason
 	if !started.IsZero() {
 		j.Media.StreamMS = time.Since(started).Milliseconds()

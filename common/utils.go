@@ -298,6 +298,7 @@ func MessageWithRequestId(message string, id string, original ...string) string 
 	if rewritten := RewriteErrorMessage(cause); rewritten != cause {
 		message = rewritten
 	}
+	message = PublicErrorText(message)
 	OptionMapRWMutex.RLock()
 	doc := OptionMap["general_setting.docs_link"]
 	OptionMapRWMutex.RUnlock()

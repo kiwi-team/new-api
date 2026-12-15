@@ -583,6 +583,17 @@ func TestKling4Video(t *testing.T) {
 		assert.EqualValues(t, 30, value.(map[string]any)["billable_seconds"])
 	})
 
+	for size, ratio := range map[string]string{"1440x1080": "4:3", "1080x1440": "3:4"} {
+		t.Run(size, func(t *testing.T) {
+			ctx := map[string]any{"model": "kling-4.0", "apiKey": "key", "baseUrl": "https://api.example",
+				"requestBody": map[string]any{"prompt": "a cat", "size": size}}
+			value, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+			require.NoError(t, err)
+			body := value.(map[string]any)["body"].(map[string]any)
+			assert.Equal(t, ratio, body["settings"].(map[string]any)["aspect_ratio"])
+		})
+	}
+
 	t.Run("multipart preserves false and the host file reference", func(t *testing.T) {
 		value, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
 			"model": "kling-4.0", "body": map[string]any{"kind": "multipart", "fields": map[string]any{"seconds": []string{"5"}, "metadata": []string{`{"watermark":false}`}}, "files": []any{map[string]any{"field": "input_reference", "ref": "request_file:input_reference", "mimeType": "image/png", "size": 100}}},

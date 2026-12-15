@@ -77,7 +77,7 @@ func SetRelayRouter(router *gin.Engine) {
 	relayV1Router.Use(middleware.SystemPerformanceCheck())
 	relayV1Router.GET("/worlds/realtime", middleware.CriticalRateLimit(), controller.RedeemWorldTicket, middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), controller.WorldWebSocket)
 	relayV1Router.POST("/worlds/tickets", middleware.CriticalRateLimit(), middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), controller.IssueWorldTicket)
-	relayV1Router.Use(middleware.TokenAuth(), middleware.AlertAuthenticatedRequest())
+	relayV1Router.Use(middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), middleware.RejectFailedRequestBody)
 	{
 		// Responses WebSocket route. Channel selection happens after the first
 		// response.create event; each event runs the ordinary request limiter.
@@ -241,7 +241,7 @@ func SetRelayRouter(router *gin.Engine) {
 	})
 	relayGeminiRouter.Use(middleware.RouteTag("relay"))
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
-	relayGeminiRouter.Use(middleware.TokenAuth(), middleware.AlertAuthenticatedRequest())
+	relayGeminiRouter.Use(middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), middleware.RejectFailedRequestBody)
 	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
 	relayGeminiRouter.Use(middleware.Distribute())
 	{

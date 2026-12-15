@@ -105,10 +105,33 @@ func ExtendWriteDeadline(c *gin.Context) {
 	}
 }
 
-func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+// StreamScannerOption customizes StreamScannerHandler behavior.
+type StreamScannerOption func(*streamScannerConfig)
+
+type streamScannerConfig struct {
+	isFirstResponse func(data string) bool
+}
+
+// WithFirstResponsePredicate delays info.SetFirstResponseTime until a
+// non-[DONE] SSE data frame satisfies pred. A nil predicate preserves the
+// default behavior of recording the first non-[DONE] data frame.
+func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption {
+	return func(cfg *streamScannerConfig) {
+		cfg.isFirstResponse = pred
+	}
+}
+
+func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
 
 	if resp == nil || dataHandler == nil {
 		return
+	}
+
+	var cfg streamScannerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 
 	// Finish the request keepalive before changing headers. The scanner owns
@@ -295,7 +318,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 			if data != "[DONE]" {
 				common.ObserveTimingProtocol(c.Request.Context(), "first_sse_data_at_ms", false, false)
-				info.SetFirstResponseTime()
+				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
+					info.SetFirstResponseTime()
+				}
 				info.ReceivedResponseCount++
 
 				select {

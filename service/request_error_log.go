@@ -86,7 +86,11 @@ func RecordRequestError(c *gin.Context, apiErr *types.NewAPIError) {
 	if state.recorded[identity] {
 		return
 	}
-	saveRequestError(c, apiErr.ToOpenAIError(), c.GetInt("channel_id"), c.GetString("channel_name"), c.GetString(common.UpstreamRequestIdKey), time.Since(state.started).Milliseconds(), !c.GetBool(common.KeyChannelRaceAttempt))
+	entry := apiErr.ToOpenAIError()
+	if class := c.GetString(common.KeyRequestFailureClass); class != "" {
+		entry.Code = class
+	}
+	saveRequestError(c, entry, c.GetInt("channel_id"), c.GetString("channel_name"), c.GetString(common.UpstreamRequestIdKey), time.Since(state.started).Milliseconds(), !c.GetBool(common.KeyChannelRaceAttempt))
 }
 
 // RecordChannelErrorLog deliberately keeps every attempt, including repeated
@@ -133,7 +137,7 @@ func ClientErrorMessage(c *gin.Context, message string) string {
 	if rewritten := common.RewriteErrorMessage(original); rewritten != original {
 		return rewritten
 	}
-	return message
+	return common.PublicErrorText(message)
 }
 
 // RewriteClientErrorMessage preserves protocol text verbatim unless an
@@ -144,7 +148,7 @@ func RewriteClientErrorMessage(c *gin.Context, message string) string {
 		original = message
 	}
 	if common.RewriteErrorMessage(original) == original {
-		return message
+		return common.PublicErrorText(message)
 	}
 	return ClientErrorMessage(c, message)
 }

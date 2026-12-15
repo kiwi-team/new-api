@@ -3,6 +3,8 @@
 
 # Errors returned to AI clients
 relay.invalid_request_format: "请求格式错误，请通过 IM 软件联系管理员"
+relay.body_interrupted: "未能完整读取请求体，请检查连接后重试。"
+relay.body_timeout: "接收请求体超时。"
 common.database_error: "数据库出错，请联系管理员"
 auth.user_banned: "用户已被封禁"
 token.get_info_failed: "获取令牌信息失败，请稍后重试"
@@ -185,6 +187,7 @@ distributor.model_name_required: "未指定模型名称，模型名称不能为�
 distributor.invalid_playground_request: "无效的playground请求，{{.Error}}"
 distributor.group_access_denied: "无权访问该分组"
 distributor.get_channel_failed: "获取分组 {{.Group}} 下模型 {{.Model}} 的可用渠道失败（distributor）：{{.Error}}"
+distributor.model_not_found: "当前请求可用的分组中未配置模型 {{.Model}}"
 distributor.no_available_channel: "分组 {{.Group}} 下模型 {{.Model}} 无可用渠道（distributor）"
 distributor.no_available_channel_task_plugin: "分组 {{.Group}} 下模型 {{.Model}} 无可用渠道：该模型由任务插件认领，但当前没有启用的渠道可服务此模型（distributor）"
 distributor.invalid_request_parse_model: "无法解析模型"

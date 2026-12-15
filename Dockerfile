@@ -10,7 +10,7 @@ COPY ./VERSION /build/VERSION
 RUN DISABLE_ESLINT_PLUGIN='true' VITE_REACT_APP_VERSION=$(cat /build/VERSION) bun run build
 
 # Run the compiler natively and cross-compile using TARGETOS/TARGETARCH below.
-FROM --platform=$BUILDPLATFORM golang:1.26.10-alpine@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca AS builder2
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS builder2
 ENV GO111MODULE=on CGO_ENABLED=0 GOWORK=off
 
 ARG TARGETOS
@@ -21,10 +21,12 @@ ENV GOEXPERIMENT=greenteagc
 WORKDIR /build
 
 COPY go.mod go.sum ./
-# relaykit and tokenkit are local submodules referenced via replace; their
-# go.mod files must be present for go mod download to resolve the main module graph.
+# relaykit, tokenkit and pluginkit are local submodules referenced via replace;
+# their go.mod files must be present for go mod download to resolve the main
+# module graph.
 COPY relaykit/go.mod ./relaykit/go.mod
 COPY tokenkit/go.mod ./tokenkit/go.mod
+COPY pluginkit/go.mod ./pluginkit/go.mod
 RUN go mod download
 
 # .dockerignore defines the source files allowed into this build context.

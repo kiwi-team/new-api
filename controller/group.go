@@ -44,11 +44,13 @@ func GetUserGroups(c *gin.Context) {
 		userId = parsedUserID
 		targetRequested = true
 	}
-	var err error
-	userGroup, err = model.GetUserGroup(userId, false)
-	if targetRequested && err != nil {
-		common.ApiErrorI18n(c, i18n.MsgUserNotExists)
-		return
+	if userId > 0 {
+		var err error
+		userGroup, err = model.GetUserGroup(userId, false)
+		if targetRequested && err != nil {
+			common.ApiErrorI18n(c, i18n.MsgUserNotExists)
+			return
+		}
 	}
 	userUsableGroups := service.GetUserUsableGroups(userGroup)
 	for groupName := range ratio_setting.GetGroupRatioCopy() {

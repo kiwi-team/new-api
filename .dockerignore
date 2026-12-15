@@ -35,6 +35,8 @@
 !oauth/**
 !pkg/
 !pkg/**
+!pluginkit/
+!pluginkit/**
 !plugins/
 !plugins/**
 !relay/

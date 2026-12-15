@@ -4,11 +4,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -16,9 +19,11 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 const seeduplexNativeUsage = `{"input_text_tokens":100,"input_audio_tokens":200,"cached_text_tokens":300,"cached_audio_tokens":400,"output_text_tokens":50,"output_audio_tokens":60}`
@@ -199,6 +204,18 @@ func seeduplexSocketPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
 }
 
 func TestSeeduplexRelayPassthroughAndBillingLifecycle(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "channels.db")), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&model.Channel{}))
+	channel := model.Channel{Type: constant.ChannelTypeVolcEngine, Name: "seeduplex", Status: common.ChannelStatusEnabled, Models: seeduplexModel}
+	require.NoError(t, db.Create(&channel).Error)
+	previousDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = previousDB })
+
 	for _, ending := range []string{"normal close", "client disconnected", "provider error", "quota exhausted", "malformed usage"} {
 		t.Run(ending, func(t *testing.T) {
 			oldEnabled, oldControls := common.AlertingEnabled, common.AlertingControlsEnabled
@@ -213,7 +230,7 @@ func TestSeeduplexRelayPassthroughAndBillingLifecycle(t *testing.T) {
 			billing := &seeduplexTestBilling{reject: ending == "quota exhausted"}
 			info := relaycommon.GenRelayInfoWs(ctx, gatewayClient)
 			info.TargetWs, info.Billing, info.OriginModelName = gatewayTarget, billing, seeduplexModel
-			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: seeduplexModel}
+			info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: channel.Id, UpstreamModelName: seeduplexModel}
 			info.PriceData = hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}}
 			info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: 500000}
 			type result struct {

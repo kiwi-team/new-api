@@ -244,11 +244,8 @@ it('keeps pagination outside the scrolling rules panel when a full page is loade
   const scrollArea = panel.closest('.overflow-auto')
   expect(scrollArea).not.toBeNull()
   expect(scrollArea).not.toContainElement(pagination)
-  expect(screen.getByRole('main')).toHaveClass(
-    'min-h-0',
-    'flex-1',
-    'overflow-hidden'
-  )
+  const page = scrollArea?.closest('.min-h-0.flex-1.overflow-hidden')
+  expect(page).toContainElement(pagination)
   expect(screen.getByRole('button', { name: 'Go to next page' })).toBeEnabled()
 })
 

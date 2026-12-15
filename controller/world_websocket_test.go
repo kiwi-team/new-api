@@ -52,9 +52,14 @@ func TestGenieWorldSocket(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Raw(q).Scan(&version).Error)
 	t.Log(model.DB.Dialector.Name(), version)
+	// Keep asynchronous balance reminders from outliving this test's database
+	// and racing the restoration of batch-update settings.
+	prevReminders := common.QuotaRemindEnabled
+	common.QuotaRemindEnabled = false
 	prevBatch, prevLogs, prevQ := common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaPerUnit
 	common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaPerUnit = false, true, 500000
 	t.Cleanup(func() {
+		common.QuotaRemindEnabled = prevReminders
 		common.BatchUpdateEnabled, common.LogConsumeEnabled, common.QuotaPerUnit = prevBatch, prevLogs, prevQ
 	})
 	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": 8000000, "setting": `{"billing_preference":"wallet_only"}`}).Error)
@@ -242,17 +247,7 @@ func TestGenieWorldSocket(t *testing.T) {
 				frame, err := jpeg.Decode(bytes.NewReader(b[16:]))
 				require.NoError(t, err)
 				assert.Equal(t, image.Rect(0, 0, 1280, 720), frame.Bounds())
-				close(rtc.haveVideo)
-				// Wait for the mono Opus track in the same stream.
-				for {
-					kind, b, err = client.ReadMessage()
-					require.NoError(t, err)
-					require.Equal(t, websocket.BinaryMessage, kind)
-					if len(b) > 16 && b[1] == 2 {
-						assert.Equal(t, 1920, len(b)-16)
-						break
-					}
-				}
+				rtc.checkMediaTiming(t, client, b)
 			} else {
 				assert.Equal(t, []byte{1, 2, 3}, b[16:])
 			}
@@ -299,7 +294,10 @@ func TestGenieWorldSocket(t *testing.T) {
 					if k == websocket.TextMessage {
 						var terminal map[string]any
 						require.NoError(t, common.Unmarshal(data, &terminal))
-						assert.Equal(t, "world.completed", terminal["type"])
+						if terminal["type"] == "world.status" {
+							continue
+						}
+						require.Equal(t, "world.completed", terminal["type"])
 						assert.Equal(t, "settled", terminal["settlement"])
 						assert.Equal(t, "1.6003907275", terminal["usage"].(map[string]any)["amount_usd"])
 						require.Equal(t, 16.003907275, terminal["usage"].(map[string]any)["duration_seconds"])
@@ -318,6 +316,13 @@ func TestGenieWorldSocket(t *testing.T) {
 			}, 5*time.Second, 30*time.Millisecond)
 			if reactor {
 				assert.Equal(t, 800195, row.Quota)
+				var fields map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(row.Response, &fields))
+				assert.GreaterOrEqual(t, fields["video_frames"], 3.0)
+				assert.GreaterOrEqual(t, fields["audio_chunks"], 3.0)
+				for _, key := range []string{"gateway_dropped_video", "gateway_dropped_audio", "video_rtp_dropped_packets", "video_decode_errors"} {
+					assert.Equal(t, 0.0, fields[key], key)
+				}
 				assert.Contains(t, row.Other, "reactor_created_to_close")
 				assert.Contains(t, row.Usage, `"created_at":"2026-12-09T16:32:17.407402905Z"`)
 				assert.Contains(t, row.Usage, `"closed_at":"2026-12-09T16:32:33.41131018Z"`)
@@ -847,6 +852,51 @@ func (f *worldRTCFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func readWorldMediaFrame(t *testing.T, client *websocket.Conn) []byte {
+	t.Helper()
+	for {
+		kind, frame, err := client.ReadMessage()
+		require.NoError(t, err)
+		if kind == websocket.BinaryMessage {
+			require.Greater(t, len(frame), 16)
+			return frame
+		}
+		// Periodic status events can arrive between any two media packets.
+		var event map[string]any
+		require.NoError(t, common.Unmarshal(frame, &event))
+		require.Equal(t, "world.status", event["type"], "%v", event)
+	}
+}
+
+func (f *worldRTCFixture) checkMediaTiming(t *testing.T, client *websocket.Conn, first []byte) {
+	t.Helper()
+	assert.Zero(t, binary.BigEndian.Uint32(first[4:8]))
+	assert.Zero(t, binary.BigEndian.Uint64(first[8:16]))
+	for i, want := range []uint64{41_666, 83_333} {
+		frame := readWorldMediaFrame(t, client)
+		require.Equal(t, byte(1), frame[1])
+		assert.Equal(t, uint32(i+1), binary.BigEndian.Uint32(frame[4:8]))
+		assert.Equal(t, want, binary.BigEndian.Uint64(frame[8:16]))
+	}
+	close(f.haveVideo)
+	var firstAudio uint64
+	for i := uint32(0); i < 3; {
+		frame := readWorldMediaFrame(t, client)
+		if frame[1] == 1 {
+			continue
+		}
+		require.Equal(t, byte(2), frame[1])
+		assert.Len(t, frame[16:], 1920)
+		assert.Equal(t, i, binary.BigEndian.Uint32(frame[4:8]))
+		ts := binary.BigEndian.Uint64(frame[8:16])
+		if i == 0 {
+			firstAudio = ts
+		}
+		assert.Equal(t, firstAudio+uint64(i)*20_000, ts)
+		i++
+	}
+}
+
 func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample, videoResumed, audioResumed *atomic.Bool, delivered <-chan struct{}) {
 	w, h := 1280, 720
 	if f.model == constant.ReactorHaloModel {
@@ -859,7 +909,8 @@ func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample,
 	if !assert.NoError(f.t, err) {
 		return
 	}
-	ticker := time.NewTicker(time.Second / 24)
+	const burst = 4
+	ticker := time.NewTicker(burst * time.Second / 24)
 	defer ticker.Stop()
 	timeout := time.After(5 * time.Second)
 	for {
@@ -877,8 +928,14 @@ func (f *worldRTCFixture) sendMedia(video, audio *webrtc.TrackLocalStaticSample,
 				}
 				return
 			default:
-				if videoResumed.Load() && video.WriteSample(media.Sample{Data: data, Duration: time.Second / 24}) != nil {
-					return
+				if videoResumed.Load() {
+					// Burst delivery with exactly 3750 ticks per picture on the
+					// 90 kHz track, independent of the WebSocket write cadence.
+					for range burst {
+						if video.WriteSample(media.Sample{Data: data, Duration: 41_666_667 * time.Nanosecond}) != nil {
+							return
+						}
+					}
 				}
 			}
 		}
@@ -898,7 +955,7 @@ func testHaloWorldSocket(t *testing.T, rtc *worldRTCFixture, client *websocket.C
 			}
 			var event map[string]any
 			require.NoError(t, common.Unmarshal(data, &event))
-			if event["type"] == "world.status" && kind != "world.status" {
+			if event["type"] != kind && (event["type"] == "world.status" || event["type"] == "world.audio.delta" || event["type"] == "world.video.delta") {
 				continue
 			}
 			require.Equal(t, kind, event["type"], "%v", event)
@@ -973,15 +1030,7 @@ func testHaloWorldSocket(t *testing.T, rtc *worldRTCFixture, client *websocket.C
 	pic, err := jpeg.Decode(bytes.NewReader(data[16:]))
 	require.NoError(t, err)
 	assert.Equal(t, image.Rect(0, 0, 832, 480), pic.Bounds())
-	close(rtc.haveVideo)
-	for {
-		_, data, err = client.ReadMessage()
-		require.NoError(t, err)
-		if len(data) > 16 && data[1] == 2 {
-			assert.Len(t, data[16:], 1920)
-			break
-		}
-	}
+	rtc.checkMediaTiming(t, client, data)
 	send := func(event map[string]any) {
 		t.Helper()
 		event["world_id"] = id
@@ -1036,12 +1085,19 @@ func testHaloWorldSocket(t *testing.T, rtc *worldRTCFixture, client *websocket.C
 		require.Equal(t, name, rtc.next(t).Type)
 	}
 	world.MaxDurationSeconds = common.GetPointer(1)
+	require.NoError(t, relay.WriteWorldEvent(client, map[string]any{"type": "session.configure", "media": map[string]string{"transport": "base64"}}))
+	readEvent("session.configured")
 	require.NoError(t, relay.WriteWorldEvent(client, create))
 	id = readEvent("world.created")["world"].(map[string]any)["id"].(string)
 	for _, name := range []string{"set_first_frame", "set_prompt", "set_seed", "start"} {
 		require.Equal(t, name, rtc.next(t).Type)
 	}
 	readEvent("world.started")
+	for i, want := range []float64{0, 41_666, 83_333} {
+		delta := readEvent("world.video.delta")
+		assert.Equal(t, float64(i), delta["sequence"])
+		assert.Equal(t, want, delta["timestamp_us"])
+	}
 	close(rtc.timedVideo)
 	send(map[string]any{"type": "world.pause", "paused": true})
 	require.Equal(t, "set_paused", rtc.next(t).Type)

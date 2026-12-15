@@ -7,6 +7,7 @@ usage() {
 
   ban IP [时长]        加黑，默认 720h。时长示例：30m、24h、7d
   unban IP             移除该 IP 的封禁
+  unban --all          清空所有来源的封禁（含网段和中央 API 下发的封禁），保留白名单
   allow IP [名单名]    加白，默认写入 trusted_ips，首次使用时创建名单
   unallow IP [名单名]  从指定白名单移除，默认为 trusted_ips
   blacklist [--all]    查看本机有效封禁，加 --all 包含中央 API 下发的封禁
@@ -52,9 +53,14 @@ case "$command" in
     ;;
   unban)
     (( $# == 1 )) || usage_error
-    ip=$(parse_ip "$1")
-    # 只移除单 IP 封禁，保留覆盖该 IP 的网段封禁。
-    cscli decisions delete --ip "$ip" --type ban --contained
+    if [[ $1 == --all ]]; then
+      # cscli 的 --all 会删除所有类型的决策，这里只删除封禁。
+      cscli decisions delete --type ban
+    else
+      ip=$(parse_ip "$1")
+      # 只移除单 IP 封禁，保留覆盖该 IP 的网段封禁。
+      cscli decisions delete --ip "$ip" --type ban --contained
+    fi
     ;;
   allow|unallow)
     (( $# == 1 || $# == 2 )) || usage_error

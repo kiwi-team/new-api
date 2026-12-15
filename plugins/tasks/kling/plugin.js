@@ -394,7 +394,7 @@ function kling4Payload(req) {
   let ratio = kling4Parameter(req, "aspect_ratio");
   const size = kling4Parameter(req, "size");
   if (size !== undefined) {
-    const sizes = { "1280x720": ["720p", "16:9"], "720x1280": ["720p", "9:16"], "1920x1080": ["1080p", "16:9"], "1080x1920": ["1080p", "9:16"] };
+    const sizes = { "1280x720": ["720p", "16:9"], "720x1280": ["720p", "9:16"], "1920x1080": ["1080p", "16:9"], "1080x1920": ["1080p", "9:16"], "1440x1080": ["1080p", "4:3"], "1080x1440": ["1080p", "3:4"] };
     if (!sizes[size]) throw new Error("unsupported Kling 4.0 size");
     if (resolution !== undefined && resolution !== sizes[size][0]) throw new Error("conflicting resolution");
     if (ratio !== undefined && ratio !== sizes[size][1]) throw new Error("conflicting aspect_ratio");
@@ -411,7 +411,7 @@ function kling4Payload(req) {
   settings.resolution = resolution === undefined ? "1080p" : resolution;
   if (!["720p", "1080p"].includes(settings.resolution)) throw new Error("resolution must be 720p or 1080p");
   if (ratio !== undefined) {
-    if (!["21:9", "16:9", "9:16", "1:1", "adaptive"].includes(ratio)) throw new Error("unsupported aspect_ratio");
+    if (!["21:9", "16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"].includes(ratio)) throw new Error("unsupported aspect_ratio");
     settings.aspect_ratio = ratio;
   }
   const audio = kling4Parameter(req, "audio");

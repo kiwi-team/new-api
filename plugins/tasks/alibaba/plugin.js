@@ -806,7 +806,7 @@ function objectValue(value, name) {
 
 // Decoders fold wan3.0's "-1 = smart duration" sentinel, wherever the client
 // put it, into one boolean marker; convert sends -1 upstream and extractUsage
-// reserves 30 seconds, the longest wan3.0 output, for it.
+// reserves the model's longest output for it.
 function normalizeRequest(value) {
   const req = Object.assign({}, value);
   const metadata = objectValue(req.metadata, "metadata");
@@ -1030,6 +1030,7 @@ function resolutionRatio(body) {
   const ratios = {
     "wan3.0-video": { "480P": 1, "720P": 2, "1080P": 4 },
     "wan3.0-video-prime": { "480P": 1, "720P": 2, "1080P": 4 },
+    happywan: { "480P": 1, "720P": 2, "1080P": 4 },
     "wan2.6-i2v": { "720P": 1, "1080P": 1 / 0.6 },
     "wan2.5-t2v-preview": { "480P": 1, "720P": 2, "1080P": 1 / 0.3 },
     "wan2.2-t2v-plus": { "480P": 1, "1080P": 5 },
@@ -1252,7 +1253,7 @@ export function extractUsage(ctx) {
   let seconds = body.parameters.duration;
   if (kind === "speech") seconds = 20;
   else if (profile.happywan) seconds = (seconds === -1 ? profile.maxDuration : seconds) + (hasVideo ? profile.maxDuration : 0);
-  else if (kind === "all" && (hasVideo || seconds === -1)) seconds = 30;
+  else if (kind === "all" && (hasVideo || seconds === -1)) seconds = profile.maxDuration;
   if (ctx.usagePurpose === "billing_ratios") {
     const ratios = { seconds: seconds };
     const resolution = resolutionRatio(body);
@@ -1297,7 +1298,7 @@ export function extractUsageOnComplete(task, taskResult, body) {
       facts.output_seconds = generated;
       facts.seconds = input + generated;
     }
-  } else if (model === "wan3.0-video" || model === "wan3.0-video-prime" || (!model && usage.input_video_duration != null)) {
+  } else if ((WAN_MODELS[model] || {}).kind === "all" || (!model && usage.input_video_duration != null)) {
     const inputSeconds = usage.input_video_duration;
     const outputSeconds = usage.output_video_duration ?? usage.duration;
     // Partial Wan3 statistics cannot establish the total billable duration.

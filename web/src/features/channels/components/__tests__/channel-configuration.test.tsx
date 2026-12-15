@@ -1159,6 +1159,55 @@ test('a failed creation keeps its draft and prevents duplicate submission while 
   expect(screen.getByLabelText('Name *')).toHaveValue('Video A')
 })
 
+test.each(['create', 'edit'] as const)(
+  'VolcEngine %s exposes upstream discovery and lets users select fetched models',
+  async (mode) => {
+    editingChannel.type = 45
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: ['upstream-model'] },
+    })
+    const user = userEvent.setup()
+    render(
+      <ConfigurationHarness
+        currentRow={mode === 'edit' ? editingChannel : undefined}
+      />
+    )
+    if (mode === 'create') {
+      await user.click(screen.getByRole('option', { name: /^VolcEngine / }))
+      fireEvent.change(screen.getByLabelText('API Key *'), {
+        target: { value: 'test-key' },
+      })
+    } else {
+      await screen.findByDisplayValue('Existing channel')
+    }
+
+    const fetch = screen.getByRole('button', { name: 'Fetch from Upstream' })
+    expect(fetch).toBeEnabled()
+    await user.click(fetch)
+    await user.click(
+      await screen.findByRole('checkbox', { name: 'upstream-model' })
+    )
+    expect(screen.getByRole('button', { name: 'upstream-model' })).toBeVisible()
+    if (mode === 'create') {
+      expect(post).toHaveBeenCalledWith(
+        '/api/channel/fetch_models',
+        expect.objectContaining({
+          type: 45,
+          key: 'test-key',
+          base_url: 'https://ark.cn-beijing.volces.com',
+        }),
+        expect.anything()
+      )
+    } else {
+      expect(api.get).toHaveBeenCalledWith(
+        '/api/channel/fetch_models/42',
+        expect.anything()
+      )
+      expect(post).not.toHaveBeenCalled()
+    }
+  }
+)
+
 test('model discovery discards a response for old credentials and retains manually selected models', async () => {
   const oldReply = deferredResponse<{
     data: { success: boolean; data: string[] }
@@ -1621,6 +1670,57 @@ test('a failed detail request blocks updating until retry loads the saved channe
   await user.click(screen.getByRole('button', { name: 'Retry' }))
   expect(await screen.findByDisplayValue('Existing channel')).toBeVisible()
   expect(screen.getByRole('button', { name: 'Update Channel' })).toBeEnabled()
+})
+
+test('a new channel defaults to a ratio of 1 and saves a custom ratio with the channel', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(await screen.findByRole('option', { name: /Video A/ }))
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: 'channel-secret' },
+  })
+  const tab = screen.getByRole('tab', { name: /Routing & Mapping/ })
+  await user.click(tab)
+  const ratio = screen.getByRole('spinbutton', { name: 'Channel ratio' })
+  expect(ratio).toHaveValue(1)
+  await user.clear(ratio)
+  await user.type(ratio, '2')
+  expect(tab).toHaveAccessibleName(/Configured/)
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+  await waitFor(() => expect(post).toHaveBeenCalled())
+  expect(post.mock.calls[0]?.[1]).toMatchObject({ channel: { ratio: 2 } })
+})
+
+test('editing restores the saved channel ratio and accepts a positive decimal after correcting invalid input', async () => {
+  editingChannel.ratio = 2
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const tab = screen.getByRole('tab', { name: /Routing & Mapping/ })
+  await user.click(tab)
+  const ratio = screen.getByRole('spinbutton', { name: 'Channel ratio' })
+  expect(ratio).toHaveValue(2)
+  await user.clear(ratio)
+  await user.type(ratio, '0')
+  await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
+  const save = screen.getByRole('button', { name: 'Update Channel' })
+  await user.click(save)
+  await waitFor(() => expect(tab).toHaveAttribute('aria-selected', 'true'))
+  const invalid = screen.getByRole('spinbutton', { name: 'Channel ratio' })
+  expect(invalid).toBeInvalid()
+  expect(screen.getByText('Must be greater than 0')).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+  await user.clear(invalid)
+  await user.type(invalid, '0.75')
+  await user.click(save)
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, ratio: 0.75 })
 })
 
 test('restoring routing defaults clears the configured indicator for both the block and category', async () => {
@@ -2242,6 +2342,8 @@ test('advanced custom edits preview draft connection settings with the saved key
 })
 
 test('an operator without sensitive write permission can discover saved models and update routing', async () => {
+  // A legacy ratio outside the editable range must not block routing changes.
+  editingChannel.ratio = 0
   useAuthStore.setState({
     auth: {
       ...originalAuth,
@@ -2291,12 +2393,15 @@ test('an operator without sensitive write permission can discover saved models a
   await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
   expect(screen.getByLabelText('Proxy Address')).toBeDisabled()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  expect(screen.getByLabelText('Channel ratio')).toBeDisabled()
+  expect(screen.getByLabelText('Channel ratio')).toHaveValue(0)
   fireEvent.change(screen.getByLabelText('Priority'), {
     target: { value: '8' },
   })
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, priority: 8 })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('ratio')
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('setting')
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('key')
 })

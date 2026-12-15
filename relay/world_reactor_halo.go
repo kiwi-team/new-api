@@ -176,7 +176,7 @@ func (r *reactorWorld) runHalo(setup context.Context, world *dto.WorldCreate) {
 				switch reply.RequestId {
 				case resetID:
 					if reply.Error == nil {
-						r.emit(worldProviderEvent{Type: "ended", Reason: "reset"})
+						r.end(worldProviderEvent{Type: "ended", Reason: "reset"})
 					}
 					return
 				case initID:
@@ -217,17 +217,17 @@ func (r *reactorWorld) runHalo(setup context.Context, world *dto.WorldCreate) {
 				lastState = phase
 				switch phase {
 				case "running":
-					r.live.Store(true)
+					r.setLive(true)
 					if previous == "paused" {
 						r.emit(worldProviderEvent{Type: "live"})
 					}
 				case "paused":
-					r.live.Store(false)
+					r.setLive(false)
 					r.emit(worldProviderEvent{Type: "paused"})
 				}
 			case "generation_started":
 				if lastState != "paused" {
-					r.live.Store(true)
+					r.setLive(true)
 				}
 			case "chunk_complete":
 				chunk := make(map[string]any)
@@ -245,7 +245,7 @@ func (r *reactorWorld) runHalo(setup context.Context, world *dto.WorldCreate) {
 				default:
 					event.Reason, event.Failed = "upstream_interrupted", true
 				}
-				r.emit(event)
+				r.end(event)
 				return
 			}
 		}

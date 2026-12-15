@@ -337,7 +337,10 @@ export const channelFormSchema = z
     path_whitelist: z.string().optional(),
     path_blacklist: z.string().optional(),
     // Channel-level multiplier (top-level column, not part of `setting`)
-    ratio: z.number().optional(),
+    ratio: z
+      .number({ error: 'Please enter a valid number' })
+      .positive('Must be greater than 0')
+      .optional(),
     // Type-specific settings (stored in settings JSON)
     is_enterprise_account: z.boolean().optional(), // OpenRouter specific
     vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
@@ -360,8 +363,11 @@ export const channelFormSchema = z
     upstream_model_update_check_enabled: z.boolean().optional(),
     upstream_model_update_auto_sync_enabled: z.boolean().optional(),
     upstream_model_update_ignored_models: z.string().optional(),
-    // The bound plugin's channel settings (type 61, stored in settings JSON)
+    // The bound plugin's channel settings (type 78, stored in settings JSON)
     plugin_config: z.record(z.string(), z.unknown()).optional(),
+    // Switches of the bound plugin's relay routes that differ from their
+    // defaults (type 78, stored in settings JSON)
+    plugin_routes: z.record(z.string(), z.boolean()).optional(),
     // Their values as typed, null until edited (not sent to backend)
     plugin_config_draft: z
       .record(z.string(), z.unknown())
@@ -574,6 +580,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
   plugin_config: {},
+  plugin_routes: {},
   plugin_config_draft: null,
 }
 
@@ -709,6 +716,7 @@ export function transformChannelToFormDefaults(
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
   let pluginConfig: Record<string, unknown> = {}
+  let pluginRoutes: Record<string, boolean> = {}
 
   if (channel.settings) {
     try {
@@ -745,12 +753,20 @@ export function transformChannelToFormDefaults(
       if (isJsonObjectValue(parsed.plugin_config)) {
         pluginConfig = parsed.plugin_config
       }
+      if (isJsonObjectValue(parsed.plugin_routes)) {
+        pluginRoutes = Object.fromEntries(
+          Object.entries(parsed.plugin_routes).filter(
+            (entry): entry is [string, boolean] => typeof entry[1] === 'boolean'
+          )
+        )
+      }
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to parse channel settings:', error)
     }
   }
 
+  const ratio = channel.ratio ?? 1
   return {
     name: channel.name || '',
     type: channel.type,
@@ -761,7 +777,8 @@ export function transformChannelToFormDefaults(
     group: parseGroups(channel.group || 'default'),
     model_mapping: channel.model_mapping || '',
     priority: channel.priority || 0,
-    ratio: channel.ratio ?? 1,
+    // Leave legacy non-positive ratios out of validation and updates until edited.
+    ratio: ratio > 0 ? ratio : undefined,
     weight: channel.weight || 0,
     test_model: channel.test_model || '',
     auto_ban: channel.auto_ban ?? 1,
@@ -802,6 +819,7 @@ export function transformChannelToFormDefaults(
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
     plugin_config: pluginConfig,
+    plugin_routes: pluginRoutes,
     plugin_config_draft: null,
   }
 }
@@ -1055,6 +1073,14 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   } else {
     delete settingsObj.plugin_config
   }
+  if (
+    formData.type === CHANNEL_TYPE_TASK_PLUGIN &&
+    Object.keys(formData.plugin_routes ?? {}).length > 0
+  ) {
+    settingsObj.plugin_routes = formData.plugin_routes
+  } else {
+    delete settingsObj.plugin_routes
+  }
 
   return JSON.stringify(settingsObj)
 }
@@ -1136,7 +1162,7 @@ export function transformFormDataToUpdatePayload(
     model_mapping: formData.model_mapping || null,
     priority: formData.priority ?? 0,
     weight: formData.weight ?? 0,
-    ratio: formData.ratio ?? null,
+    ratio: formData.ratio,
     test_model: formData.test_model || null,
     auto_ban: formData.auto_ban ?? 1,
     status_code_mapping: formData.status_code_mapping || null,

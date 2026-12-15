@@ -162,6 +162,7 @@
 
 | 保护能力 | 已发生的问题或保护背景 | 后续合并必须保持的行为 | 主要实现与回归锚点 |
 |---|---|---|---|
+| 2026-12-13 Gemini 流式协议、数据库错误分类与插件构建 | 新转换器和宿主可能重复生成结束帧、吞掉独立签名或带用量的空文本帧。数据库脱敏包装也可能抹掉唯一约束分类。独立插件模块容易被镜像构建上下文排除。 | Gemini 转 Chat 保留签名、用量和完整 SSE 日志，只发一次 finish。配置写冲突仍返回 409，客户端错误继续脱敏。两个 Dockerfile 均能复制并编译实际的 `pluginkit`。 | `TestGeminiChatThoughtSignaturesRoundTrip`、`TestGeminiToOpenAIStatefulStreamTerminal`、`TestGeminiFileRequestLoggingDatabaseMatrix`、`TestStoredOptionManagement`、`TestLogExportDatabaseMatrix`、两个 Dockerfile 和 `.dockerignore`。[本次冲突和验证记录](MERGE_PROD_MAIN_2026-12-13.md) |
 | 消费日志详情弹窗（2026-11-19） | 渠道选项已有缓存时，父组件刷新会重新创建渠道名称映射及表格单元格，打开的详情可能立即关闭。 | 渠道数据不变时复用查询转换函数及列定义。保持弹窗打开及管理员插件信息的可见性。 | `common-logs-columns.tsx`、`detail-preview.test.tsx` 的父组件刷新与插件权限用例 |
 | 插件顶层路由与控制台路径（2026-11-19） | main 开放顶层原生路由后，插件注册可能占用 prod 的控制台页面。 | 控制台命名空间继续保留。上游端点必须依据插件声明筛选，固定渠道编号沿用已存数据库里的值。 | `pkg/jsplugin/routing.go`、`TestReservedRouteNamespacesCoverConsolePages`、`channel-test-dialog-endpoints.test.tsx`、`channel-type-ids.test.ts` |
 | 单次尝试的上游请求 ID（2026-11-19） | 通用错误日志入口重新读取可变请求上下文时，后一轮的 ID 会覆盖前一次尝试。 | 渠道失败日志使用该次尝试结束时捕获的 ID，插件审计字段保留在同一条记录。 | `service/relay_error.go`、`TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata`、`TestErrorLogUpstreamRequestIDDatabaseMatrix` |

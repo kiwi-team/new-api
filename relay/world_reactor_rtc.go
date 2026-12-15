@@ -7,8 +7,10 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
+	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/pkg/reactorwire"
@@ -17,10 +19,9 @@ import (
 	"github.com/pion/interceptor"
 	"github.com/pion/opus"
 	"github.com/pion/rtcp"
-	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
-	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
+	"github.com/pion/webrtc/v4/pkg/media"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -99,14 +100,14 @@ func (r *reactorWorld) connect(ctx context.Context) (string, error) {
 	// Advertise only codecs we can decode in Go to the public JPEG/PCM format.
 	feedback := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}}
 	for _, codec := range []webrtc.RTPCodecParameters{
-		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000, RTCPFeedback: feedback}, PayloadType: 96},
-		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP9, ClockRate: 90000, SDPFmtpLine: "profile-id=0", RTCPFeedback: feedback}, PayloadType: 98},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: reactorVideoRate, RTCPFeedback: feedback}, PayloadType: 96},
+		{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP9, ClockRate: reactorVideoRate, SDPFmtpLine: "profile-id=0", RTCPFeedback: feedback}, PayloadType: 98},
 	} {
 		if err = engine.RegisterCodec(codec, webrtc.RTPCodecTypeVideo); err != nil {
 			return "codec_setup_failed", err
 		}
 	}
-	err = engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}, PayloadType: 111}, webrtc.RTPCodecTypeAudio)
+	err = engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: reactorAudioRate, Channels: 2}, PayloadType: 111}, webrtc.RTPCodecTypeAudio)
 	if err != nil {
 		return "codec_setup_failed", err
 	}
@@ -125,7 +126,17 @@ func (r *reactorWorld) connect(ctx context.Context) (string, error) {
 			lost()
 		}
 	})
-	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { r.readMedia(pc, track) })
+	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		r.mediaMu.Lock()
+		if r.closingMedia {
+			r.mediaMu.Unlock()
+			return
+		}
+		r.mediaReaders.Add(1)
+		r.mediaMu.Unlock()
+		defer r.mediaReaders.Done()
+		r.readMedia(pc, track)
+	})
 	var mapping []reactorTrack
 	var receivers []*webrtc.RTPTransceiver
 	haveVideo, haveAudio := false, false
@@ -242,89 +253,288 @@ func (r *reactorWorld) connect(ctx context.Context) (string, error) {
 	return "control_channel_failed", r.notify(&reactorwire.Control{Ping: &emptypb.Empty{}})
 }
 
-func (r *reactorWorld) emitMedia(kind string, data []byte) {
-	if !r.live.Load() {
+const (
+	reactorVideoRate uint32 = 90_000
+	reactorAudioRate uint32 = 48_000
+
+	// Buffer up to two seconds per session at 24 fps and 20 ms per PCM chunk.
+	// The writer drains immediately, without waiting for the buffers to fill.
+	reactorBufferSeconds int32 = 2
+	reactorVideoBuffer         = reactorBufferSeconds * 24
+	reactorAudioBuffer         = reactorBufferSeconds * 50
+)
+
+type reactorMediaTrack struct {
+	queued  atomic.Int32
+	dropped atomic.Uint64
+
+	// Protected by mediaMu. Each RTP track has its own random clock origin.
+	sequence         uint32
+	anchored         bool
+	baseRTP, lastRTP uint32
+	baseUS, lastUS   uint64
+}
+
+func (r *reactorWorld) setLive(live bool) {
+	r.mediaMu.Lock()
+	defer r.mediaMu.Unlock()
+	if !live {
+		r.liveSince = time.Time{}
 		return
 	}
-	select {
-	case r.events <- worldProviderEvent{Type: kind, Data: data}:
-	default:
+	if r.liveSince.IsZero() {
+		r.liveSince = time.Now()
+		// Halo may stop advancing its RTP clocks during a pause. Keep the
+		// world's origin and sequence numbers across a resume.
+		r.video.anchored, r.audio.anchored = false, false
+	}
+}
+
+func (t *reactorMediaTrack) timestamp(rtp, rate uint32, elapsedUS uint64) (uint64, bool) {
+	// Subtract before widening to handle uint32 wrap. Convert the full offset
+	// once per frame so fractional microseconds don't accumulate at 24 fps.
+	ts := t.baseUS + uint64(rtp-t.baseRTP)*1_000_000/uint64(rate)
+	if t.anchored {
+		delta := int32(rtp - t.lastRTP)
+		if delta <= 0 && delta >= -int32(rate) {
+			return 0, false // Duplicate or late sample.
+		}
+		// Preserve genuine gaps, but re-anchor a restarted RTP clock instead
+		// of producing a huge timestamp or moving backwards.
+		if delta < 0 || (delta > 2*int32(rate) && ts > elapsedUS+2_000_000) {
+			t.anchored = false
+		}
+	}
+	if !t.anchored {
+		ts = elapsedUS
+		if t.sequence != 0 {
+			ts = max(ts, t.lastUS+1)
+		}
+		t.baseRTP, t.baseUS, t.anchored = rtp, ts, true
+	}
+	t.lastRTP, t.lastUS = rtp, ts
+	return ts, true
+}
+
+func (r *reactorWorld) emitMedia(kind string, sample *media.Sample, data []byte) {
+	r.mediaMu.Lock()
+	defer r.mediaMu.Unlock()
+	if r.liveSince.IsZero() || sample.Timestamp.Before(r.liveSince) {
+		return
+	}
+	if sample.Timestamp.Before(r.firstVideo) {
+		return
+	}
+	track, rate, limit := &r.video, reactorVideoRate, reactorVideoBuffer
+	if kind == "audio" {
+		if r.firstVideo.IsZero() {
+			return
+		}
+		track, rate, limit = &r.audio, reactorAudioRate, reactorAudioBuffer
+	}
+	var elapsedUS uint64
+	if !r.firstVideo.IsZero() {
+		elapsedUS = uint64(sample.Timestamp.Sub(r.firstVideo).Microseconds())
+	}
+	ts, ok := track.timestamp(sample.PacketTimestamp, rate, elapsedUS)
+	if !ok {
+		return
+	}
+	// Compare assembly time against the RTP clock before decoding and WS
+	// delivery. These measurements are relative to the first live picture.
+	if kind == "video" && elapsedUS > ts {
+		lag := int64((elapsedUS - ts) / 1000)
+		if lag > r.videoAssemblyLagMS.Load() {
+			r.videoAssemblyLagMS.Store(lag)
+		}
+	}
+	if drain := r.drain.Load(); drain != nil && ts >= drain.limitUS {
+		if kind == "video" {
+			select {
+			case drain.caughtUp <- struct{}{}:
+			default:
+			}
+		}
+		return
+	}
+	e := worldProviderEvent{Type: kind, Data: data, mediaTimeUS: ts, mediaSequence: track.sequence}
+	if track.queued.Add(1) <= limit {
+		select {
+		case r.events <- e:
+			if r.firstVideo.IsZero() {
+				r.firstVideo = sample.Timestamp
+			}
+			track.sequence++
+			return
+		default:
+		}
+	}
+	track.queued.Add(-1)
+	track.dropped.Add(1)
+	// Start each track at zero, then expose overflows as sequence gaps.
+	if track.sequence == 0 {
+		track.anchored = false
+	} else {
+		track.sequence++
 	}
 }
 
 func (r *reactorWorld) readMedia(pc *webrtc.PeerConnection, t *webrtc.TrackRemote) {
-	var dep rtp.Depacketizer
-	switch t.Codec().MimeType {
+	var queue reactorRTPQueue
+	var frame reactorVideoFrame
+	var video chan *media.Sample
+	var decoder opus.Decoder
+	var pcm []int16
+	codec := t.Codec().MimeType
+	switch codec {
 	case webrtc.MimeTypeOpus:
-		dep = &codecs.OpusPacket{}
+		decoder = opus.NewDecoder()
+		pcm = make([]int16, 5760)
 	case webrtc.MimeTypeVP8:
-		dep = &codecs.VP8Packet{}
+		frame.dep = &codecs.VP8Packet{}
 	case webrtc.MimeTypeVP9:
-		dep = &codecs.VP9Packet{}
+		frame.dep = &codecs.VP9Packet{}
 	default:
 		return
 	}
-	builder := samplebuilder.New(512, dep, t.Codec().ClockRate, samplebuilder.WithMaxTimeDelay(250*time.Millisecond))
-	decoder := opus.NewDecoder()
-	pcm := make([]int16, 5760)
-	v8 := vp8.Decoder{FrameSizeLimit: 1280 * 720}
-	v9 := vp9.Decoder{FrameSizeLimit: 1280 * 720}
-	defer v9.Flush()
-	var lastPLI time.Time
+	if frame.dep != nil {
+		// Drain RTP while decoding prediction references in order. Join the
+		// decoder before publishing the terminal event on a duration stop.
+		video = make(chan *media.Sample, 8)
+		decoded := make(chan struct{})
+		go func() {
+			defer close(decoded)
+			r.decodeVideo(pc, t.SSRC(), codec, video)
+		}()
+		defer func() {
+			close(video)
+			<-decoded
+		}()
+	}
+	var deadline time.Time
 	for {
-		packet, _, err := t.ReadRTP()
-		if err != nil {
-			return
+		packet, _, readErr := t.ReadRTP()
+		now := time.Now()
+		netErr, isNetErr := errors.AsType[net.Error](readErr)
+		timedOut := isNetErr && netErr.Timeout()
+		if readErr == nil {
+			queue.push(packet)
 		}
-		builder.Push(packet)
-		for sample := builder.Pop(); sample != nil; sample = builder.Pop() {
-			switch t.Codec().MimeType {
-			case webrtc.MimeTypeOpus:
-				n, e := decoder.DecodeToInt16(sample.Data, pcm)
-				if e != nil || !r.live.Load() {
+		for {
+			p, lost := queue.pop(now, readErr != nil && !timedOut)
+			if p == nil {
+				break
+			}
+			if video != nil {
+				if lost != 0 {
+					r.videoRTPDrops.Add(uint64(lost))
+					r.requestKeyframe(pc, t.SSRC())
+				}
+				if len(p.Payload) == 0 && p.Padding {
+					r.videoRTPPadding.Add(1)
+				}
+				sample := frame.appendPacket(p, lost)
+				if sample == nil {
 					continue
 				}
-				out := make([]byte, n*2)
-				for i, v := range pcm[:n] {
-					binary.LittleEndian.PutUint16(out[2*i:], uint16(v))
+				sample.Timestamp = now
+				select {
+				case video <- sample:
+				case <-r.ctx.Done():
+					return
+				case <-r.done:
+					return
 				}
-				r.emitMedia("audio", out)
-			case webrtc.MimeTypeVP8:
-				p, e := v8.DecodeFrame(sample.Data)
-				err = e
-				if e == nil && p != nil {
-					r.videoFrame(p.Width, p.Height, p.YStride, p.UVStride, p.Y, p.U, p.V)
-				}
-			case webrtc.MimeTypeVP9:
-				err = v9.Send(sample.Data)
-				for err == nil {
-					p, e := v9.Receive()
-					if e != nil || p == nil {
-						err = e
-						break
-					}
-					if p.Layout == 420 && p.BitDepth == 8 {
-						r.videoFrame(p.Width, p.Height, p.Stride[0], p.Stride[1], p.Data[0], p.Data[1], p.Data[2])
-					}
-					p.Release()
-				}
+				continue
 			}
-			if t.Kind() == webrtc.RTPCodecTypeVideo && (err != nil || sample.PrevDroppedPackets > 0) && time.Since(lastPLI) > time.Second {
-				_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(t.SSRC())}})
-				lastPLI = time.Now()
+			// An Opus RTP payload is already a complete audio packet.
+			if len(p.Payload) == 0 {
+				continue
 			}
+			n, err := decoder.DecodeToInt16(p.Payload, pcm)
+			if err != nil {
+				continue
+			}
+			out := make([]byte, n*2)
+			for i, v := range pcm[:n] {
+				binary.LittleEndian.PutUint16(out[2*i:], uint16(v))
+			}
+			r.emitMedia("audio", &media.Sample{Timestamp: now, PacketTimestamp: p.Timestamp}, out)
+		}
+		if readErr != nil && !timedOut {
+			return
+		}
+		// Wake a blocked read only when a missing packet needs a deadline.
+		var next time.Time
+		if !queue.waiting.IsZero() {
+			next = queue.waiting.Add(reactorReorderDelay)
+		}
+		if next != deadline {
+			if err := t.SetReadDeadline(next); err != nil {
+				return
+			}
+			deadline = next
 		}
 	}
 }
 
-func (r *reactorWorld) videoFrame(w, h, yStride, uvStride int, y, u, v []byte) {
+func (r *reactorWorld) requestKeyframe(pc *webrtc.PeerConnection, ssrc webrtc.SSRC) {
+	now := time.Now().UnixMilli()
+	last := r.lastPLI.Load()
+	if now-last < 1000 || !r.lastPLI.CompareAndSwap(last, now) {
+		return
+	}
+	_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(ssrc)}})
+}
+
+func (r *reactorWorld) decodeVideo(pc *webrtc.PeerConnection, ssrc webrtc.SSRC, codec string, frames <-chan *media.Sample) {
+	v8 := vp8.Decoder{FrameSizeLimit: 1280 * 720}
+	v9 := vp9.Decoder{FrameSizeLimit: 1280 * 720}
+	defer v9.Flush()
+	for sample := range frames {
+		if r.ctx.Err() != nil {
+			return
+		}
+		var err error
+		switch codec {
+		case webrtc.MimeTypeVP8:
+			p, e := v8.DecodeFrame(sample.Data)
+			err = e
+			if e == nil && p != nil {
+				r.videoFrame(sample, p.Width, p.Height, p.YStride, p.UVStride, p.Y, p.U, p.V)
+			}
+		case webrtc.MimeTypeVP9:
+			err = v9.Send(sample.Data)
+			for err == nil {
+				p, e := v9.Receive()
+				if e != nil || p == nil {
+					err = e
+					break
+				}
+				if p.Layout == 420 && p.BitDepth == 8 {
+					r.videoFrame(sample, p.Width, p.Height, p.Stride[0], p.Stride[1], p.Data[0], p.Data[1], p.Data[2])
+				}
+				p.Release()
+			}
+		}
+		if err != nil {
+			r.videoErrors.Add(1)
+			r.requestKeyframe(pc, ssrc)
+		}
+	}
+}
+
+func (r *reactorWorld) videoFrame(sample *media.Sample, w, h, yStride, uvStride int, y, u, v []byte) {
 	width, height := worldVideoSize(r.coordinator.model)
-	if w != width || h != height || !r.live.Load() {
+	r.mediaMu.Lock()
+	live := !r.liveSince.IsZero() && !sample.Timestamp.Before(r.liveSince)
+	r.mediaMu.Unlock()
+	if w != width || h != height || !live {
 		return
 	}
 	img := &image.YCbCr{Y: y, Cb: u, Cr: v, YStride: yStride, CStride: uvStride, SubsampleRatio: image.YCbCrSubsampleRatio420, Rect: image.Rect(0, 0, w, h)}
 	var buf bytes.Buffer
 	if jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}) == nil {
-		r.emitMedia("video", buf.Bytes())
+		r.emitMedia("video", sample, buf.Bytes())
 	}
 }

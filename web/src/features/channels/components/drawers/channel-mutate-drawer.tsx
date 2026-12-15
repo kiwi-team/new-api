@@ -239,6 +239,7 @@ import {
   type ModelMappingDraftRequest,
 } from '../model-mapping-editor'
 import { ModelRedirectPanel } from '../model-redirect-panel'
+import { PluginChannelRoutes } from '../plugin-channel-routes'
 import { ResponsesWebSocketSetting } from '../responses-websocket-setting'
 import { UpstreamModelSelection } from '../upstream-model-selection'
 import {
@@ -319,6 +320,7 @@ const ADVANCED_CUSTOM_ROUTE_TYPE_PREVIEW_LIMIT = 3
 const UPSTREAM_DETECTED_MODEL_PREVIEW_LIMIT = 8
 const SENSITIVE_FORM_FIELDS = [
   'type',
+  'ratio',
   'base_url',
   'key',
   'openai_organization',
@@ -367,6 +369,7 @@ const SENSITIVE_FORM_FIELDS = [
   'path_whitelist',
   'path_blacklist',
   'plugin_config',
+  'plugin_routes',
   'plugin_config_draft',
 ] satisfies (keyof ChannelFormValues)[]
 
@@ -919,6 +922,7 @@ export function ChannelMutateDrawer({
         // Settings belong to the plugin that declared them.
         if (previousKey !== plugin.key) {
           form.setValue('plugin_config', {}, { shouldDirty: true })
+          form.setValue('plugin_routes', {}, { shouldDirty: true })
           form.setValue('plugin_config_draft', null, { shouldDirty: true })
         }
         if (!plugin.responsesWebsocket) {
@@ -1474,7 +1478,7 @@ export function ChannelMutateDrawer({
     [taskPluginOptionsQuery.data]
   )
 
-  // Binding an upstream plugin publishes its models like the type-61 prefill;
+  // Binding an upstream plugin publishes its models like the type-78 prefill;
   // unbinding removes the models that no remaining bound plugin declares.
   const handleTaskExtendPluginKeysChange = useCallback(
     (keys: string[]) => {
@@ -2407,6 +2411,36 @@ export function ChannelMutateDrawer({
           )}
         />
       </div>
+
+      <FormField
+        control={form.control}
+        name='ratio'
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{t('Channel ratio')}</FormLabel>
+            <FormControl>
+              <Input
+                {...field}
+                type='number'
+                step='any'
+                disabled={sensitiveLocked}
+                value={field.value ?? channelData?.data?.ratio ?? ''}
+                onChange={(event) =>
+                  field.onChange(
+                    event.target.value === '' ? '' : event.target.valueAsNumber
+                  )
+                }
+              />
+            </FormControl>
+            <FormDescription>
+              {t(
+                'Defaults to 1. This value is saved but does not currently affect billing.'
+              )}
+            </FormDescription>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
 
       <FormField
         control={form.control}
@@ -5167,6 +5201,12 @@ export function ChannelMutateDrawer({
         }
         routing={
           <>
+            {boundTaskPlugin?.relayRoutes?.length ? (
+              <PluginChannelRoutes
+                routes={boundTaskPlugin.relayRoutes}
+                disabled={sensitiveLocked || isSubmitting}
+              />
+            ) : null}
             {redirectPanelActive ? redirectPanelNotice : modelMappingFields}
             {routingFields}
           </>

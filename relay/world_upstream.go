@@ -33,6 +33,9 @@ type worldUpstream struct {
 	pending []worldProviderEvent
 }
 type worldProviderEvent struct {
+	mediaSequence uint32
+	mediaTimeUS   uint64
+
 	Chunk       map[string]any
 	EventID     string
 	ReadyAt     time.Time `json:"-"`

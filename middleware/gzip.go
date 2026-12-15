@@ -31,6 +31,9 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		if guard := guardRequestBody(c); guard != nil {
+			defer guard.finish()
+		}
 		maxMB := constant.MaxRequestBodyMB
 		if maxMB <= 0 {
 			maxMB = 32
@@ -47,9 +50,8 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 		case "gzip":
 			gzipReader, err := gzip.NewReader(origBody)
 			if err != nil {
-				service.RecordRequestError(c, types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest))
 				_ = origBody.Close()
-				c.AbortWithStatus(http.StatusBadRequest)
+				abortRequestBody(c, err)
 				return
 			}
 			// Replace the request body with the decompressed data, and enforce a max size (post-decompression).

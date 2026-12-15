@@ -47,6 +47,7 @@ type UseChannelMutateFormParams = {
 
 const SENSITIVE_UPDATE_FIELDS = [
   'type',
+  'ratio',
   'key',
   'base_url',
   'openai_organization',

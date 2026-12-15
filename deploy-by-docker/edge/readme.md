@@ -60,17 +60,19 @@ reload_edge() {
 
 已有多份白名单时，先用 `./crowdsec-ip.sh whitelist` 查 IP 属于哪份。例如，`./crowdsec-ip.sh unallow 203.0.113.10 trusted_ips_weilai` 只移除这份名单中的该条目。`allow` 也可在 IP 后指定名单名。
 
-加白时，CrowdSec 会清除该 IP 已有的单独封禁。要把它改为黑名单，先从所属白名单移除，再运行 `ban`。如果 IP 仍命中其他白名单或受信任网段，`ban` 会提示命中的名单和条目。单独执行 `unban` 会保留覆盖该 IP 的网段封禁，该 IP 以后也仍可触发自动封禁。[CrowdSec 白名单说明](https://docs.crowdsec.net/docs/local_api/centralized_allowlists/)
+加白时，CrowdSec 会清除该 IP 已有的单独封禁。要把它改为黑名单，先从所属白名单移除，再运行 `ban`。如果 IP 仍命中其他白名单或受信任网段，`ban` 会提示命中的名单和条目。`unban IP` 会保留覆盖该 IP 的网段封禁，该 IP 以后也仍可触发自动封禁。[CrowdSec 白名单说明](https://docs.crowdsec.net/docs/local_api/centralized_allowlists/)
+
+**清空黑名单**可执行 `./crowdsec-ip.sh unban --all`。该命令立即移除本机所有来源的 `ban` 决策，包括网段封禁和中央 API 下发的封禁，保留白名单和其他类型的决策。清空后仍可能触发或收到新的封禁。
 
 名单变更直接写入 CrowdSec 数据卷，重启后保留。Caddy 每 15 秒同步一次封禁，无需重启服务。
 
-## 调整 API 错误响应的 CrowdSec 策略
+## 调整 API 接口的 CrowdSec 策略
 
-对 `NEW_API_DOMAIN` 上符合下表的请求，Caddy 最终返回的所有 HTTP 4xx、5xx 都只用于告警。CrowdSec 在合并同一客户 IP 的事件之前逐条匹配，因此连续的 `401`、`403`、跨接口错误和长时间重试都不会因为这些响应产生 IP 封禁。Caddy 访问日志仍保留逐请求记录。
+`NEW_API_DOMAIN` 上符合下表方法和路径的请求，无论返回什么状态码，都不参与 CrowdSec 自动封禁。4xx、5xx 仅用于错误告警，其他响应在采集时跳过。Caddy 仍保留所有访问日志。
 
 | 方法 | 接口 | 匹配路径 |
 | --- | --- | --- |
-| POST | OpenAI、Claude | `/v1/chat/completions`、`/v1/responses`、`/v1/messages` |
+| POST | OpenAI、Claude | `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/embeddings` |
 | POST | Gemini 原生 | `/v1/models/{model}` 和 `/v1beta/models/{model}` 后接 `:generateContent` 或 `:streamGenerateContent`，支持 `?alt=sse` |
 | POST | 图像、视频 | `/v1/images/generations`、`/v1/images/edits`、`/v1/videos`|
 | GET | 视频任务查询 | `/v1/video/generations/{task_id}`，任务 ID 为单个路径段 |
@@ -97,7 +99,7 @@ docker compose exec -T crowdsec cscli alerts inspect 123 -d
 docker compose exec -T crowdsec cscli decisions list --ip 203.0.113.10
 ```
 
-**回滚。** 撤回单个接口时，把它从 `acquis.yaml` 对应方法的清单移除。要让所有错误恢复常规检测，删除整个 `transform` 块。同步修改后的文件，再执行上述发布命令。历史告警和已有封禁保存在原数据卷中。
+**回滚。** 撤回单个接口时，把它从 `acquis.yaml` 对应方法的清单移除。要让所有请求恢复常规检测，删除整个 `transform` 块。同步修改后的文件，再执行上述发布命令。历史告警和已有封禁保存在原数据卷中。
 
 ## 滚动发布两个后端
 

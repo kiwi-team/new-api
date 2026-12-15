@@ -31,10 +31,14 @@ func ValidateClaudeMessagesOutput() gin.HandlerFunc {
 				} `json:"format"`
 			} `json:"output_config"`
 		}
-		status := http.StatusBadRequest
+		class := common.RequestSchemaInvalid
 		var problems []string
 		if err := common.UnmarshalBodyReusable(c, &request); err != nil {
-			status = invalidRequestStatus(err)
+			if readErr := common.RequestBodyReadError(c); readErr != nil {
+				abortRequestBody(c, readErr)
+				return
+			}
+			class = common.RequestPayloadErrorClass(c, err)
 			problems = []string{err.Error()}
 		} else if request.OutputConfig.Format.Type == "json_schema" {
 			if request.OutputConfig.Format.Schema == nil {
@@ -50,13 +54,18 @@ func ValidateClaudeMessagesOutput() gin.HandlerFunc {
 
 		message := i18n.Translate(i18n.LangZhCN, i18n.MsgRelayInvalidRequestFormat) + " / " +
 			i18n.Translate(i18n.LangEn, i18n.MsgRelayInvalidRequestFormat) + ": " + strings.Join(problems, "; ")
-		apiErr := types.WithClaudeError(types.ClaudeError{
-			Type:    "invalid_request_error",
-			Message: message,
-		}, status, types.ErrOptionWithSkipRetry())
-		apiErr = service.ClientError(c, apiErr)
-		c.AbortWithStatusJSON(status, gin.H{"type": "error", "error": apiErr.ToClaudeError()})
+		common.MarkRequestFailure(c, class)
+		abortClaudeInvalidRequest(c, http.StatusBadRequest, message)
 	}
+}
+
+func abortClaudeInvalidRequest(c *gin.Context, status int, message string) {
+	apiErr := types.WithClaudeError(types.ClaudeError{
+		Type:    "invalid_request_error",
+		Message: message,
+	}, status, types.ErrOptionWithSkipRetry())
+	apiErr = service.ClientError(c, apiErr)
+	c.AbortWithStatusJSON(status, gin.H{"type": "error", "error": apiErr.ToClaudeError()})
 }
 
 // Anthropic accepts only a subset of JSON Schema constraints:

@@ -70,6 +70,15 @@ func IsRequestBodyTooLargeError(err error) bool {
 	return errors.As(err, &mbe)
 }
 
+// NormalizeRelayPath maps Playground relay paths (/pg/...) onto their canonical
+// API path (/v1/...) for route matching while leaving other paths unchanged.
+func NormalizeRelayPath(path string) string {
+	if rest, ok := strings.CutPrefix(path, "/pg/"); ok {
+		return "/v1/" + rest
+	}
+	return path
+}
+
 func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 	// 首先检查是否有 BodyStorage 缓存
 	if storage, exists := c.Get(KeyBodyStorage); exists && storage != nil {
@@ -96,8 +105,8 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 
 	// A failed read has consumed and closed the body. Later readers get the
 	// same error instead of "http: invalid Read on closed Body".
-	if readErr, failed := c.Get(keyBodyReadError); failed {
-		return nil, readErr.(error)
+	if err := RequestBodyReadError(c); err != nil {
+		return nil, err
 	}
 
 	maxMB := constant.MaxRequestBodyMB
@@ -129,13 +138,30 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 			err = errors.Wrap(ErrRequestBodyTooLarge, fmt.Sprintf("request body exceeds %d MB", maxMB))
 		}
 		c.Set(keyBodyReadError, err)
+		if t := TimingFromContext(c.Request.Context()); t != nil {
+			t.mu.Lock()
+			if t.ingress.readError == "" {
+				t.ingress.readError = RequestBodyErrorClass(err)
+			}
+			t.mu.Unlock()
+		}
 		return nil, err
 	}
 
 	// 缓存存储对象
 	c.Set(KeyBodyStorage, storage)
-	MarkTiming(c.Request.Context(), "body_storage_ready_at_ms")
-	TimingMetric(c.Request.Context(), "decoded_body_bytes", storage.Size())
+	if t := TimingFromContext(c.Request.Context()); t != nil {
+		t.mu.Lock()
+		if _, ready := t.offsets["body_storage_ready_at_ms"]; !ready {
+			t.offsets["body_storage_ready_at_ms"] = t.offset()
+			t.metrics["decoded_body_bytes"] = storage.Size()
+			t.ingress.storage = "memory"
+			if storage.IsDisk() {
+				t.ingress.storage = "disk"
+			}
+		}
+		t.mu.Unlock()
+	}
 
 	return storage, nil
 }
@@ -336,6 +362,7 @@ func ApiError(c *gin.Context, err error) {
 // ApiErrorStatus is ApiError with another HTTP status. fields adds response
 // fields such as a stable error code or data.
 func ApiErrorStatus(c *gin.Context, status int, err error, fields ...gin.H) {
+	err = PublicError(err)
 	body := gin.H{
 		"success": false,
 		"message": err.Error(),
@@ -369,10 +396,7 @@ func ApiSuccessT(c *gin.Context, key string, data any, params ...map[string]any)
 }
 
 func ApiErrorMsg(c *gin.Context, msg string) {
-	c.JSON(http.StatusOK, gin.H{
-		"success": false,
-		"message": msg,
-	})
+	ApiError(c, errors.New(msg))
 }
 
 func ApiSuccess(c *gin.Context, data any) {

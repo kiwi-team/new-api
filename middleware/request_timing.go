@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -36,11 +35,7 @@ func RequestTiming() gin.HandlerFunc {
 		})
 		ctx, timing := common.NewRequestTiming(c.Request.Context(), c.GetString(common.RequestIdKey), traceRoot, emitTiming)
 		c.Request = c.Request.WithContext(ctx)
-		common.TimingMetric(ctx, "has_body", 0)
-		if c.Request.Body != nil && c.Request.Body != http.NoBody {
-			common.TimingMetric(ctx, "has_body", 1)
-			c.Request.Body = &timingRequestBody{ReadCloser: c.Request.Body, timing: timing, expected: c.Request.ContentLength}
-		}
+		timing.TrackRequestBody(c.Request)
 		stop := context.AfterFunc(ctx, func() { common.MarkTiming(ctx, "context_done_observed_at_ms") })
 		writer := &timingResponseWriter{ResponseWriter: c.Writer, timing: timing, stop: stop}
 		c.Writer = writer
@@ -61,41 +56,10 @@ func RequestTiming() gin.HandlerFunc {
 			snapshot["http_method"], snapshot["http_status_code"] = c.Request.Method, writer.Status()
 			snapshot["route_pattern"], snapshot["request_path"] = c.FullPath(), c.FullPath()
 			snapshot["request_kind"] = c.GetString(RouteTagKey)
-			snapshot["node_name"], snapshot["build_version"] = common.NodeName, common.Version
 			emitTiming(snapshot)
 		}()
 		c.Next()
 	}
-}
-
-type timingRequestBody struct {
-	io.ReadCloser
-	timing   *common.RequestTiming
-	expected int64
-	bytes    atomic.Int64
-	started  atomic.Bool
-}
-
-func (body *timingRequestBody) Read(p []byte) (int, error) {
-	started := time.Now()
-	if !body.started.Load() {
-		body.timing.ObserveBody(started, 0, false, false)
-	}
-	body.started.Store(true)
-	n, err := body.ReadCloser.Read(p)
-	total := body.bytes.Add(int64(n))
-	complete := err == io.EOF || body.expected >= 0 && total >= body.expected
-	body.timing.ObserveBody(started, n, complete, complete || err != nil)
-	return n, err
-}
-
-func (body *timingRequestBody) Close() error {
-	err := body.ReadCloser.Close()
-	if body.started.Load() {
-		complete := body.expected >= 0 && body.bytes.Load() >= body.expected
-		body.timing.ObserveBody(time.Now(), 0, complete, true)
-	}
-	return err
 }
 
 type timingResponseWriter struct {

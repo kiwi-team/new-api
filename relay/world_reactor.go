@@ -23,22 +23,92 @@ import (
 )
 
 type reactorWorld struct {
-	coordinator   reactorCoordinator
-	ctx           context.Context
-	cancel        context.CancelFunc
-	ack           chan struct{}
-	stop          chan struct{}
-	stopOnce      sync.Once
-	commands      chan dto.WorldCommand
-	responses     chan *reactorwire.DataResponse
-	events        chan worldProviderEvent
-	done          chan struct{}
-	lost          chan struct{}
-	lostOnce      sync.Once
-	live          atomic.Bool
-	peer          *webrtc.PeerConnection
-	data, control *webrtc.DataChannel
-	nextID        int
+	coordinator        reactorCoordinator
+	ctx                context.Context
+	cancel             context.CancelFunc
+	ack                chan struct{}
+	stop               chan struct{}
+	stopOnce           sync.Once
+	commands           chan dto.WorldCommand
+	responses          chan *reactorwire.DataResponse
+	events             chan worldProviderEvent
+	done               chan struct{}
+	lost               chan struct{}
+	lostOnce           sync.Once
+	mediaMu            sync.Mutex
+	mediaReaders       sync.WaitGroup
+	closingMedia       bool
+	drain              atomic.Pointer[reactorMediaDrain]
+	pendingEnd         *worldProviderEvent // owned by the signaling goroutine
+	liveSince          time.Time
+	firstVideo         time.Time
+	video, audio       reactorMediaTrack
+	videoRTPDrops      atomic.Uint64
+	videoRTPPadding    atomic.Uint64
+	videoAssemblyLagMS atomic.Int64
+	lastPLI            atomic.Int64
+	videoErrors        atomic.Uint64
+	peer               *webrtc.PeerConnection
+	data, control      *webrtc.DataChannel
+	nextID             int
+}
+
+// A duration stop can race with the final packets of a frame. Delay the
+// client notification until the decoder has drained, without delaying DELETE.
+type reactorMediaDrain struct {
+	limitUS  uint64
+	deadline time.Time
+	caughtUp chan struct{}
+}
+
+func (r *reactorWorld) end(e worldProviderEvent) {
+	if !e.Failed && r.drain.Load() != nil {
+		r.pendingEnd = &e
+		return
+	}
+	r.setLive(false)
+	r.emit(e)
+}
+
+func (r *reactorWorld) deleteSession() {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	_, _ = r.coordinator.request(ctx, http.MethodDelete, "/sessions/"+r.coordinator.session, nil, nil, "")
+}
+
+func (r *reactorWorld) closeTransport(terminate bool) {
+	if terminate && r.pendingEnd != nil {
+		// Release the GPU immediately. Receive remaining packets in parallel
+		// with DELETE, bounded from the original stop, then join the decoder.
+		released := make(chan struct{})
+		go func() {
+			defer close(released)
+			r.deleteSession()
+		}()
+		drain := r.drain.Load()
+		select {
+		case <-drain.caughtUp:
+		case <-r.lost:
+		case <-r.ctx.Done():
+		case <-time.After(time.Until(drain.deadline)):
+		}
+		r.mediaMu.Lock()
+		r.closingMedia = true
+		r.mediaMu.Unlock()
+		_ = r.peer.Close()
+		r.mediaReaders.Wait()
+		r.setLive(false)
+		r.emit(*r.pendingEnd)
+		<-released
+		return
+	}
+	r.setLive(false)
+	if r.peer != nil {
+		_ = r.peer.Close()
+	}
+	if terminate {
+		r.deleteSession()
+	}
 }
 
 func newReactorWorld(parent context.Context, info *relaycommon.RelayInfo) (*reactorWorld, error) {
@@ -53,7 +123,19 @@ func newReactorWorld(parent context.Context, info *relaycommon.RelayInfo) (*reac
 	httpClient := *client
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ctx, cancel := context.WithCancel(parent)
-	return &reactorWorld{coordinator: reactorCoordinator{model: info.UpstreamModelName, base: strings.TrimRight(base.String(), "/"), http: &httpClient}, ctx: ctx, cancel: cancel, ack: make(chan struct{}), stop: make(chan struct{}), commands: make(chan dto.WorldCommand, 16), responses: make(chan *reactorwire.DataResponse, 64), events: make(chan worldProviderEvent, 16), done: make(chan struct{}), lost: make(chan struct{})}, nil
+	return &reactorWorld{
+		coordinator: reactorCoordinator{model: info.UpstreamModelName, base: strings.TrimRight(base.String(), "/"), http: &httpClient},
+		ctx:         ctx,
+		cancel:      cancel,
+		ack:         make(chan struct{}),
+		stop:        make(chan struct{}),
+		commands:    make(chan dto.WorldCommand, 16),
+		responses:   make(chan *reactorwire.DataResponse, 64),
+		// Keep capacity for control and terminal events when both tracks are full.
+		events: make(chan worldProviderEvent, reactorVideoBuffer+reactorAudioBuffer+8),
+		done:   make(chan struct{}),
+		lost:   make(chan struct{}),
+	}, nil
 }
 
 func (r *reactorWorld) emit(e worldProviderEvent) {
@@ -64,19 +146,25 @@ func (r *reactorWorld) emit(e worldProviderEvent) {
 }
 
 func (r *reactorWorld) receive() (worldProviderEvent, error) {
+	var e worldProviderEvent
 	select {
-	case e := <-r.events:
-		return e, nil
+	case e = <-r.events:
 	case <-r.done:
 		select {
-		case e := <-r.events:
-			return e, nil
+		case e = <-r.events:
 		default:
 			return worldProviderEvent{}, errors.New("Reactor session closed")
 		}
 	case <-r.ctx.Done():
 		return worldProviderEvent{}, r.ctx.Err()
 	}
+	switch e.Type {
+	case "video":
+		r.video.queued.Add(-1)
+	case "audio":
+		r.audio.queued.Add(-1)
+	}
+	return e, nil
 }
 
 func (r *reactorWorld) sendControl(cmd dto.WorldCommand) error {
@@ -178,17 +266,7 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 	// Terminate every owned GPU session, even when the model channel was lost.
 	// Older recovery journals still need the terminal model snapshot.
 	terminateSession := !recovering
-	defer func() {
-		r.live.Store(false)
-		if r.peer != nil {
-			_ = r.peer.Close()
-		}
-		if terminateSession {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			_, _ = r.coordinator.request(ctx, http.MethodDelete, "/sessions/"+r.coordinator.session, nil, nil, "")
-		}
-	}()
+	defer func() { r.closeTransport(terminateSession) }()
 	if !recovering {
 		r.emit(worldProviderEvent{Type: "bound", ID: r.coordinator.session})
 		select {
@@ -316,7 +394,6 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			elapsed, hasSeconds := state["elapsed_seconds"].(float64)
 			idle := recovering && reply.RequestId == stateID && phase == "idle" && hasSeconds && elapsed == 0
 			if idle || phase == "ended" || phase == "failed" {
-				r.live.Store(false)
 				reason, _ := state["end_reason"].(string)
 				event := worldProviderEvent{Type: "ended", Reason: reason, Failed: phase == "failed"}
 				if hasSeconds {
@@ -333,10 +410,12 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 				if recovering {
 					terminateSession = hasSeconds && elapsed >= 0 && elapsed <= 130
 				}
-				r.emit(event)
+				r.end(event)
 				return
 			}
-			r.live.Store(phase == "live" && !recovering)
+			if r.drain.Load() == nil {
+				r.setLive(phase == "live" && !recovering)
+			}
 			if recovering && reply.RequestId == stateID && (phase == "live" || phase == "starting") {
 				r.stopOnce.Do(func() { close(r.stop) })
 			}

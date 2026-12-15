@@ -20,6 +20,11 @@ var (
 	PrintVersion = flag.Bool("version", false, "print version and exit")
 	PrintHelp    = flag.Bool("help", false, "print help and exit")
 	LogDir       = flag.String("log-dir", "./logs", "specify the log directory")
+
+	RequestBodySlowThreshold time.Duration
+	RequestBodyIdleLimit     time.Duration
+	RequestBodyTotalLimit    time.Duration
+	RequestUploadTotalLimit  time.Duration
 )
 
 func printHelp() {
@@ -112,6 +117,14 @@ func InitEnv() {
 	SyncFrequency = GetEnvOrDefault("SYNC_FREQUENCY", 60)
 	BatchUpdateInterval = GetEnvOrDefault("BATCH_UPDATE_INTERVAL", 5)
 	RequestTimingEnabled = GetEnvOrDefaultBool("REQUEST_TIMING_ENABLED", false)
+	slowSeconds := 0
+	if RequestTimingEnabled {
+		slowSeconds = 30
+	}
+	RequestBodySlowThreshold = time.Duration(GetEnvOrDefault("REQUEST_BODY_SLOW_SECONDS", slowSeconds)) * time.Second
+	RequestBodyIdleLimit = time.Duration(GetEnvOrDefault("REQUEST_BODY_IDLE_TIMEOUT_SECONDS", 0)) * time.Second
+	RequestBodyTotalLimit = time.Duration(GetEnvOrDefault("REQUEST_BODY_TIMEOUT_SECONDS", 0)) * time.Second
+	RequestUploadTotalLimit = time.Duration(GetEnvOrDefault("REQUEST_UPLOAD_TIMEOUT_SECONDS", 0)) * time.Second
 	// Persisted admission controls remain effective in every collection mode.
 	AlertingControlsEnabled = true
 	RelayTimeout = GetEnvOrDefault("RELAY_TIMEOUT", 0)

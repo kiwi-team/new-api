@@ -29,6 +29,7 @@ type RequestTiming struct {
 	offsets       map[string]int64
 	metrics       map[string]int64
 	bodyComplete  *bool
+	ingress       ingressTiming
 	coverage      map[string]string
 	attempts      []*TimingAttempt
 	calls         []*TimingCall
@@ -427,7 +428,7 @@ func (t *RequestTiming) Snapshot(phase string, source ...context.Context) map[st
 		}
 	}
 	offsets := make(map[string]any)
-	for _, name := range []string{"gateway_entry_at_ms", "auth_started_at_ms", "auth_ended_at_ms", "body_read_started_at_ms", "body_first_byte_at_ms", "body_read_ended_at_ms", "body_storage_ready_at_ms", "model_extract_started_at_ms", "model_extract_ended_at_ms", "route_started_at_ms", "route_ended_at_ms", "route_ready_at_ms", "request_parse_started_at_ms", "request_parse_ended_at_ms", "first_outbound_call_started_at_ms", "first_upstream_call_started_at_ms", "response_handling_ended_at_ms", "handler_ended_at_ms", "context_done_observed_at_ms", "host_first_output_at_ms"} {
+	for _, name := range []string{"gateway_entry_at_ms", "auth_started_at_ms", "auth_ended_at_ms", "body_read_started_at_ms", "body_first_byte_at_ms", "body_last_byte_at_ms", "body_read_ended_at_ms", "body_storage_ready_at_ms", "model_extract_started_at_ms", "model_extract_ended_at_ms", "route_started_at_ms", "route_ended_at_ms", "route_ready_at_ms", "request_parse_started_at_ms", "request_parse_ended_at_ms", "first_outbound_call_started_at_ms", "first_upstream_call_started_at_ms", "response_handling_ended_at_ms", "handler_ended_at_ms", "context_done_observed_at_ms", "host_first_output_at_ms"} {
 		offsets[name] = timingValue(values, name)
 	}
 	r := map[string]any{"offsets_ms": offsets, "body_complete": t.bodyComplete, "body_state": "not_read"}
@@ -499,6 +500,7 @@ func (t *RequestTiming) Snapshot(phase string, source ...context.Context) map[st
 		"coverage": maps.Clone(t.coverage), "request": r, "downstream": down, "attempts": attempts, "outbound_calls": calls,
 		"business_spans": spans, "attempt_count": t.attemptCount, "outbound_call_count": t.callCount, "business_span_count": t.spanCount,
 		"truncated": t.attemptCount > len(attempts) || t.callCount > len(calls) || t.spanCount > len(spans)}
+	t.ingress.snapshot(result, r)
 	if t.traceRoot != "" {
 		result["alb_trace_root"] = t.traceRoot
 	}
@@ -538,27 +540,6 @@ func (t *RequestTiming) Finish() {
 		t.offsets["handler_ended_at_ms"] = t.offset()
 	}
 	t.mu.Unlock()
-}
-
-func (t *RequestTiming) ObserveBody(started time.Time, n int, complete bool, ended bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if _, ok := t.offsets["body_read_started_at_ms"]; !ok {
-		t.offsets["body_read_started_at_ms"] = started.Sub(t.started).Milliseconds()
-	}
-	if n > 0 {
-		if _, ok := t.offsets["body_first_byte_at_ms"]; !ok {
-			t.offsets["body_first_byte_at_ms"] = t.offset()
-		}
-		t.metrics["body_bytes"] += int64(n)
-	}
-	if ended {
-		if _, ok := t.offsets["body_read_ended_at_ms"]; !ok {
-			t.offsets["body_read_ended_at_ms"] = t.offset()
-		}
-		value := complete || t.bodyComplete != nil && *t.bodyComplete
-		t.bodyComplete = &value
-	}
 }
 
 func (t *RequestTiming) ObserveDownstream(op string, elapsed time.Duration, n int, succeeded, errorObservable bool) {
