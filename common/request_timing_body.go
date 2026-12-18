@@ -16,13 +16,11 @@ import (
 type ingressTiming struct {
 	protocol, encoding, storage string
 	port                        int
-	length                      int64
 	started, lastReturn         time.Time
 	calls                       int64
 	read, gap                   readInterval
 	readError, failure          string
-	next                        int64
-	progress                    []bodyProgress
+	bodyMilestones
 }
 
 type readInterval struct {
@@ -44,7 +42,19 @@ type bodyProgress struct {
 
 const maxBodyProgress = 16
 
-func (b *ingressTiming) sample(at, bytes int64, final bool) {
+type bodyMilestones struct {
+	length, next int64
+	progress     []bodyProgress
+}
+
+func (b *bodyMilestones) init(length int64) {
+	b.length, b.next = length, 1
+	if length <= 0 {
+		b.next = 64 << 10
+	}
+}
+
+func (b *bodyMilestones) sample(at, bytes int64, final bool) {
 	// Coalesce milestones passed by one Read. Reserve space for a partial
 	// final sample even when the sender did not declare a content length.
 	if !final {
@@ -87,7 +97,8 @@ func (t *RequestTiming) TrackRequestBody(r *http.Request) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	b := &t.ingress
-	b.protocol, b.length = r.Proto, r.ContentLength
+	b.protocol = r.Proto
+	b.init(r.ContentLength)
 	b.port = RequestServerPort(r.Context())
 	switch enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); enc {
 	case "", "identity":
@@ -101,10 +112,6 @@ func (t *RequestTiming) TrackRequestBody(r *http.Request) {
 		return
 	}
 	t.metrics["has_body"] = 1
-	b.next = 1
-	if b.length <= 0 {
-		b.next = 64 << 10
-	}
 	r.Body = &timingRequestBody{ReadCloser: r.Body, timing: t}
 }
 

@@ -41,6 +41,7 @@ const (
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
 	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
 	FilterGeminiFiles        ChannelFilterKind = "gemini_files"
+	FilterExcludeChannel     ChannelFilterKind = "exclude_channel"
 )
 
 type ChannelFilter struct {

@@ -36,13 +36,13 @@ func RequestTiming() gin.HandlerFunc {
 		ctx, timing := common.NewRequestTiming(c.Request.Context(), c.GetString(common.RequestIdKey), traceRoot, emitTiming)
 		c.Request = c.Request.WithContext(ctx)
 		timing.TrackRequestBody(c.Request)
-		stop := context.AfterFunc(ctx, func() { common.MarkTiming(ctx, "context_done_observed_at_ms") })
+		stop := context.AfterFunc(ctx, func() { common.ObserveTimingCancellation(ctx) })
 		writer := &timingResponseWriter{ResponseWriter: c.Writer, timing: timing, stop: stop}
 		c.Writer = writer
 		defer func() {
 			stop()
 			if ctx.Err() != nil {
-				common.MarkTiming(ctx, "context_done_observed_at_ms")
+				common.ObserveTimingCancellation(ctx)
 			}
 			c.Writer = writer.ResponseWriter
 			if writer.hijacked {
@@ -90,7 +90,16 @@ func (w *timingResponseWriter) FlushError() error {
 	if flusher, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
 		observable = true
 		err = flusher.FlushError()
-	} else {
+	} else if ginWriter, ok := w.ResponseWriter.(interface{ Unwrap() http.ResponseWriter }); ok {
+		// Gin's Flush commits the status but discards the socket flush error.
+		// This middleware is installed directly on Gin's response writer.
+		if flusher, ok := ginWriter.Unwrap().(interface{ FlushError() error }); ok {
+			w.ResponseWriter.WriteHeaderNow()
+			observable = true
+			err = flusher.FlushError()
+		}
+	}
+	if !observable {
 		w.ResponseWriter.Flush()
 	}
 	w.timing.ObserveDownstream("flush", time.Since(started), 0, err == nil, observable)

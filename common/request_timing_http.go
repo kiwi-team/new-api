@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -54,6 +55,19 @@ type timingRoundTripClient struct{ transport http.RoundTripper }
 
 func (c timingRoundTripClient) Do(req *http.Request) (*http.Response, error) {
 	return c.transport.RoundTrip(req)
+}
+
+// RecordShardTiming attaches bounded transport metadata to the current outbound
+// call, including admission failures where no transport exchange took place.
+func RecordShardTiming(ctx context.Context, fields map[string]any) {
+	if ctx == nil {
+		return
+	}
+	if call, ok := ctx.Value(timingCallKey{}).(*TimingCall); ok {
+		call.owner.mu.Lock()
+		maps.Copy(call.state, fields)
+		call.owner.mu.Unlock()
+	}
 }
 
 func TimedRoundTrip(transport http.RoundTripper, req *http.Request) (*http.Response, error) {
@@ -147,6 +161,8 @@ func (call *TimingCall) end(kind string) {
 		return
 	}
 	call.ended = true
+	call.stopUploadLocked()
+	call.connection.release()
 	call.offsets["call_ended_at_ms"] = t.offset()
 	call.state["body_end_kind"] = kind
 	background := t.operationID != "" && t.autoFinish
@@ -205,12 +221,22 @@ func (call *TimingCall) snapshotLocked() map[string]any {
 	m["transport_details_truncated"] = call.metrics["transport_exchange_count"] > int64(len(exchanges)) || call.metrics["request_write_attempts"] > int64(len(writes))
 	m["call_total_ms"] = timingDuration(call.offsets, "call_ended_at_ms", "call_started_at_ms")
 	m["connection_wait_ms"] = timingDuration(call.offsets, "got_conn_at_ms", "get_conn_at_ms")
+	// A redirect or transparent retry can acquire another connection even
+	// when only one request reaches WroteRequest. Never pair different sends.
+	ambiguous := call.metrics["got_conn_count"] > 1 ||
+		call.metrics["request_write_attempts"] > 1 || call.metrics["transport_exchange_count"] > 1
+	if !ambiguous {
+		call.snapshotHeadersLocked(m)
+		call.snapshotUploadLocked(m)
+	}
 	m["upstream_body_write_ms"], m["upstream_wait_headers_ms"] = nil, nil
-	if call.metrics["request_write_attempts"] == 1 && call.state["request_write_succeeded"] == true && call.state["early_response"] != true {
+	if ambiguous {
+		delete(m, "request_body_bytes_at_cancel")
+		delete(m, "downstream_cancel_stage")
+		m["missing_reason"] = "ambiguous_transport_retry"
+	} else if call.metrics["request_write_attempts"] == 1 && call.state["request_write_succeeded"] == true && call.state["early_response"] != true {
 		m["upstream_body_write_ms"] = timingDuration(call.offsets, "request_written_at_ms", "request_headers_written_at_ms")
 		m["upstream_wait_headers_ms"] = timingDuration(call.offsets, "response_headers_ready_at_ms", "request_written_at_ms")
-	} else if call.metrics["request_write_attempts"] > 1 {
-		m["missing_reason"] = "ambiguous_transport_retry"
 	} else {
 		m["missing_reason"] = "not_observed"
 	}
@@ -251,37 +277,44 @@ func DoTimedHTTP(source context.Context, client HTTPDoer, req *http.Request, pur
 		purpose, primary = hint.name, hint.primary
 	}
 	call := t.beginCall(source, purpose, primary)
+	t.mu.Lock()
 	if kind, ok := req.Context().Value(timingKindKey{}).(string); ok {
-		t.mu.Lock()
 		call.kind = kind
-		t.mu.Unlock()
 	}
+	if req.Body != nil && req.Body != http.NoBody {
+		call.upload.enabled = true
+		call.upload.init(req.ContentLength)
+	}
+	t.mu.Unlock()
 	ctx := context.WithValue(WithTimingContext(req.Context(), source), timingCallKey{}, call)
+	firstField := sync.OnceFunc(func() {
+		call.markHeader("first_header_field_at_ms")
+	})
 	trace := &httptrace.ClientTrace{
-		GetConn: func(string) { call.mark("get_conn_at_ms") },
-		GotConn: func(info httptrace.GotConnInfo) {
-			call.mark("got_conn_at_ms")
-			t.mu.Lock()
-			call.state["connection_reused"] = info.Reused
-			t.mu.Unlock()
-		},
+		GetConn:           func(string) { call.mark("get_conn_at_ms") },
+		GotConn:           call.gotConn,
 		DNSStart:          func(httptrace.DNSStartInfo) { call.mark("dns_started_at_ms") },
 		DNSDone:           func(httptrace.DNSDoneInfo) { call.mark("dns_ended_at_ms") },
 		ConnectStart:      func(string, string) { call.mark("connect_started_at_ms") },
 		ConnectDone:       func(string, string, error) { call.mark("connect_ended_at_ms") },
 		TLSHandshakeStart: func() { call.mark("tls_started_at_ms") },
 		TLSHandshakeDone:  func(tls.ConnectionState, error) { call.mark("tls_ended_at_ms") },
-		WroteHeaders:      func() { call.mark("request_headers_written_at_ms") },
+		WroteHeaderField:  func(string, []string) { firstField() },
+		WroteHeaders:      func() { call.markHeader("request_headers_written_at_ms") },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			t.mu.Lock()
+			defer t.mu.Unlock()
+			if call.ended {
+				return
+			}
 			call.metrics["request_write_attempts"]++
 			call.state["request_write_succeeded"] = info.Err == nil
 			call.offsets["request_written_at_ms"] = t.offset()
+			call.stopUploadLocked()
 			if len(call.writeEvents) < 8 {
 				call.writeEvents = append(call.writeEvents, map[string]any{"at_ms": t.offset(), "succeeded": info.Err == nil,
 					"error_class": timingErrorClass(info.Err)})
 			}
-			t.mu.Unlock()
 		},
 		GotFirstResponseByte: func() { call.mark("first_response_header_byte_at_ms") },
 	}
@@ -303,8 +336,14 @@ func DoTimedHTTP(source context.Context, client HTTPDoer, req *http.Request, pur
 		call.mark("response_headers_ready_at_ms")
 		t.mu.Lock()
 		call.state["http_status_code"] = resp.StatusCode
+		if resp.ProtoMajor > 0 {
+			call.state["upstream_http_protocol"] = "HTTP/" + strconv.Itoa(resp.ProtoMajor) + "." + strconv.Itoa(resp.ProtoMinor)
+		}
 		_, written := call.offsets["request_written_at_ms"]
 		call.state["early_response"] = !written
+		if !written {
+			call.stopUploadLocked()
+		}
 		t.mu.Unlock()
 		if resp.Body != nil {
 			resp.Body = &timingResponseBody{ReadCloser: resp.Body, call: call}
@@ -313,6 +352,7 @@ func DoTimedHTTP(source context.Context, client HTTPDoer, req *http.Request, pur
 		}
 	}
 	if err != nil {
+		ObserveTimingCancellation(source)
 		t.mu.Lock()
 		call.state["request_error_class"] = timingErrorClass(err)
 		t.mu.Unlock()
@@ -327,12 +367,33 @@ type timingUploadBody struct {
 }
 
 func (body *timingUploadBody) Read(p []byte) (int, error) {
+	call, t := body.call, body.call.owner
+	t.mu.Lock()
+	start := time.Now()
+	u := &call.upload
+	if !u.stopped {
+		if !u.lastRead.IsZero() {
+			u.gap.observe(start.Sub(u.lastRead), u.lastRead.Sub(t.started).Milliseconds(), u.bytes)
+		}
+		u.readingSince = start
+	}
+	t.mu.Unlock()
 	n, err := body.ReadCloser.Read(p)
-	if n > 0 {
-		t := body.call.owner
-		t.mu.Lock()
-		body.call.metrics["request_body_bytes"] += int64(n)
-		t.mu.Unlock()
+	end := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if call.ended {
+		return n, err
+	}
+	call.metrics["request_body_bytes"] += int64(n)
+	if !u.stopped {
+		u.read.observe(end.Sub(start), start.Sub(t.started).Milliseconds(), u.bytes)
+		u.readingSince = time.Time{}
+		u.lastRead = end
+		u.bytes += int64(n)
+		if n > 0 {
+			u.sample(end.Sub(t.started).Milliseconds(), u.bytes, false)
+		}
 	}
 	return n, err
 }

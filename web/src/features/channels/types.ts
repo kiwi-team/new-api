@@ -150,6 +150,7 @@ export interface ChannelSettings {
   /** Request path prefixes this channel accepts / refuses */
   path_whitelist?: string[]
   path_blacklist?: string[]
+  disable_http2_isolation?: boolean
   tls_insecure_skip_verify?: boolean
 }
 

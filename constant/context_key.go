@@ -123,6 +123,8 @@ const (
 	ContextKeyFalNanoBananaWebSearch ContextKey = "fal_nano_banana_web_search"
 	ContextKeyIsStream               ContextKey = "is_stream"
 	ContextKeyResponseStreamStatus   ContextKey = "response_stream_status"
+	// ContextKeySSEPingBytes tracks the leading bytes flushed by gateway heartbeats.
+	ContextKeySSEPingBytes ContextKey = "sse_ping_bytes"
 	// ContextKeyConsumeLog holds the *model.RecordConsumeLogParams of the
 	// request's last consume log, which request plugin report hooks read.
 	ContextKeyConsumeLog       ContextKey = "consume_log"

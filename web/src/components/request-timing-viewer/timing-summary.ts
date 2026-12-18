@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { TFunction } from 'i18next'
 
+import { formatNumber } from '@/lib/format'
+
 export type TimingRecord = Record<string, unknown>
 export type TimingRow = {
   id?: string
@@ -25,6 +27,7 @@ export type TimingRow = {
   value?: number
   reason?: string
   note?: string
+  socketWriteMs?: number
 }
 export type TimingSection = {
   title: string
@@ -86,11 +89,149 @@ function intervalReason(
     : 'not_observed'
 }
 
+function requestHeaderRows(call: TimingRecord, t: TFunction): TimingRow[] {
+  if (
+    call.missing_reason === 'ambiguous_transport_retry' ||
+    (typeof call.got_conn_count === 'number' && call.got_conn_count > 1) ||
+    (typeof call.request_write_attempts === 'number' &&
+      call.request_write_attempts > 1) ||
+    call.transport_kind === 'sdk_opaque'
+  ) {
+    return []
+  }
+  const waiting = milliseconds(call.upstream_before_header_field_ms)
+  const sending = milliseconds(call.upstream_header_write_ms)
+  const pending = call.status === 'pending_at_finalize'
+  if (waiting === undefined && sending === undefined) {
+    if (
+      pending &&
+      call.got_conn_count === 1 &&
+      call.first_header_field_at_ms === null
+    ) {
+      return [
+        duration(
+          t('Before request header encoding'),
+          undefined,
+          'pending_at_finalize'
+        ),
+      ]
+    }
+    // Older snapshots have both endpoints but no field encoding callback.
+    const combined = interval(
+      call,
+      'got_conn_at_ms',
+      'request_headers_written_at_ms'
+    )
+    if (combined === undefined || call.request_write_attempts !== 1) return []
+    return [
+      duration(t('Connection acquired to request headers written'), combined),
+    ]
+  }
+  const reason = pending ? 'pending_at_finalize' : 'not_observed'
+  return [
+    {
+      ...duration(t('Before request header encoding'), waiting, reason),
+      socketWriteMs: milliseconds(call.connection_write_before_header_ms),
+    },
+    {
+      ...duration(t('Encoding and sending request headers'), sending, reason),
+      socketWriteMs: milliseconds(call.connection_write_during_header_ms),
+    },
+  ]
+}
+
+function uploadRows(
+  call: TimingRecord,
+  t: TFunction,
+  hasHeaders: boolean,
+  reason: string,
+  locale?: string
+): TimingRow[] {
+  const ambiguous = reason === 'ambiguous_transport_retry'
+  const observed = ambiguous ? undefined : milliseconds(call.upload_observed_ms)
+  const partial = observed !== undefined && call.upstream_body_write_ms == null
+  let label = hasHeaders
+    ? t('Sending the request body')
+    : t('Sending the upstream request')
+  if (partial) {
+    label = t('Upload observed before interruption or early response')
+  }
+  const read = call.request_body_bytes_at_cancel ?? call.request_body_bytes
+  const note =
+    observed !== undefined && typeof read === 'number'
+      ? t('Transport read {{size}} KiB', {
+          size: formatNumber(read / 1024, locale),
+        })
+      : undefined
+  const rows: TimingRow[] = [
+    {
+      ...duration(
+        label,
+        partial ? observed : call.upstream_body_write_ms,
+        reason,
+        note
+      ),
+      socketWriteMs: ambiguous
+        ? undefined
+        : milliseconds(call.connection_write_during_body_ms),
+    },
+  ]
+  if (observed === undefined) return rows
+  rows.push(
+    duration(
+      t('Reading the outgoing body (sum)'),
+      call.request_body_read_sum_ms
+    ),
+    duration(
+      t('Longest pause between upload reads or before completion'),
+      call.request_body_read_gap_max_ms
+    )
+  )
+  if (typeof call.connection_tcp_rtt_ms === 'number') {
+    const notes: string[] = []
+    if (
+      typeof call.connection_tcp_retrans_bytes === 'number' &&
+      typeof call.connection_tcp_sent_bytes === 'number'
+    ) {
+      notes.push(
+        t('Retransmitted {{retrans}} of {{sent}} KiB', {
+          retrans: formatNumber(
+            call.connection_tcp_retrans_bytes / 1024,
+            locale
+          ),
+          sent: formatNumber(call.connection_tcp_sent_bytes / 1024, locale),
+        })
+      )
+    }
+    if (
+      typeof call.connection_tcp_cwnd_segments === 'number' &&
+      typeof call.connection_tcp_notsent_bytes === 'number'
+    ) {
+      notes.push(
+        t('Congestion window {{segments}} segments, {{size}} KiB unsent', {
+          segments: formatNumber(call.connection_tcp_cwnd_segments, locale),
+          size: formatNumber(call.connection_tcp_notsent_bytes / 1024, locale),
+        })
+      )
+    }
+    rows.push(
+      duration(
+        t('Shared connection RTT'),
+        call.connection_tcp_rtt_ms,
+        reason,
+        notes.join(' · ')
+      )
+    )
+  }
+  return rows
+}
+
 // Only pair recorded boundaries. Never subtract a snapshot time to manufacture
 // a final duration, or add overlapping streaming intervals into a request total.
 export function buildTimingSummary(
   snapshot: TimingRecord,
-  t: TFunction
+  t: TFunction,
+  locale?: string
 ): TimingSection[] {
   const sections: TimingSection[] = []
   const request = timingRecord(snapshot.request)
@@ -134,6 +275,41 @@ export function buildTimingSummary(
             ),
         request.body_state === 'interrupted' ? t('Interrupted') : undefined
       ),
+      ...(typeof request.body_read_call_sum_ms === 'number'
+        ? [
+            duration(
+              t('Gateway reads from the downstream connection (sum)'),
+              request.body_read_call_sum_ms,
+              'not_observed',
+              typeof request.body_read_avg_kib_s === 'number'
+                ? t('{{rate}} KiB/s', {
+                    rate: formatNumber(request.body_read_avg_kib_s, locale),
+                  })
+                : undefined
+            ),
+            duration(
+              t('Longest downstream body read'),
+              request.body_read_call_max_ms
+            ),
+            duration(
+              t('Gateway time between reads (sum)'),
+              request.body_read_gap_sum_ms
+            ),
+          ]
+        : []),
+      ...(offsets.context_done_observed_at_ms != null &&
+      request.body_complete === true
+        ? [
+            duration(
+              t('Body received to downstream cancellation'),
+              interval(
+                offsets,
+                'body_read_ended_at_ms',
+                'context_done_observed_at_ms'
+              )
+            ),
+          ]
+        : []),
       duration(
         t('Authentication'),
         request.auth_ms,
@@ -270,9 +446,46 @@ export function buildTimingSummary(
   ).entries()) {
     const id =
       typeof call.call_id === 'string' ? call.call_id : String(index + 1)
-    const details = [call.purpose, call.attempt_id, call.transport_kind]
-      .filter((value): value is string => typeof value === 'string')
-      .join(' · ')
+    const details = [
+      call.purpose,
+      call.attempt_id,
+      call.transport_kind,
+      call.upstream_http_protocol,
+      call.connection_id,
+      call.connection_peer_ip,
+    ].filter((value): value is string => typeof value === 'string')
+    if (
+      typeof call.connection_shard === 'number' &&
+      typeof call.connection_shard_count === 'number'
+    ) {
+      details.push(
+        t('Shard {{shard}}/{{total}}', {
+          shard: formatNumber(call.connection_shard, locale),
+          total: formatNumber(call.connection_shard_count, locale),
+        })
+      )
+    }
+    if (typeof call.connection_active_requests === 'number') {
+      details.push(
+        t('Active requests at acquisition ({{requests}})', {
+          requests: formatNumber(call.connection_active_requests, locale),
+        })
+      )
+    }
+    const headerRows = requestHeaderRows(call, t)
+    if (typeof call.downstream_cancel_stage === 'string') {
+      const stages: Record<string, string> = {
+        connection: t('Connection wait'),
+        request_headers: t('Encoding and sending request headers'),
+        request_body: t('Sending the request body'),
+        response_headers: t('Waiting for upstream response headers'),
+        response_body: t('Receiving upstream data (span)'),
+      }
+      const stage = stages[call.downstream_cancel_stage]
+      if (stage) {
+        details.push(t('Downstream canceled during {{stage}}', { stage }))
+      }
+    }
     let reason = 'not_observed'
     if (call.transport_kind === 'sdk_opaque') reason = 'unsupported_transport'
     let writeReason = reason
@@ -284,7 +497,7 @@ export function buildTimingSummary(
       call.connection_reused === true ? 'not_applicable' : reason
     sections.push({
       title: t('Outbound call {{id}}', { id }),
-      description: details,
+      description: details.join(' · '),
       rows: [
         duration(
           t('Call duration'),
@@ -307,11 +520,8 @@ export function buildTimingSummary(
           interval(call, 'tls_started_at_ms', 'tls_ended_at_ms'),
           connectionReason
         ),
-        duration(
-          t('Sending the upstream request'),
-          call.upstream_body_write_ms,
-          writeReason
-        ),
+        ...headerRows,
+        ...uploadRows(call, t, headerRows.length > 0, writeReason, locale),
         duration(
           t('Waiting for upstream response headers'),
           call.upstream_wait_headers_ms,
@@ -341,6 +551,17 @@ export function buildTimingSummary(
   if (downstream && coverage?.downstream !== 'not_applicable') {
     sections.push({
       title: t('Downstream delivery'),
+      description:
+        typeof downstream.wait_ping_count === 'number' &&
+        typeof downstream.wait_ping_error_count === 'number'
+          ? t(
+              'While waiting for upstream, {{pings}} heartbeats attempted, {{errors}} failed',
+              {
+                pings: formatNumber(downstream.wait_ping_count, locale),
+                errors: formatNumber(downstream.wait_ping_error_count, locale),
+              }
+            )
+          : undefined,
       rows: [
         duration(t('Downstream write span'), downstream.write_span_ms),
         duration(t('Downstream writes (sum)'), downstream.write_call_sum_ms),

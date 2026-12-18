@@ -28,7 +28,6 @@ import { formatNumber } from '@/lib/format'
 import {
   buildTimingSummary,
   timingRecord,
-  type TimingRow,
 } from './request-timing-viewer/timing-summary'
 
 function readTiming(value: unknown) {
@@ -54,7 +53,9 @@ export function RequestTimingViewer(props: { data: unknown }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const timing = useMemo(() => readTiming(props.data), [props.data])
-  const sections = timing.snapshot ? buildTimingSummary(timing.snapshot, t) : []
+  const sections = timing.snapshot
+    ? buildTimingSummary(timing.snapshot, t, locale)
+    : []
   const reasonLabels: Record<string, string> = {
     pending_at_finalize: t('Pending at snapshot'),
     not_observed: t('Not recorded'),
@@ -65,18 +66,18 @@ export function RequestTimingViewer(props: { data: unknown }) {
     ),
     early_response: t('Response arrived before upload completed'),
   }
-  function displayDuration(row: TimingRow) {
-    if (row.value === undefined) {
-      return reasonLabels[row.reason ?? ''] ?? t('Not recorded')
+  function displayDuration(value: number | undefined, reason?: string) {
+    if (value === undefined) {
+      return reasonLabels[reason ?? ''] ?? t('Not recorded')
     }
-    if (row.value > 0 && row.value < 0.01) {
+    if (value > 0 && value < 0.01) {
       return t('< {{duration}} ms', { duration: formatNumber(0.01, locale) })
     }
-    if (row.value < 1000) {
-      return t('{{duration}} ms', { duration: formatNumber(row.value, locale) })
+    if (value < 1000) {
+      return t('{{duration}} ms', { duration: formatNumber(value, locale) })
     }
     return t('{{duration}} s', {
-      duration: formatNumber(row.value / 1000, locale),
+      duration: formatNumber(value / 1000, locale),
     })
   }
   return (
@@ -138,12 +139,31 @@ export function RequestTimingViewer(props: { data: unknown }) {
                       >
                         <dt className='text-muted-foreground'>{row.label}</dt>
                         <dd className='min-w-0 text-right break-words tabular-nums'>
-                          {displayDuration(row)}
+                          {displayDuration(row.value, row.reason)}
+                          {row.socketWriteMs !== undefined &&
+                            row.value !== undefined &&
+                            row.value > 0 && (
+                              <span className='text-muted-foreground'>
+                                {' · '}
+                                {t('{{duration}} in socket writes', {
+                                  duration: displayDuration(row.socketWriteMs),
+                                })}
+                              </span>
+                            )}
                           {row.note ? ` · ${row.note}` : ''}
                         </dd>
                       </div>
                     ))}
                   </dl>
+                  {section.rows.some(
+                    (row) => row.socketWriteMs !== undefined
+                  ) && (
+                    <p className='text-muted-foreground'>
+                      {t(
+                        'Before encoding, HTTP/2 may wait for a stream or a write lock. Socket writes cover all streams and overlap the displayed intervals.'
+                      )}
+                    </p>
+                  )}
                 </section>
               ))}
               {timingRecord(timing.snapshot?.downstream) &&

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -51,10 +52,11 @@ func writeSSEDataField(w gin.ResponseWriter, s string) error {
 // streamKeepAliveWriter 在业务写入前保活，写入开始时等待心跳退出。
 type streamKeepAliveWriter struct {
 	gin.ResponseWriter
-	mutex       sync.Mutex
-	cancel      context.CancelFunc
-	done        chan struct{}
-	pingContext *gin.Context
+	mutex         sync.Mutex
+	cancel        context.CancelFunc
+	cancelRequest context.CancelFunc
+	done          chan struct{}
+	pingContext   *gin.Context
 }
 
 func (writer *streamKeepAliveWriter) stop() {
@@ -112,7 +114,15 @@ func (writer *streamKeepAliveWriter) Written() bool {
 func (writer *streamKeepAliveWriter) ping() error {
 	writer.mutex.Lock()
 	defer writer.mutex.Unlock()
-	return PingData(writer.pingContext)
+	// Bound a blocked pre-response flush. Do not leave a deadline on the
+	// connection when the scanner or a non-streaming error takes over.
+	rc := http.NewResponseController(writer.ResponseWriter)
+	if rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout)) == nil {
+		defer rc.SetWriteDeadline(time.Time{})
+	}
+	err := PingData(writer.pingContext)
+	common.ObserveWaitingPing(writer.pingContext.Request.Context(), err)
+	return err
 }
 
 // StartStreamKeepAlive 按 interval 发送心跳，覆盖请求准备和重试；业务写入开始后交给流处理器。
@@ -135,11 +145,15 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 		interval = DefaultPingInterval
 	}
 	SetEventStreamHeaders(c)
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Minute)
+	// Keep the upstream context alive across the normal handoff to the SSE
+	// scanner. Only a failed downstream write or the parent can cancel it.
+	requestCtx, cancelRequest := context.WithCancel(c.Request.Context())
+	c.Request = c.Request.WithContext(requestCtx)
+	ctx, cancel := context.WithCancel(requestCtx)
 	pingContext := c.Copy()
 	// 心跳使用原 writer，业务写入才会触发交接。
 	pingContext.Writer = c.Writer
-	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, done: make(chan struct{}), pingContext: pingContext}
+	writer := &streamKeepAliveWriter{ResponseWriter: c.Writer, cancel: cancel, cancelRequest: cancelRequest, done: make(chan struct{}), pingContext: pingContext}
 	c.Writer = writer
 	go writer.keepAlive(ctx, interval)
 	return writer.stop
@@ -176,7 +190,12 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if ctx.Err() != nil || writer.ping() != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := writer.ping(); err != nil {
+				writer.cancelRequest()
+				common.ObserveTimingCancellation(writer.pingContext.Request.Context())
 				return
 			}
 		}
@@ -198,25 +217,31 @@ func FlushWriter(c *gin.Context) (err error) {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	flusher, ok := c.Writer.(http.Flusher)
-	if !ok {
-		return errors.New("streaming error: flusher not found")
-	}
-
-	flusher.Flush()
-	// Gin's http.Flusher wrapper discards the underlying FlushError result.
-	// Flush wrappers first so their buffers are preserved, then surface any
-	// stored write error from an error-aware writer underneath them.
+	// Skip only transparent wrappers. A buffered writer must flush first,
+	// even if a lower layer exposes FlushError.
 	var writer http.ResponseWriter = c.Writer
+	flushed := false
 	for {
-		if flusher, ok := writer.(interface{ FlushError() error }); ok {
-			return flusher.FlushError()
+		switch w := writer.(type) {
+		case *streamKeepAliveWriter:
+			w.stop()
+		case *streamResponseWriter, *ClientResponseRecorder:
+		case interface{ FlushError() error }:
+			return w.FlushError()
+		case http.Flusher:
+			if !flushed {
+				w.Flush()
+				flushed = true
+			}
 		}
 		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			break
 		}
 		writer = unwrapper.Unwrap()
+	}
+	if !flushed {
+		return errors.New("streaming error: flusher not found")
 	}
 	return nil
 }
@@ -233,6 +258,9 @@ func SetEventStreamHeaders(c *gin.Context) {
 
 	// 设置标志，表示头部已经设置过
 	c.Set("event_stream_headers_set", true)
+	// Share the heartbeat prefix with the keepalive's c.Copy() and across
+	// attempts, even when the controller restores the original writer.
+	common.SetContextKey(c, constant.ContextKeySSEPingBytes, new(atomic.Int64))
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -308,10 +336,24 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(": PING\n\n")); err != nil {
+	const ping = ": PING\n\n"
+	before := c.Writer.Size()
+	if _, err := c.Writer.Write([]byte(ping)); err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
-	return FlushWriter(c)
+	if err := FlushWriter(c); err != nil {
+		return err
+	}
+	// Gin starts at -1. A zero size means headers were already committed
+	// separately. Only extend a prefix made entirely of our flushed pings.
+	prefix, _ := common.GetContextKeyType[*atomic.Int64](c, constant.ContextKeySSEPingBytes)
+	if prefix == nil || before == 0 || int64(max(before, 0)) != prefix.Load() {
+		return nil
+	}
+	if size := c.Writer.Size(); size == max(before, 0)+len(ping) {
+		prefix.Store(int64(size))
+	}
+	return nil
 }
 
 func ObjectData(c *gin.Context, object any) error {

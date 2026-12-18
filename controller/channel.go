@@ -1022,6 +1022,7 @@ func DeleteChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	service.InvalidateChannelHTTPClient(id)
 	if !channelLookupFailed {
 		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
 	}
@@ -1477,6 +1478,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
+	service.InvalidateChannelHTTPClient(channel.Id)
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}

@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -412,9 +413,6 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	if service.GetGeminiFilePlan(c) != nil {
-		req = req.WithContext(c.Request.Context())
-	}
 	ApplyUpstreamBodyMetadata(req, requestBody)
 	headers := req.Header
 	err = a.SetupRequestHeader(c, &headers, info)
@@ -600,7 +598,7 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
@@ -634,6 +632,12 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
+	// Ordinary API and form requests are built with http.NewRequest. Bind them
+	// after keepalive setup, before dialing or waiting for an HTTP/2 stream.
+	// Preserve explicit contexts (task submissions, SDK traces and deadlines).
+	if req.Context() == context.Background() {
+		req = req.WithContext(c.Request.Context())
+	}
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
 	var resp *http.Response
 	if filePlan := service.GetGeminiFilePlan(c); filePlan != nil && c.GetBool(common2.KeyChannelRaceAttempt) {
@@ -652,8 +656,16 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			}
 		}()
 	}
+	req = service.BindHTTP2Attempt(c, req)
 	resp, err = common2.DoTimedHTTP(c.Request.Context(), &relayClient, req, "inference", true)
 	if err != nil {
+		local := service.HTTP2RelayError(err)
+		if clientErr := c.Request.Context().Err(); clientErr != nil && (errors.Is(err, clientErr) || local != nil) {
+			return nil, service.DownstreamCanceledError(clientErr)
+		}
+		if local != nil {
+			return nil, local
+		}
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()

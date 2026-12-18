@@ -358,6 +358,7 @@ func newHTTPClientFromTransportFactory(policy HTTPTransportPolicy, factory func(
 	if policy.Protocol == dto.HTTPProtocolHTTP1 || policy.Shards == 1 {
 		transport := factory()
 		applyHTTPTransportPolicy(transport, policy)
+		common.TrackHTTPConnections(transport, 1, 1)
 		return newRelayHTTPClient(transport)
 	}
 	shardedFactory := func() *http.Transport {
@@ -452,6 +453,7 @@ func InvalidateProxyClient(rawProxyURL string) {
 		warnLegacyProxyURLOnce(config)
 	}
 	for _, client := range proxyClients.removeProxy(config.cacheKey) {
+		pruneH2Pools(func(k h2PoolKey) bool { return k.base == client }, 0)
 		client.CloseIdleConnections()
 	}
 }
@@ -463,7 +465,9 @@ func InvalidateProxyClient(rawProxyURL string) {
 // a pointer replacement.
 func ResetProxyClientCache() {
 	defaultClient := httpClient
-	for _, client := range proxyClients.reset() {
+	old := proxyClients.reset()
+	pruneH2Pools(func(h2PoolKey) bool { return true }, 0)
+	for _, client := range old {
 		client.CloseIdleConnections()
 	}
 	if defaultClient == nil {

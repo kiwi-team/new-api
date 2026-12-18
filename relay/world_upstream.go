@@ -90,7 +90,7 @@ func googleWorldHTTP(ctx context.Context, info *relaycommon.RelayInfo, method, p
 	req.Header.Set("x-goog-api-key", info.ApiKey)
 	req.Header.Set("api-revision", "2026-05-20")
 	req.Header.Set("Content-Type", "application/json")
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
 	if err != nil {
 		return nil, err
 	}

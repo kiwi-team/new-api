@@ -444,7 +444,7 @@ func querySeedASR(c *gin.Context, info *relaycommon.RelayInfo) (*http.Response, 
 			req.Host = value
 		}
 	}
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
 	if err != nil {
 		return nil, err
 	}

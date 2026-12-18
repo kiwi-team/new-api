@@ -27,6 +27,33 @@ var (
 	RequestUploadTotalLimit  time.Duration
 )
 
+// The startup policy is immutable. Invalid canary input must never expand the rollout.
+var RelayHTTP2IsolationMode = "enforce"
+var RelayHTTP2IsolationChannels map[int]bool
+
+func ParseHTTP2Isolation(mode, channels string) (string, map[int]bool) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "off", "observe", "enforce":
+	default:
+		log.Print(LogText("Invalid HTTP/2 isolation mode, disabling isolation"))
+		return "off", nil
+	}
+	if strings.TrimSpace(channels) == "" {
+		return mode, nil
+	}
+	ids := make(map[int]bool)
+	for value := range strings.SplitSeq(channels, ",") {
+		id, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || id <= 0 {
+			log.Print(LogText("Invalid HTTP/2 isolation channel list, disabling isolation"))
+			return "off", nil
+		}
+		ids[id] = true
+	}
+	return mode, ids
+}
+
 func printHelp() {
 	fmt.Println("NewAPI(Based OneAPI) " + Version + " - The next-generation LLM gateway and AI asset management system supports multiple languages.")
 	fmt.Println("Original Project: OneAPI by JustSong - https://github.com/songquanpeng/one-api")
@@ -131,6 +158,9 @@ func InitEnv() {
 	RelayIdleConnTimeout = GetEnvOrDefault("RELAY_IDLE_CONN_TIMEOUT", 90)
 	RelayHTTP2PingIdleTimeout = GetEnvOrDefault("RELAY_HTTP2_PING_IDLE_TIMEOUT", 0)
 	RelayHTTP2PingTimeout = GetEnvOrDefault("RELAY_HTTP2_PING_TIMEOUT", 15)
+	RelayHTTP2IsolationMode, RelayHTTP2IsolationChannels = ParseHTTP2Isolation(
+		GetEnvOrDefaultString("RELAY_HTTP2_ISOLATION_MODE", "enforce"), os.Getenv("RELAY_HTTP2_ISOLATION_CHANNEL_IDS"))
+
 	RelayResponseHeaderTimeout = GetEnvOrDefault("RELAY_RESPONSE_HEADER_TIMEOUT", 1800)
 	RelayMaxIdleConns = GetEnvOrDefault("RELAY_MAX_IDLE_CONNS", 500)
 	RelayMaxIdleConnsPerHost = GetEnvOrDefault("RELAY_MAX_IDLE_CONNS_PER_HOST", 100)

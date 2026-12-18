@@ -1140,10 +1140,7 @@ func getModelEndpoint(model string) string {
 
 // getHTTPClient returns an HTTP client, with proxy support if configured
 func getHTTPClient(info *relaycommon.RelayInfo) (*http.Client, error) {
-	if info.ChannelSetting.Proxy != "" {
-		return service.GetHttpClientWithProxy(info.ChannelSetting.Proxy)
-	}
-	return service.GetHttpClient(), nil
+	return service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
 }
 
 // isRetryableError checks if an error is retryable (network errors)

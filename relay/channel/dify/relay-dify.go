@@ -98,7 +98,10 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", info.ApiKey))
 
 		// Send request
-		client := service.GetHttpClient()
+		client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
+		if err != nil {
+			return nil
+		}
 		resp, err := common.DoTimedHTTP(common.OutboundTimingContext(common.RequestContext(c), "file_upload_http"), client, req, "file_upload", false)
 		if err != nil {
 			common.SysLog(common.LogText("failed to send request: %s", err.Error()))

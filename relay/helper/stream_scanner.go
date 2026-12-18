@@ -165,7 +165,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	generalSettings := operation_setting.GetGeneralSetting()
-	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
+	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing && !info.BufferStreamResponse
 	pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 	if pingInterval <= 0 {
 		pingInterval = DefaultPingInterval
@@ -236,6 +236,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					if err != nil {
 						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
+						stop()
 						return
 					}
 					logger.LogDebug(c, "ping data sent")
@@ -341,6 +342,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		// Closing the upstream body is part of stopping the scanner. Its EOF or
 		// read error must not replace the actual stop reason or add a false error.
 		if ctx.Err() != nil {
+			return
+		}
+		// The upstream request inherits downstream cancellation. Its read loop
+		// may wake before the main select observes the same cancellation.
+		if err := c.Request.Context().Err(); err != nil {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			return
 		}
 		if err := scanner.Err(); err != nil {

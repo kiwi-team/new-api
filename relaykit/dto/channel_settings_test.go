@@ -692,6 +692,7 @@ func TestChannelSettingsHTTPTransportJSONRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "http_protocol")
 	assert.NotContains(t, string(encoded), "http2_connection_shards")
+	assert.NotContains(t, string(encoded), "disable_http2_isolation")
 	assert.NotContains(t, string(encoded), "tls_insecure_skip_verify")
 
 	explicit := ChannelSettings{
@@ -711,10 +712,12 @@ func TestChannelSettingsHTTPTransportJSONRoundTrip(t *testing.T) {
 	assert.Equal(t, 1, decoded.HTTP2ConnectionShards)
 	assert.True(t, decoded.TLSInsecureSkipVerify)
 
-	sharded := ChannelSettings{HTTP2ConnectionShards: 4}
+	sharded := ChannelSettings{HTTP2ConnectionShards: 4, DisableHTTP2Isolation: true}
 	encoded, err = json.Marshal(sharded)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"http2_connection_shards":4`)
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.True(t, decoded.DisableHTTP2Isolation)
 	assert.NotContains(t, string(encoded), "http_protocol")
 }
 

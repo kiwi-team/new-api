@@ -138,6 +138,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError = service.ClientError(c, newAPIError)
+			if newAPIError.LocalError && newAPIError.GetErrorCode() == "client_gone" && !c.Writer.Written() {
+				c.Status(newAPIError.StatusCode)
+				return
+			}
 			upstreamURLs := common.UpstreamAddresses(c)
 			if !websocketRelay && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
@@ -235,7 +239,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	generalSettings := operation_setting.GetGeneralSetting()
-	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
+	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && !relayInfo.BufferStreamResponse && !relayInfo.DisablePing && generalSettings.PingIntervalEnabled {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 		defer stopKeepAlive()
 	}
@@ -268,6 +272,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	pendingErrors := make([]pendingError, 0, retryPlan.MaxRetries+1)
 
 	for ; retryParam.GetRetry() <= retryPlan.MaxRetries; retryParam.IncreaseRetry() {
+		if err := c.Request.Context().Err(); err != nil {
+			newAPIError = service.DownstreamCanceledError(err)
+			break
+		}
 		c.Set(common.UpstreamRequestIdKey, "")
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
@@ -277,7 +285,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
-			newAPIError = channelErr
+			// Preserve the local capacity/send error if all remaining candidates are unavailable.
+			if service.HTTP2RelayError(newAPIError) == nil {
+				newAPIError = channelErr
+			}
 			if len(retryPlan.ChannelIds) > 0 {
 				continue
 			}
@@ -299,7 +310,16 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
+		if retryErr := service.CommitHTTP2Retry(c, channel.Id); retryErr != nil {
+			newAPIError = retryErr
+			break
+		}
 		c.Request.Body = io.NopCloser(bodyStorage)
+		inference := relayFormat == types.RelayFormatClaude || relayFormat == types.RelayFormatOpenAIResponses ||
+			relayFormat == types.RelayFormatOpenAIResponsesCompaction || relayInfo.RelayMode == relayconstant.RelayModeChatCompletions ||
+			relayInfo.RelayMode == relayconstant.RelayModeCompletions || relayInfo.RelayMode == relayconstant.RelayModeResponses ||
+			relayInfo.RelayMode == relayconstant.RelayModeGemini
+		service.BeginHTTP2Attempt(c, inference)
 
 		timingContext, timingAttempt := common.BeginTimingAttempt(c.Request.Context(), c.GetInt("channel_id"))
 		if timingAttempt != nil {
@@ -404,6 +424,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		if decision.Action != "retry" {
 			break
 		}
+		service.PrepareHTTP2Retry(c, channel.Id, newAPIError)
 	}
 	for i, pending := range pendingErrors {
 		finalFailure := i == len(pendingErrors)-1

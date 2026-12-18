@@ -188,6 +188,13 @@ func (p *RetryParam) ResetRetryNextTry() {
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
+	// Isolated channels have already been removed before the priority tiers
+	// are built. Advancing a second tier would skip the next eligible channel.
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterExcludeChannel {
+			affinityRetryOffset++
+		}
+	}
 
 	if len(param.ChannelIds) > 0 {
 		if param.GetRetry() >= len(param.ChannelIds) {

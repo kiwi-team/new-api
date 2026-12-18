@@ -15,6 +15,7 @@ import (
 // shardedRoundTripper fans requests for each origin across N independent
 // transports so each origin can keep N reusable HTTP/2 connections.
 type shardedRoundTripper struct {
+	factory  func(int) http.RoundTripper
 	shards   []http.RoundTripper
 	n        uint32
 	policy   HTTPTransportPolicy
@@ -24,16 +25,21 @@ type shardedRoundTripper struct {
 func newShardedRoundTripper(policy HTTPTransportPolicy, factory func() *http.Transport) *shardedRoundTripper {
 	n := max(policy.Shards, 1)
 	shards := make([]http.RoundTripper, n)
-	for i := 0; i < n; i++ {
+	newShard := func(i int) http.RoundTripper {
 		transport := factory()
 		transport.MaxIdleConns = max(1, transport.MaxIdleConns/n)
 		transport.MaxIdleConnsPerHost = max(1, transport.MaxIdleConnsPerHost/n)
-		shards[i] = transport
+		common.TrackHTTPConnections(transport, i+1, n)
+		return transport
+	}
+	for i := range n {
+		shards[i] = newShard(i)
 	}
 	return &shardedRoundTripper{
-		shards: shards,
-		n:      uint32(n),
-		policy: policy,
+		factory: newShard,
+		shards:  shards,
+		n:       uint32(n),
+		policy:  policy,
 	}
 }
 

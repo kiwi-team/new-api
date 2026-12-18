@@ -71,6 +71,8 @@ type TimingCall struct {
 	ended       bool
 	exchanges   []map[string]any
 	writeEvents []map[string]any
+	connection  timingConnTrace
+	upload      uploadTiming
 }
 
 type TimingPhase struct {
@@ -479,6 +481,12 @@ func (t *RequestTiming) Snapshot(phase string, source ...context.Context) map[st
 	}
 	down["flush_error_observable"] = t.metrics["flush_error_observable"] > 0
 	down["write_span_ms"] = timingDuration(values, "last_write_at_ms", "first_write_at_ms")
+	if n := t.metrics["downstream_wait_ping_calls"]; n > 0 {
+		down["wait_ping_count"] = n
+		down["wait_ping_error_count"] = t.metrics["downstream_wait_ping_errors"]
+		down["first_wait_ping_at_ms"] = values["first_wait_ping_at_ms"]
+		down["last_wait_ping_at_ms"] = values["last_wait_ping_at_ms"]
+	}
 	attempts := make([]map[string]any, 0, len(t.attempts))
 	for _, a := range t.attempts {
 		attempts = append(attempts, a.snapshotLocked())
@@ -540,6 +548,25 @@ func (t *RequestTiming) Finish() {
 		t.offsets["handler_ended_at_ms"] = t.offset()
 	}
 	t.mu.Unlock()
+}
+
+// ObserveWaitingPing counts keepalive attempts separately from model output.
+func ObserveWaitingPing(ctx context.Context, err error) {
+	t := TimingFromContext(ctx)
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.offset()
+	if t.metrics["downstream_wait_ping_calls"] == 0 {
+		t.offsets["first_wait_ping_at_ms"] = now
+	}
+	t.offsets["last_wait_ping_at_ms"] = now
+	t.metrics["downstream_wait_ping_calls"]++
+	if err != nil {
+		t.metrics["downstream_wait_ping_errors"]++
+	}
 }
 
 func (t *RequestTiming) ObserveDownstream(op string, elapsed time.Duration, n int, succeeded, errorObservable bool) {

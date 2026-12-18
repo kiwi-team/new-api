@@ -11,13 +11,19 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -152,6 +158,171 @@ func TestAutoOneShardNegotiatesHTTP2SingleConnection(t *testing.T) {
 	defer mu.Unlock()
 	assert.True(t, sawHTTP2.Load())
 	assert.Len(t, addrs, 1, "auto+1 must reuse a single HTTP/2 connection")
+}
+
+// Hold the first HEADERS write below TLS while another stream uses the
+// connection. The gate opens on a trace event, without estimating latency.
+type gatedHeaderConn struct {
+	net.Conn
+	armed           *atomic.Bool
+	writing, resume chan struct{}
+}
+
+func (c *gatedHeaderConn) Write(p []byte) (int, error) {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.writing)
+		<-c.resume
+	}
+	return c.Conn.Write(p)
+}
+
+func TestRequestTimingHTTP2SharedWrite(t *testing.T) {
+	previous := common.RequestTimingEnabled
+	common.RequestTimingEnabled = true
+	t.Cleanup(func() { common.RequestTimingEnabled = previous })
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	factory, err := newTransportFactory(nil, testTLSClientConfig(t, server))
+	require.NoError(t, err)
+	var armed atomic.Bool
+	writing, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	client := newHTTPClientFromTransportFactory(defaultHTTPTransportPolicy(), func() *http.Transport {
+		tr := factory()
+		dial := tr.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &gatedHeaderConn{conn, &armed, writing, resume}, nil
+		}
+		return tr
+	})
+	defer client.CloseIdleConnections()
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	send := func(trace *httptrace.ClientTrace) (*common.RequestTiming, <-chan error) {
+		source, timing := common.NewRequestTiming(ctx, "http2", "", nil)
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(source, trace), http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+		req.Header.Set("X-Private-Header", "private-value")
+		done := make(chan error, 1)
+		go func() {
+			resp, err := common.DoTimedHTTP(source, client, req, "inference", true)
+			if err == nil {
+				err = resp.Body.Close()
+			}
+			done <- err
+		}()
+		return timing, done
+	}
+	first, firstDone := send(&httptrace.ClientTrace{
+		WroteHeaderField: func(string, []string) { armed.Store(true) },
+	})
+	select {
+	case <-writing:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	gotConn := make(chan struct{})
+	var writeDone <-chan struct{}
+	second, secondDone := send(&httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if conn := common.HTTP2Connection(info.Conn); conn != nil {
+				writeDone = conn.PendingWrite()
+			}
+			close(gotConn)
+		},
+	})
+	select {
+	case <-gotConn:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	snapshot := func(timing *common.RequestTiming) map[string]any {
+		return timing.Snapshot("consume_log")["outbound_calls"].([]map[string]any)[0]
+	}
+	a, b := snapshot(first), snapshot(second)
+	require.NotEmpty(t, a["connection_id"])
+	assert.Equal(t, a["connection_id"], b["connection_id"])
+	assert.Equal(t, "HTTP/2.0", b["upstream_http_protocol"])
+	assert.Equal(t, true, b["connection_reused"])
+	assert.Equal(t, false, b["connection_was_idle"])
+	assert.EqualValues(t, 2, b["connection_active_requests"])
+	assert.NotNil(t, a["first_header_field_at_ms"])
+	assert.Nil(t, a["upstream_header_write_ms"])
+	assert.Nil(t, b["first_header_field_at_ms"])
+	assert.Nil(t, b["upstream_before_header_field_ms"])
+
+	require.NotNil(t, writeDone)
+	select {
+	case <-writeDone:
+		t.Fatal("blocked write reported idle")
+	default:
+	}
+	release()
+	require.NoError(t, <-firstDone)
+	require.NoError(t, <-secondDone)
+	select {
+	case <-writeDone:
+	default:
+		t.Fatal("completed write still counted against draining budget")
+	}
+	sent, queued := snapshot(first), snapshot(second)
+	assert.Nil(t, b["first_header_field_at_ms"], "pending snapshot remains immutable")
+	assert.Positive(t, sent["connection_write_during_header_ms"])
+	assert.Positive(t, queued["connection_write_before_header_ms"])
+	assert.Equal(t, queued["request_headers_written_at_ms"].(int64)-queued["got_conn_at_ms"].(int64),
+		queued["upstream_before_header_field_ms"].(int64)+queued["upstream_header_write_ms"].(int64))
+	data, err := common.Marshal(sent)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "private-value")
+	assert.NotContains(t, string(data), "X-Private-Header")
+	assert.NotContains(t, string(data), server.Listener.Addr().String())
+	third, done := send(&httptrace.ClientTrace{})
+	require.NoError(t, <-done)
+	idle := snapshot(third)
+	assert.Equal(t, a["connection_id"], idle["connection_id"])
+	assert.EqualValues(t, 1, idle["connection_active_requests"])
+	assert.Equal(t, true, idle["connection_was_idle"])
+	assert.NotNil(t, idle["connection_idle_ms"])
+}
+
+func TestRequestTimingHTTP2EightShards(t *testing.T) {
+	previous := common.RequestTimingEnabled
+	common.RequestTimingEnabled = true
+	t.Cleanup(func() { common.RequestTimingEnabled = previous })
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	policy := HTTPTransportPolicy{Protocol: dto.HTTPProtocolAuto, Shards: 8}
+	client := newHTTPClientWithPolicyAndTLS(policy, testTLSClientConfig(t, server))
+	defer client.CloseIdleConnections()
+	var ids []string
+	for i := range 9 {
+		ctx, timing := common.NewRequestTiming(t.Context(), "shards", "", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+		resp, err := common.DoTimedHTTP(ctx, client, req, "inference", true)
+		require.NoError(t, err)
+		drainClose(t, resp)
+		call := timing.Snapshot("request_end")["outbound_calls"].([]map[string]any)[0]
+		require.Equal(t, "HTTP/2.0", call["upstream_http_protocol"])
+		assert.EqualValues(t, i%8+1, call["connection_shard"])
+		assert.EqualValues(t, 8, call["connection_shard_count"])
+		assert.EqualValues(t, 1, call["connection_active_requests"])
+		require.NotEmpty(t, call["connection_id"])
+		if i == 8 {
+			assert.Equal(t, ids[0], call["connection_id"])
+			assert.Equal(t, true, call["connection_reused"])
+		} else {
+			assert.NotContains(t, ids, call["connection_id"])
+			ids = append(ids, call["connection_id"].(string))
+		}
+	}
 }
 
 func TestFourShardHTTP2ReusesExactlyFourConnections(t *testing.T) {
@@ -708,4 +879,385 @@ func TestRelayHTTP2HealthCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTP2IsolationEvidence(t *testing.T) {
+	start := time.Now()
+	for _, tc := range []struct {
+		name               string
+		sent, retrans, ack uint64
+		busy               bool
+		want               string
+	}{
+		{"retransmission", 16384, 1024, 2048, true, "retransmit"},
+		{"stalled write", 0, 0, 0, true, "no_ack_progress"},
+		{"flow control only", 0, 0, 0, false, ""},
+		{"fast acknowledgements", 131072, 16384, 98304, true, ""},
+		{"no retransmission", 65536, 0, 32768, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w h2Window
+			for i := range 11 {
+				elapsed := time.Duration(i) * time.Second
+				v := common.HTTP2WriteSample{At: start.Add(elapsed), Sent: tc.sent * uint64(i), Retrans: tc.retrans * uint64(i), Acked: tc.ack * uint64(i), Cwnd: 3, NotSent: 2048}
+				if tc.busy {
+					v.Busy = elapsed
+					v.WritingSince = start
+				}
+				reason := w.add(v, true, start)
+				if i == 5 || i == 10 {
+					assert.Equal(t, tc.want, reason)
+				}
+				assert.Equal(t, i == 10 && tc.want != "", w.severe >= 2)
+			}
+			w.add(common.HTTP2WriteSample{}, false, start)
+			assert.Zero(t, w.severe, "missing evidence breaks continuity")
+		})
+	}
+}
+
+func TestHTTP2IsolationRoutingAndConfiguration(t *testing.T) {
+	previous, ids := common.RelayHTTP2IsolationMode, common.RelayHTTP2IsolationChannels
+	t.Cleanup(func() { common.RelayHTTP2IsolationMode, common.RelayHTTP2IsolationChannels = previous, ids })
+	common.RelayHTTP2IsolationMode, common.RelayHTTP2IsolationChannels = common.ParseHTTP2Isolation("enforce", "1609, 1625")
+	base := initDefaultHTTPClientFixture(t)
+	a, err := GetChannelHTTPClient(1609, dto.ChannelSettings{})
+	require.NoError(t, err)
+	b, err := GetChannelHTTPClient(1625, dto.ChannelSettings{})
+	require.NoError(t, err)
+	assert.NotSame(t, a, b)
+	outside, err := GetChannelHTTPClient(1626, dto.ChannelSettings{})
+	require.NoError(t, err)
+	assert.Same(t, base, outside)
+	disabled, err := GetChannelHTTPClient(1609, dto.ChannelSettings{DisableHTTP2Isolation: true})
+	require.NoError(t, err)
+	assert.Same(t, base, disabled)
+	http1, err := GetChannelHTTPClient(1609, dto.ChannelSettings{HTTPProtocol: "http1"})
+	require.NoError(t, err)
+	assert.IsType(t, &http.Transport{}, http1.Transport)
+	for _, v := range []string{"1609,", "0", "-1", "a"} {
+		mode, _ := common.ParseHTTP2Isolation("enforce", v)
+		assert.Equal(t, "off", mode)
+	}
+	common.RelayHTTP2IsolationMode, common.RelayHTTP2IsolationChannels = common.ParseHTTP2Isolation("observe", "")
+	observer, err := GetChannelHTTPClient(1609, dto.ChannelSettings{})
+	require.NoError(t, err)
+	assert.Same(t, base, observer.Transport.(*h2Pool).key.base)
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Peer", r.RemoteAddr)
+		w.WriteHeader(http.StatusOK)
+	}))
+	settings := dto.ChannelSettings{TLSInsecureSkipVerify: true}
+	legacy, err := GetHttpClientWithProxySettings("", settings)
+	require.NoError(t, err)
+	observed, err := GetChannelHTTPClient(1625, settings)
+	require.NoError(t, err)
+	prior, err := legacy.Get(server.URL)
+	require.NoError(t, err)
+	drainClose(t, prior)
+	later, err := observed.Get(server.URL)
+	require.NoError(t, err)
+	drainClose(t, later)
+	assert.Equal(t, prior.Header.Get("Peer"), later.Header.Get("Peer"))
+	assert.Empty(t, observed.Transport.(*h2Pool).groups)
+	common.RelayHTTP2IsolationMode = "off"
+	off, err := GetChannelHTTPClient(1609, dto.ChannelSettings{})
+	require.NoError(t, err)
+	assert.Same(t, base, off)
+}
+
+func TestHTTP2IsolationKeepsHealthyShardsAndDrains(t *testing.T) {
+	initDefaultHTTPClientFixture(t)
+	client, err := GetChannelHTTPClient(1609, dto.ChannelSettings{HTTP2ConnectionShards: 8})
+	require.NoError(t, err)
+	p := client.Transport.(*h2Pool)
+	var held []*h2Send
+	admit := func(origin string) *h2Send {
+		s, err := p.acquire(t.Context(), origin)
+		require.NoError(t, err)
+		s.parent = t.Context()
+		_, s.cancel = context.WithCancelCause(t.Context())
+		held = append(held, s)
+		return s
+	}
+	defer func() {
+		for _, s := range held {
+			s.finish(nil)
+		}
+	}()
+	for i := range 8 {
+		require.Equal(t, i, admit("a:443").gen.slot)
+	}
+	g := held[0].group
+	for _, i := range []int{1, 5} {
+		g.mu.Lock()
+		g.retireLocked(held[i].gen, time.Now(), "no_ack_progress")
+		g.mu.Unlock()
+	}
+	for i := range 8 {
+		s := admit("a:443")
+		require.Equal(t, i, s.gen.slot)
+		if i == 1 || i == 5 {
+			assert.NotSame(t, held[i].gen.transport, s.gen.transport)
+			assert.True(t, s.trial)
+		}
+	}
+	for range 2 {
+		for _, slot := range []int{0, 2, 3, 4, 6, 7} {
+			assert.Equal(t, slot, admit("a:443").gen.slot)
+		}
+	}
+	other := admit("b:443")
+	assert.NotSame(t, held[0].gen.transport, other.gen.transport)
+	held[1].progress(false)
+	assert.True(t, held[9].gen.trial, "late completion must not release replacement")
+	held[9].progress(false)
+	assert.False(t, held[9].gen.trial)
+	held[1].finish(nil)
+	assert.NotContains(t, g.live, held[1].gen)
+	writeDone := make(chan struct{})
+	held[5].gen.pendingWrite = func() <-chan struct{} { return writeDone }
+	held[5].finish(context.Canceled)
+	g.mu.Lock()
+	retained := g.live[held[5].gen]
+	released := make(chan struct{})
+	g.changed = released
+	g.mu.Unlock()
+	close(writeDone)
+	require.True(t, retained, "cancellation alone cannot free the write budget")
+	select {
+	case <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retired transport never released")
+	}
+	g.mu.Lock()
+	retained = g.live[held[5].gen]
+	g.mu.Unlock()
+	assert.False(t, retained)
+	InvalidateChannelHTTPClient(1609)
+	_, err = p.acquire(t.Context(), "a:443")
+	assert.ErrorIs(t, err, errH2Capacity)
+}
+
+func TestHTTP2IsolationAdmissionDeadline(t *testing.T) {
+	for _, delay := range []time.Duration{2900 * time.Millisecond, 3 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := &h2Pool{n: 1, groups: make(map[string]*h2Group), factory: func(int) http.RoundTripper { return &closeCountingRoundTripper{} }}
+				g := &h2Group{pool: pool, slots: []h2Slot{{retryAt: time.Now().Add(delay)}}, live: map[*h2Generation]bool{}}
+				pool.groups["a"] = g
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				_, err := pool.acquire(ctx, "a")
+				require.ErrorIs(t, err, context.Canceled)
+				s, err := pool.acquire(t.Context(), "a")
+				if delay == 3*time.Second {
+					require.ErrorIs(t, err, errH2Capacity)
+					assert.Empty(t, g.live)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, s)
+				assert.Equal(t, 1, g.refs)
+			})
+		})
+	}
+}
+
+// Keep a real upload unfinished and an unrelated stream alive on the same
+// TLS connection. Advance only the evidence clock, never production time.
+func TestHTTP2IsolationPartialUpload(t *testing.T) {
+	initDefaultHTTPClientFixture(t)
+	releaseStream := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseStream) })
+	received := make(chan struct{})
+	var oldCalls, newCalls atomic.Int32
+	server := startHTTP2TLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Connection", r.RemoteAddr)
+		switch r.URL.Path {
+		case "/stream":
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-releaseStream
+			_, _ = io.WriteString(w, "intact")
+		case "/stuck":
+			oldCalls.Add(1)
+			buf := make([]byte, 3)
+			_, err := io.ReadFull(r.Body, buf)
+			if err == nil {
+				close(received)
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+		case "/retry":
+			newCalls.Add(1)
+			_, _ = io.Copy(w, r.Body)
+		}
+	}))
+	defer unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	settings := dto.ChannelSettings{TLSInsecureSkipVerify: true}
+	client, err := GetChannelHTTPClient(1609, settings)
+	require.NoError(t, err)
+	stream, err := client.Get(server.URL + "/stream")
+	require.NoError(t, err)
+	defer stream.Body.Close()
+	require.Equal(t, 2, stream.ProtoMajor)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", bytes.NewBufferString("abcdef"))
+	storage, err := common.GetBodyStorage(c)
+	require.NoError(t, err)
+	defer common.CleanupBodyStorage(c)
+	BeginHTTP2Attempt(c, true)
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	source, timing := common.NewRequestTiming(ctx, "partial", "", nil)
+	req, err := http.NewRequestWithContext(source, http.MethodPost, server.URL+"/stuck", reader)
+	require.NoError(t, err)
+	req = BindHTTP2Attempt(c, req)
+	done := make(chan error, 1)
+	go func() {
+		resp, err := common.DoTimedHTTP(source, client, req, "inference", true)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	_, err = writer.Write([]byte("abc"))
+	require.NoError(t, err)
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	p := client.Transport.(*h2Pool)
+	p.mu.Lock()
+	g := p.groups[req.URL.Host]
+	p.mu.Unlock()
+	require.NotNil(t, g)
+	g.mu.Lock()
+	gen := g.slots[0].current
+	var w *h2Watch
+	for _, watch := range gen.conns {
+		w = watch
+	}
+	g.mu.Unlock()
+	require.NotNil(t, w)
+	if runtime.GOOS == "linux" {
+		sample, ok := w.sample()
+		require.True(t, ok, "TCP_INFO must be available on the Linux test host")
+		assert.Positive(t, sample.Cwnd)
+		assert.Positive(t, sample.Acked)
+	}
+	g.mu.Lock()
+	w.timer.Stop()
+	w = &h2Watch{id: w.id, channel: w.channel, shard: w.shard, sends: w.sends, pendingWrite: w.pendingWrite}
+	gen.conns[w.id] = w
+	for send := range w.sends {
+		send.watch = w
+	}
+	g.mu.Unlock()
+	start := time.Now()
+	next := 0
+	inject := func(second int) {
+		for ; next <= second; next++ {
+			elapsed := time.Duration(next) * time.Second
+			g.mu.Lock()
+			g.applySampleLocked(gen, w, common.HTTP2WriteSample{
+				At: start.Add(elapsed), Busy: elapsed, WritingSince: start, NotSent: 2048,
+			}, true)
+		}
+	}
+	inject(10)
+	fresh, err := client.Get(server.URL + "/new")
+	require.NoError(t, err)
+	assert.NotEqual(t, stream.Header.Get("X-Connection"), fresh.Header.Get("X-Connection"))
+	drainClose(t, fresh)
+	inject(129)
+	select {
+	case err := <-done:
+		t.Fatalf("canceled before grace expired: %v", err)
+	default:
+	}
+	inject(130)
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.ErrorIs(t, err, errH2Stalled)
+	require.NoError(t, ctx.Err())
+	apiErr := HTTP2RelayError(err)
+	require.NotNil(t, apiErr)
+	assert.True(t, apiErr.LocalError)
+	require.Equal(t, "retry", DecideRelayRetry(c, apiErr, 1).Action)
+	PrepareHTTP2Retry(c, 1609, apiErr)
+	require.Nil(t, CommitHTTP2Retry(c, 1625))
+	calls := timing.Snapshot("consume_log")["outbound_calls"].([]map[string]any)
+	require.Len(t, calls, 1)
+	assert.EqualValues(t, 1, calls[0]["transport_exchange_count"])
+	assert.Equal(t, "uploading_body", calls[0]["isolation_send_stage"])
+	assert.Equal(t, "possible_duplicate", calls[0]["isolation_risk"])
+	assert.EqualValues(t, 1625, calls[0]["isolation_next_channel"])
+	assert.EqualValues(t, 120000, calls[0]["isolation_grace_ms"])
+	nextClient, err := GetChannelHTTPClient(1625, settings)
+	require.NoError(t, err)
+	body := common.NewReplayableBodyReader(storage)
+	reply, err := nextClient.Post(server.URL+"/retry", "application/octet-stream", body)
+	require.NoError(t, err)
+	data, err := io.ReadAll(reply.Body)
+	require.NoError(t, err)
+	require.NoError(t, reply.Body.Close())
+	assert.Equal(t, "abcdef", string(data))
+	assert.EqualValues(t, 1, oldCalls.Load())
+	assert.EqualValues(t, 1, newCalls.Load())
+	unblock()
+	data, err = io.ReadAll(stream.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "intact", string(data))
+}
+
+func TestHTTP2IsolationRetryBoundaries(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString("{}"))
+	_, err := common.GetBodyStorage(c)
+	require.NoError(t, err)
+	defer common.CleanupBodyStorage(c)
+	BeginHTTP2Attempt(c, true)
+	req := BindHTTP2Attempt(c, c.Request)
+	attempt := req.Context().Value(h2AttemptKey{}).(*h2Attempt)
+	send := &h2Send{attempt: attempt}
+	err1 := HTTP2RelayError(&h2Failure{kind: errH2Stalled, send: send, attempt: attempt})
+	err2 := HTTP2RelayError(&h2Failure{kind: errH2Capacity, attempt: attempt})
+	require.Equal(t, 503, err2.StatusCode)
+	assert.Nil(t, HTTP2RelayError(context.Canceled))
+	unknown := HTTP2RelayError(&h2Failure{kind: errH2Stalled})
+	assert.Equal(t, "stop", DecideRelayRetry(c, unknown, 2).Action)
+	attempt.calls.Add(1)
+	assert.Equal(t, "stop", DecideRelayRetry(c, err2, 2).Action)
+	attempt.calls.Add(-1)
+	c.Set("token_channel_ids", []int{1609, 1625, 1700})
+	prefix := new(atomic.Int64)
+	common.SetContextKey(c, constant.ContextKeySSEPingBytes, prefix)
+	n, err := c.Writer.WriteString(": PING\n\n")
+	require.NoError(t, err)
+	prefix.Store(int64(n))
+	assert.Equal(t, "attempt_budget_exhausted", DecideRelayRetry(c, err1, 0).Reason)
+	assert.Equal(t, "retry", DecideRelayRetry(c, err1, 2).Action)
+	PrepareHTTP2Retry(c, 1609, err1)
+	require.NotNil(t, CommitHTTP2Retry(c, 1609))
+	send.written.Store(true)
+	require.NotNil(t, CommitHTTP2Retry(c, 1625))
+	send.written.Store(false)
+	send.response.Store(true)
+	assert.Equal(t, "stop", DecideRelayRetry(c, err1, 2).Action)
+	send.response.Store(false)
+	require.Nil(t, CommitHTTP2Retry(c, 1625))
+	assert.Equal(t, "isolation_replay_exhausted", DecideRelayRetry(c, err1, 1).Reason)
+	assert.Equal(t, "retry", DecideRelayRetry(c, err2, 1).Action)
+	providerErr := types.NewOpenAIError(fmt.Errorf("overloaded"), types.ErrorCodeBadResponseStatusCode, 503)
+	assert.Equal(t, "retry", DecideRelayRetry(c, providerErr, 1).Action)
+	_, err = c.Writer.WriteString("event: message_start\n\n")
+	require.NoError(t, err)
+	assert.Equal(t, "stop", DecideRelayRetry(c, err2, 1).Action)
 }

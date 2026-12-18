@@ -69,19 +69,24 @@ func TestGeminiInlineFilesPreserveUpstreamErrors(t *testing.T) {
 		{name: "chat SSE", stream: true},
 	} {
 		for _, tc := range []struct {
-			name              string
-			remote, mixed     bool
-			transport, mapped bool
+			name                        string
+			remote, mixed               bool
+			transport, mapped, canceled bool
 		}{
 			{name: "inline upstream error"},
 			{name: "inline status mapping", mapped: true},
 			{name: "inline transport error", transport: true},
+			{name: "inline client canceled", canceled: true},
 			{name: "remote reference upstream error", remote: true},
 			{name: "remote reference transport error", remote: true, transport: true},
 			{name: "mixed attachment upstream error", remote: true, mixed: true},
 		} {
 			t.Run(endpoint.name+"/"+tc.name, func(t *testing.T) {
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tc.transport {
+						// Drop the upstream connection while the downstream remains live.
+						panic(http.ErrAbortHandler)
+					}
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusBadRequest)
 					_, _ = io.WriteString(w, upstreamError)
@@ -125,7 +130,7 @@ func TestGeminiInlineFilesPreserveUpstreamErrors(t *testing.T) {
 				require.NotNil(t, plan)
 				t.Cleanup(func() { plan.Close(c) })
 				assert.False(t, plan.RequiresStorage, "even small remote references must retain their error redaction")
-				if tc.transport {
+				if tc.canceled {
 					ctx, cancel := context.WithCancel(c.Request.Context())
 					cancel()
 					c.Request = c.Request.WithContext(ctx)
@@ -149,6 +154,12 @@ func TestGeminiInlineFilesPreserveUpstreamErrors(t *testing.T) {
 					apiErr = TextHelper(c, info)
 				}
 				require.NotNil(t, apiErr)
+				if tc.canceled {
+					assert.Equal(t, types.ErrorCode("client_gone"), apiErr.GetErrorCode())
+					assert.True(t, apiErr.LocalError)
+					assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 1).Action)
+					return
+				}
 				if tc.remote {
 					assert.Equal(t, types.ErrorCode("file_inference_failed"), apiErr.GetErrorCode())
 					assert.NotContains(t, apiErr.Error(), message)

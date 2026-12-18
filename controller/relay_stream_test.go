@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -128,18 +129,21 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 	})
 	service.InitHttpClient()
 	var attempts atomic.Int32
-	retryStarted, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
+	release := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if attempts.Add(1) == 1 {
-			w.WriteHeader(http.StatusTooManyRequests)
-			return
-		}
-		close(retryStarted)
+		attempt := attempts.Add(1)
 		select {
 		case <-release:
-			_, _ = io.WriteString(w, "data: ok\n\n")
 		case <-r.Context().Done():
+			return
+		}
+		switch attempt {
+		case 1:
+			w.WriteHeader(http.StatusTooManyRequests)
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = io.WriteString(w, "data: ok\n\n")
 		}
 	}))
 	defer upstream.Close()
@@ -151,7 +155,10 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 			return
 		}
 		info := &relaycommon.RelayInfo{IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{}}
-		for range 2 {
+		c.Set("token_channel_ids", []int{1, 2, 3})
+		c.Set("new_retry_times", 2)
+		plan := service.GetChannelRetryPlan(c)
+		for i := range plan.ChannelIds {
 			request, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, upstream.URL, strings.NewReader("{}"))
 			if !assert.NoError(t, err) {
 				return
@@ -160,40 +167,106 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 			if !assert.NoError(t, err) {
 				return
 			}
-			if response.StatusCode == http.StatusTooManyRequests {
-				response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				apiErr := service.RelayErrorHandler(c.Request.Context(), response, false)
+				decision := service.DecideRelayRetry(c, apiErr, plan.MaxRetries-i)
+				if !assert.Equal(t, "retry", decision.Action, "attempt %d: %+v", i+1, decision) {
+					return
+				}
 				continue
 			}
 			_, _ = io.Copy(c.Writer, response.Body)
 			response.Body.Close()
+			return
 		}
 	})
 	gateway := httptest.NewServer(engine)
 	defer gateway.Close()
-	defer releaseOnce.Do(func() { close(release) })
+	defer close(release)
 	client := &http.Client{Timeout: 4 * time.Second}
 	response, err := client.Post(gateway.URL+"/v1/messages", "application/json", strings.NewReader("{}"))
 	require.NoError(t, err)
 	defer response.Body.Close()
-	select {
-	case <-retryStarted:
-	case <-time.After(time.Second):
-		t.Fatal("the upstream retry did not start")
-	}
+	require.Equal(t, http.StatusOK, response.StatusCode)
 	reader := bufio.NewReader(response.Body)
-	for range 2 {
+	for range 3 {
 		line, readErr := reader.ReadString('\n')
 		require.NoError(t, readErr)
 		require.Equal(t, ": PING\n", line)
 		line, readErr = reader.ReadString('\n')
 		require.NoError(t, readErr)
 		require.Equal(t, "\n", line)
+		select {
+		case release <- struct{}{}:
+		case <-time.After(time.Second):
+			t.Fatal("the next upstream attempt did not start")
+		}
 	}
-	releaseOnce.Do(func() { close(release) })
 	body, err := io.ReadAll(reader)
 	require.NoError(t, err)
-	require.Contains(t, string(body), "data: ok\n\n")
-	require.Equal(t, int32(2), attempts.Load())
+	require.Equal(t, "data: ok\n\n", strings.ReplaceAll(string(body), ": PING\n\n", ""))
+	require.Equal(t, int32(3), attempts.Load())
+}
+
+func TestRelayRetryAfterStreamKeepAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Set("token_channel_ids", []int{1, 2, 3})
+		apiErr := types.NewOpenAIError(errors.New("overloaded"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
+		original := c.Writer
+		for i := range 2 {
+			stop := helper.StartStreamKeepAlive(c, time.Second)
+			mapped, err := newModelOutputMappingResponseWriter(c.Writer, `{"upstream":"client"}`, nil)
+			require.NoError(t, err)
+			c.Writer = mapped
+			// The channel must reuse the outer heartbeat through response mapping.
+			stopChannel := helper.StartStreamKeepAlive(c, time.Second/2)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			stopChannel()
+			stop()
+			// Relay restores the request writer before deciding on the next channel.
+			c.Writer = original
+			require.True(t, c.Writer.Written())
+			require.Equal(t, strings.Repeat(": PING\n\n", i+1), recorder.Body.String())
+			assert.Equal(t, "retry", service.DecideRelayRetry(c, apiErr, 2-i).Action)
+		}
+		assert.Equal(t, "attempt_budget_exhausted", service.DecideRelayRetry(c, apiErr, 0).Reason)
+		_, err := c.Writer.WriteString("event: response.created\ndata: {}\n\n")
+		require.NoError(t, err)
+		require.NoError(t, helper.PingData(c))
+		assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 1).Action)
+		c.Set("token_channel_ids", []int(nil))
+		assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 1).Action)
+		channelErr := types.NewError(errors.New("no key"), types.ErrorCodeChannelNoAvailableKey)
+		assert.Equal(t, "stop", service.DecideRelayRetry(c, channelErr, 1).Action)
+	})
+}
+
+func TestRelayRetryIgnoresOnlyGatewayPings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output string
+	}{
+		{"upstream comment identical to gateway ping", ": PING\n\n"},
+		{"Claude message without text", "event: message_start\ndata: {}\n\n"},
+		{"Claude tool call", "event: content_block_start\ndata: {\"type\":\"tool_use\"}\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Set("token_channel_ids", []int{1, 2})
+			helper.SetEventStreamHeaders(c)
+			require.NoError(t, helper.PingData(c))
+			apiErr := types.NewOpenAIError(errors.New("rate limited"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
+			require.Equal(t, "retry", service.DecideRelayRetry(c, apiErr, 1).Action)
+			_, err := c.Writer.Write([]byte(tc.output))
+			require.NoError(t, err)
+			assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 1).Action)
+		})
+	}
 }
 
 func TestRelayKeepAlivePreservesValidationErrors(t *testing.T) {
@@ -311,7 +384,10 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://provider.example")
 			common.SetContextKey(c, constant.ContextKeyUpstreamRequestOrigin, "https://provider.example")
 			apiError := types.NewErrorWithStatusCode(errors.New("upstream rejected input at https://provider.example/v1/messages"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
+			c.Set("token_channel_ids", []int{1, 2})
+			assert.Equal(t, "stop", service.DecideRelayRetry(c, apiError, 0).Action)
 			helper.StreamErrorData(c, format, apiError)
+			assert.Equal(t, "stop", service.DecideRelayRetry(c, apiError, 1).Action)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
 			require.Contains(t, recorder.Body.String(), "upstream rejected input")
@@ -335,6 +411,8 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	requestContext, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.Request = httptest.NewRequest(http.MethodPost, "/stream", nil).WithContext(requestContext)
+	helper.SetEventStreamHeaders(c)
+	require.NoError(t, helper.PingData(c))
 	stop := helper.StartStreamKeepAlive(c, time.Hour)
 	cancel()
 	stopped := make(chan struct{})
@@ -347,6 +425,9 @@ func TestStreamKeepAliveCancellation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("keepalive did not stop after client cancellation")
 	}
+	c.Set("token_channel_ids", []int{1, 2})
+	apiErr := types.NewOpenAIError(errors.New("overloaded"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
+	assert.Equal(t, "client_gone", service.DecideRelayRetry(c, apiErr, 1).Reason)
 	_, err := c.Writer.WriteString("data: done\n\n")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(recorder.Body.String(), "data: done\n\n"))

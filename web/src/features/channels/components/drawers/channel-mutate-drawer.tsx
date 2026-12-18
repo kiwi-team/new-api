@@ -344,6 +344,7 @@ const SENSITIVE_FORM_FIELDS = [
   'proxy',
   'http_protocol',
   'http2_connection_shards',
+  'disable_http2_isolation',
   'tls_insecure_skip_verify',
   'pass_through_body_enabled',
   'responses_websocket_enabled',
@@ -5275,6 +5276,26 @@ export function ChannelMutateDrawer({
                 {proxyFields}
                 {httpProtocolFields}
                 {httpShardsFields}
+                <FormField
+                  control={form.control}
+                  name='disable_http2_isolation'
+                  render={({ field }) => (
+                    <FormItem className={sideDrawerSwitchItemClassName()}>
+                      <FormLabel>
+                        {t('Disable unhealthy HTTP/2 shard isolation')}
+                      </FormLabel>
+                      <FormControl>
+                        <Switch
+                          disabled={
+                            sensitiveLocked || currentHttpProtocol === 'http1'
+                          }
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </FormItem>
+                  )}
+                />
                 {tlsInsecureSkipVerifyFields}
               </fieldset>
             </div>

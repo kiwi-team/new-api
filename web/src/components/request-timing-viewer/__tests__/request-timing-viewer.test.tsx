@@ -241,6 +241,136 @@ test('mode selection supports keyboard navigation and exposes the selected tab',
   expect(screen.getByRole('tabpanel', { name: 'JSON' })).toBeVisible()
 })
 
+test('shows the observed shard and distinguishes writes on a shared connection from writes during header transmission', async () => {
+  const i18n = await renderTiming({
+    outbound_calls: [
+      {
+        upstream_http_protocol: 'HTTP/2.0',
+        connection_id: 'conn-23',
+        connection_shard: 3,
+        connection_shard_count: 8,
+        connection_active_requests: 2,
+        upstream_before_header_field_ms: 189700,
+        connection_write_before_header_ms: 189600,
+        upstream_header_write_ms: 33,
+        connection_write_during_header_ms: 12,
+      },
+    ],
+  })
+  expect(screen.getByText(/HTTP\/2\.0.*conn-23.*3\/8/)).toHaveTextContent(
+    'Active requests at acquisition (2)'
+  )
+  expect(
+    screen.getByText('Before request header encoding').nextElementSibling
+  ).toHaveTextContent('189.7 s · 189.6 s in socket writes')
+  expect(
+    screen.getByText('Encoding and sending request headers').nextElementSibling
+  ).toHaveTextContent('33 ms · 12 ms in socket writes')
+  await act(async () => {
+    await i18n.changeLanguage('zhCN')
+  })
+  expect(
+    screen.getByText('请求头编码前等待').nextElementSibling
+  ).toHaveTextContent('189.7 秒 · 底层连接写入 189.6 秒')
+})
+
+test('shows a pending wait without inventing socket times before the first header field', async () => {
+  await renderTiming({
+    outbound_calls: [
+      {
+        got_conn_count: 1,
+        first_header_field_at_ms: null,
+        status: 'pending_at_finalize',
+      },
+    ],
+  })
+  expect(
+    screen.getByText('Before request header encoding').nextElementSibling
+  ).toHaveTextContent('Pending at snapshot')
+  expect(screen.queryByText(/in socket writes/)).not.toBeInTheDocument()
+})
+
+test('separates slow ingress from an interrupted upload and shows shared TCP observations', async () => {
+  await renderTiming({
+    request: {
+      body_complete: true,
+      body_read_ms: 267326,
+      body_read_call_sum_ms: 267325,
+      body_read_avg_kib_s: 9.13,
+      body_read_call_max_ms: 12824,
+      body_read_gap_sum_ms: 0.88,
+      offsets_ms: {
+        body_read_ended_at_ms: 267327,
+        context_done_observed_at_ms: 329458,
+      },
+    },
+    outbound_calls: [
+      {
+        upstream_http_protocol: 'HTTP/2.0',
+        connection_peer_ip: '192.0.2.4',
+        downstream_cancel_stage: 'request_body',
+        upstream_body_write_ms: null,
+        upload_observed_ms: 62113,
+        request_body_bytes_at_cancel: 65536,
+        connection_write_during_body_ms: 61000,
+        connection_tcp_sent_bytes: 32768,
+        connection_tcp_retrans_bytes: 4096,
+        connection_tcp_notsent_bytes: 8192,
+        connection_tcp_cwnd_segments: 2,
+        connection_tcp_rtt_ms: 147,
+      },
+    ],
+    downstream: { wait_ping_count: 4, wait_ping_error_count: 0 },
+  })
+  expect(screen.getByText(/9.13 KiB\/s/)).toBeVisible()
+  expect(
+    screen.getByText('Body received to downstream cancellation')
+      .nextElementSibling
+  ).toHaveTextContent('62.13 s')
+  expect(screen.getByText(/192\.0\.2\.4/)).toHaveTextContent(
+    'Downstream canceled during Sending the request body'
+  )
+  expect(
+    screen.getByText('Upload observed before interruption or early response')
+      .nextElementSibling
+  ).toHaveTextContent('62.11 s · 61 s in socket writes · Transport read 64 KiB')
+  expect(
+    screen.getByText('Shared connection RTT').nextElementSibling
+  ).toHaveTextContent(
+    '147 ms · Retransmitted 4 of 32 KiB · Congestion window 2 segments, 8 KiB unsent'
+  )
+  expect(screen.getByText(/4 heartbeats attempted, 0 failed/)).toBeVisible()
+})
+
+test('shows only the combined header interval for an older single write and never pairs different connections', async () => {
+  await renderTiming({
+    outbound_calls: [
+      {
+        call_id: 'legacy',
+        got_conn_at_ms: 28040,
+        request_headers_written_at_ms: 217773,
+        request_write_attempts: 1,
+      },
+      {
+        call_id: 'retry',
+        got_conn_at_ms: 1,
+        request_headers_written_at_ms: 50,
+        request_write_attempts: 1,
+        missing_reason: 'ambiguous_transport_retry',
+      },
+    ],
+  })
+  const combined = screen.getAllByText(
+    'Connection acquired to request headers written'
+  )
+  expect(combined).toHaveLength(1)
+  expect(combined[0].nextElementSibling).toHaveTextContent('189.73 s')
+  expect(
+    screen.queryByText('Before request header encoding')
+  ).not.toBeInTheDocument()
+  expect(screen.queryByText(/in socket writes/)).not.toBeInTheDocument()
+})
+
 test('unsupported SDK details, reused connections, retries, and early responses keep distinct explanations', async () => {
   await renderTiming({
     outbound_calls: [

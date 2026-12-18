@@ -116,7 +116,9 @@ func newReactorWorld(parent context.Context, info *relaycommon.RelayInfo) (*reac
 	if err != nil {
 		return nil, err
 	}
-	client, err := service.GetHttpClientWithProxySettings("", info.ChannelSetting)
+	settings := info.ChannelSetting
+	settings.Proxy = "" // This coordinator uses the direct transport.
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), settings)
 	if err != nil {
 		return nil, err
 	}

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,10 +27,13 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/gorilla/websocket"
@@ -407,9 +411,17 @@ func TestRequestTimingHTTPStagesAndCancellation(t *testing.T) {
 	before := timing.Snapshot("error_log")
 	call := before["outbound_calls"].([]map[string]any)[0]
 	assert.Equal(t, int64(7), call["request_body_bytes"])
+	assert.NotNil(t, call["upload_observed_ms"])
+	assert.Len(t, call["request_body_read_progress"], 1)
+	assert.Nil(t, call["connection_write_during_body_ms"])
 	assert.Equal(t, int64(13), call["response_body_bytes"])
 	assert.Equal(t, "eof", call["body_end_kind"])
 	assert.Equal(t, true, call["request_write_succeeded"])
+	assert.Equal(t, "HTTP/1.1", call["upstream_http_protocol"])
+	assert.NotNil(t, call["first_header_field_at_ms"])
+	assert.NotNil(t, call["upstream_header_write_ms"])
+	assert.Nil(t, call["connection_id"], "an uninstrumented client has no socket observations")
+	assert.Nil(t, call["connection_write_during_header_ms"])
 	assert.NotNil(t, call["response_headers_ready_at_ms"])
 	assert.Nil(t, before["request"].(map[string]any)["gateway_total_ms"])
 	timing.Finish()
@@ -419,6 +431,191 @@ func TestRequestTimingHTTPStagesAndCancellation(t *testing.T) {
 	cancel()
 	detached := common.WithTimingContext(t.Context(), canceled)
 	assert.NoError(t, detached.Err())
+}
+
+type failedPingRecorder struct{ *httptest.ResponseRecorder }
+
+func (failedPingRecorder) FlushError() error { return io.ErrClosedPipe }
+
+type stalledUpload struct{}
+
+func (stalledUpload) Do(req *http.Request) (*http.Response, error) {
+	defer req.Body.Close()
+	httptrace.ContextClientTrace(req.Context()).WroteHeaders()
+	if _, err := io.CopyN(io.Discard, req.Body, 64<<10); err != nil {
+		return nil, err
+	}
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestRequestTimingSlowIngressThenFailedPing(t *testing.T) {
+	previous := common.RequestTimingEnabled
+	common.RequestTimingEnabled = true
+	t.Cleanup(func() { common.RequestTimingEnabled = previous })
+	synctest.Test(t, func(t *testing.T) {
+		const size = 2_500_000
+		reader, writer := io.Pipe()
+		go func() {
+			defer writer.Close()
+			time.Sleep(267 * time.Second)
+			_, _ = writer.Write(make([]byte, size))
+		}()
+		recorder := failedPingRecorder{httptest.NewRecorder()}
+		app := gin.New()
+		app.Use(middleware.RequestTiming())
+		app.POST("/v1/messages", func(c *gin.Context) {
+			data, err := io.ReadAll(c.Request.Body)
+			require.NoError(t, err)
+			require.Empty(t, recorder.Body.String())
+			stop := helper.StartStreamKeepAlive(c, 15*time.Second)
+			defer stop()
+			ctx := c.Request.Context()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://upstream.invalid", bytes.NewReader(data))
+			require.NoError(t, err)
+			_, err = common.DoTimedHTTP(ctx, stalledUpload{}, req, "inference", true)
+			require.ErrorIs(t, err, context.Canceled)
+			stop()
+			assert.Equal(t, ": PING\n\n", recorder.Body.String())
+			snapshot := common.TimingSnapshot(ctx, "error_log")
+			ingress := snapshot["request"].(map[string]any)
+			assert.EqualValues(t, size, ingress["body_bytes"])
+			assert.EqualValues(t, 267000, ingress["body_read_call_sum_ms"])
+			assert.Zero(t, ingress["body_read_gap_sum_ms"])
+			down := snapshot["downstream"].(map[string]any)
+			assert.EqualValues(t, 282000, down["first_wait_ping_at_ms"])
+			assert.EqualValues(t, 1, down["wait_ping_error_count"])
+			assert.EqualValues(t, 1, down["flush_error_count"])
+			call := snapshot["outbound_calls"].([]map[string]any)[0]
+			assert.EqualValues(t, 15000, call["upload_observed_ms"])
+			assert.EqualValues(t, 15000, call["request_body_read_gap_max_ms"])
+			assert.EqualValues(t, 64<<10, call["request_body_bytes_at_cancel"])
+			assert.Equal(t, "request_body", call["downstream_cancel_stage"])
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Second)
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", reader)
+		req.ContentLength = size
+		app.ServeHTTP(recorder, req)
+	})
+}
+
+func TestRequestTimingClaudeWaitingPingAndCancellation(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	enabled, interval, timing := settings.PingIntervalEnabled, settings.PingIntervalSeconds, common.RequestTimingEnabled
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds, common.RequestTimingEnabled = true, 1, true
+	service.ResetProxyClientCache()
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds, common.RequestTimingEnabled = enabled, interval, timing
+		service.ResetProxyClientCache()
+	})
+	for _, stage := range []string{"request_body", "response_headers"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			started, aborted := make(chan struct{}), make(chan struct{})
+			origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, 2, r.ProtoMajor)
+				if stage == "response_headers" {
+					_, err := io.Copy(io.Discard, r.Body)
+					assert.NoError(t, err)
+				}
+				close(started)
+				select {
+				case <-r.Context().Done():
+					close(aborted)
+				case <-ctx.Done():
+				}
+			}))
+			origin.EnableHTTP2 = true
+			// Force flow control to block the transport before the entire
+			// 2.5 MB payload can be consumed, without depending on TCP speed.
+			origin.Config.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 64 << 10}
+			origin.StartTLS()
+			defer origin.Close()
+			type result struct {
+				err      error
+				snapshot map[string]any
+			}
+			done := make(chan result, 1)
+			app := gin.New()
+			app.Use(middleware.RequestTiming())
+			app.POST("/v1/messages", func(c *gin.Context) {
+				data, err := io.ReadAll(c.Request.Body)
+				if err != nil {
+					done <- result{err: err}
+					return
+				}
+				info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelBaseUrl: origin.URL, ChannelType: constant.ChannelTypeAnthropic,
+					ChannelSetting: kitdto.ChannelSettings{TLSInsecureSkipVerify: true},
+				}}
+				_, err = new(claude.Adaptor).DoRequest(c, info, bytes.NewReader(data))
+				done <- result{err, common.TimingSnapshot(c.Request.Context(), "error_log")}
+			})
+			gateway := httptest.NewServer(app)
+			defer gateway.Close()
+			clientCtx, disconnect := context.WithCancel(ctx)
+			defer disconnect()
+			const size = 2_500_000
+			req, err := http.NewRequestWithContext(clientCtx, http.MethodPost, gateway.URL+"/v1/messages", bytes.NewReader(make([]byte, size)))
+			require.NoError(t, err)
+			resp, err := gateway.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+			ping := make([]byte, len(": PING\n\n"))
+			_, err = io.ReadFull(resp.Body, ping)
+			require.NoError(t, err)
+			require.Equal(t, ": PING\n\n", string(ping))
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			disconnect()
+			select {
+			case <-aborted:
+			case <-ctx.Done():
+				t.Fatal("upstream HTTP/2 stream did not get canceled")
+			}
+			var got result
+			select {
+			case got = <-done:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			var apiErr *types.NewAPIError
+			require.ErrorAs(t, got.err, &apiErr)
+			assert.ErrorIs(t, apiErr, context.Canceled)
+			assert.Equal(t, 499, apiErr.StatusCode)
+			assert.True(t, apiErr.LocalError)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.Positive(t, got.snapshot["downstream"].(map[string]any)["wait_ping_count"])
+			calls := got.snapshot["outbound_calls"].([]map[string]any)
+			require.Len(t, calls, 1)
+			call := calls[0]
+			assert.Equal(t, stage, call["downstream_cancel_stage"])
+			assert.Equal(t, "HTTP/2.0", call["upstream_http_protocol"])
+			assert.Equal(t, "127.0.0.1", call["connection_peer_ip"])
+			assert.EqualValues(t, size, call["request_body_content_length"])
+			assert.NotNil(t, call["connection_write_during_body_ms"])
+			assert.NotNil(t, call["request_body_read_gap_max_ms"])
+			assert.NotEmpty(t, call["request_body_read_progress"])
+			if runtime.GOOS == "linux" {
+				assert.NotNil(t, call["connection_tcp_retrans_bytes"])
+				assert.Positive(t, call["connection_tcp_cwnd_segments"])
+			}
+			if stage == "request_body" {
+				assert.Nil(t, call["upstream_body_write_ms"])
+				assert.Positive(t, call["request_body_bytes_at_cancel"])
+				assert.Less(t, call["request_body_bytes_at_cancel"].(int64), int64(size))
+			} else {
+				assert.EqualValues(t, size, call["request_body_bytes"])
+				assert.NotNil(t, call["upstream_body_write_ms"])
+			}
+		})
+	}
 }
 
 func TestRequestTimingSeparatesAuthenticationDecodeAndBusinessValidation(t *testing.T) {
@@ -648,6 +845,14 @@ func TestRequestTimingRedirectKeepsExistingClientAndTrace(t *testing.T) {
 	assert.EqualValues(t, 2, writes.Load(), "existing httptrace callbacks are composed")
 	assert.Equal(t, int64(14), call["request_body_bytes"])
 	assert.Equal(t, "ambiguous_transport_retry", call["missing_reason"])
+	assert.EqualValues(t, 2, call["got_conn_count"])
+	assert.Nil(t, call["upstream_before_header_field_ms"])
+	assert.Nil(t, call["upstream_header_write_ms"])
+	assert.Nil(t, call["connection_write_before_header_ms"])
+	assert.Nil(t, call["connection_write_during_header_ms"])
+	assert.Nil(t, call["connection_write_during_body_ms"])
+	assert.Nil(t, call["request_body_read_progress"])
+	assert.Nil(t, call["connection_peer_ip"])
 	assert.Nil(t, call["upstream_wait_headers_ms"])
 	assert.Len(t, call["transport_exchanges"], 2)
 }

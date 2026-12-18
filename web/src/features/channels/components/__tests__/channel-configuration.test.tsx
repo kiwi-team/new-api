@@ -1962,6 +1962,37 @@ test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request 
   })
 })
 
+test.each([false, true])(
+  'HTTP/2 isolation opt-out loads and toggles from %s without changing the shard count',
+  async (disabled) => {
+    editingChannel = {
+      ...editingChannel,
+      setting: JSON.stringify({
+        http2_connection_shards: 8,
+        ...(disabled && { disable_http2_isolation: true }),
+      }),
+    }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
+    const toggle = screen.getByRole('switch', {
+      name: 'Disable unhealthy HTTP/2 shard isolation',
+    })
+    expect(toggle).toHaveAttribute('aria-checked', String(disabled))
+    await user.click(toggle)
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const payload = put.mock.calls[0]?.[1] as { setting: string }
+    const settings = JSON.parse(payload.setting)
+    expect(settings.http2_connection_shards).toBe(8)
+    expect(settings.disable_http2_isolation).toBe(disabled ? undefined : true)
+  }
+)
+
 test('a saved upstream TLS verification skip marks Other Settings and turning it off saves the setting without it', async () => {
   editingChannel = {
     ...editingChannel,

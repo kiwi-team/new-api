@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -55,11 +57,38 @@ var (
 	scopedProtectionsInFlight    sync.Map
 )
 
+// DownstreamCanceledError keeps interrupted requests out of channel protection
+// and provider retries while retaining an error log with the request timing.
+func DownstreamCanceledError(cause error) *types.NewAPIError {
+	err := types.NewErrorWithStatusCode(cause, "client_gone", 499, types.ErrOptionWithSkipRetry())
+	err.LocalError = true
+	return err
+}
+
+func relayResponseBlocksRetry(c *gin.Context) bool {
+	if c == nil || c.Writer == nil || !c.Writer.Written() {
+		return false
+	}
+	// The client WebSocket handshake precedes upstream channel selection.
+	if c.Request != nil && websocket.IsWebSocketUpgrade(c.Request) {
+		return false
+	}
+	// A gateway ping commits HTTP 200 but leaves the SSE stream available
+	// for the next channel. Read Size first: another ping can extend the
+	// prefix before Load, but cannot include any intervening response data.
+	size := c.Writer.Size()
+	prefix, _ := common.GetContextKeyType[*atomic.Int64](c, constant.ContextKeySSEPingBytes)
+	return prefix == nil || size <= 0 || int64(size) > prefix.Load() || c.Writer.Status() != http.StatusOK
+}
+
 // DecideRelayRetry is the single retry decision for relay attempts. The reason
 // is recorded in the request policy decision events of the log details.
 func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) PolicyDecision {
 	if err == nil {
 		return PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}
+	}
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		return PolicyDecision{Action: "stop", Reason: "client_gone", Source: "local"}
 	}
 	if plan := GetGeminiFilePlan(c); plan != nil && plan.Submitted {
 		return PolicyDecision{Action: "stop", Reason: "file_inference_submitted", Source: "file_routing"}
@@ -73,6 +102,13 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	}
 	if GetChannelConstraints(c).SuppressesRetry() {
 		return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
+	}
+	if relayResponseBlocksRetry(c) {
+		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
+	}
+	var failure *h2Failure
+	if errors.As(err, &failure) {
+		return isolationDecision(c, err, failure, retryTimes)
 	}
 	if types.IsChannelError(err) {
 		return PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"}
@@ -94,12 +130,6 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
 	}
 	if len(GetChannelRetryPlan(c).ChannelIds) > 0 {
-		// The client WebSocket handshake precedes upstream channel selection;
-		// upstream handshake failures can still try the next route candidate.
-		clientWebSocket := c.Request != nil && websocket.IsWebSocketUpgrade(c.Request)
-		if c.Writer != nil && c.Writer.Written() && !clientWebSocket {
-			return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
-		}
 		// Explicit routes try their remaining candidates independently of the
 		// status rules used by the default channel selector.
 		return PolicyDecision{Action: "retry", Reason: "channel_error", Source: "routing"}
@@ -119,6 +149,11 @@ func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTi
 
 func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, upstreamRequestId string, attemptUseTimeMs int64, notifySlowError bool) {
 	if err == nil {
+		return
+	}
+	var failure *h2Failure
+	if err.LocalError && (err.GetErrorCode() == "client_gone" || errors.As(err, &failure)) {
+		recordRelayErrorLog(c, channelError.ChannelId, err, relayInfo, upstreamRequestId)
 		return
 	}
 	upstreamURLs := common.UpstreamAddresses(c)

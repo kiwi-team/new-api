@@ -612,7 +612,7 @@ func formatASRTimestamp(milliseconds int64, responseFormat string) string {
 }
 
 func doASRRequest(info *relaycommon.RelayInfo, req *http.Request) (*http.Response, error) {
-	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
 	if err != nil {
 		return nil, err
 	}

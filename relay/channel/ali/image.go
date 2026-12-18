@@ -216,7 +216,10 @@ func updateTask(info *relaycommon.RelayInfo, taskID string) (*AliResponse, error
 
 	req.Header.Set("Authorization", "Bearer "+info.ApiKey)
 
-	client := &http.Client{}
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
+	if err != nil {
+		return &aliResponse, err, nil
+	}
 	resp, err := common.DoTimedHTTP(common.OutboundTimingContext(info.RequestTimingContext(), "task_query_http"), client, req, "task_query", true)
 	if err != nil {
 		common.SysLog("updateTask client.Do err: " + err.Error())

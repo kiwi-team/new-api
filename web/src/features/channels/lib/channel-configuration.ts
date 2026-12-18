@@ -102,6 +102,7 @@ const CONFIGURATION_BLOCKS = {
       'proxy',
       'http_protocol',
       'http2_connection_shards',
+      'disable_http2_isolation',
       'tls_insecure_skip_verify',
       'disable_task_polling_sleep',
     ],
@@ -216,6 +217,7 @@ export function getChannelConfigurationState(
       values.proxy?.trim() ||
       (values.http_protocol && values.http_protocol !== 'auto') ||
       (values.http2_connection_shards ?? 1) > 1 ||
+      values.disable_http2_isolation ||
       values.tls_insecure_skip_verify ||
       values.disable_task_polling_sleep
     ),

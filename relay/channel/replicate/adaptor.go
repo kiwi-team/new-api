@@ -490,7 +490,11 @@ func uploadFileFromForm(c *gin.Context, info *relaycommon.RelayInfo, fieldCandid
 	req.Header.Set("Content-Type", formContentType)
 	req.Header.Set("Authorization", "Bearer "+info.ApiKey)
 
-	resp, err := common.DoTimedHTTP(info.RequestTimingContext(), service.GetHttpClient(), req, "file_upload", false)
+	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
+	if err != nil {
+		return "", err
+	}
+	resp, err := common.DoTimedHTTP(info.RequestTimingContext(), client, req, "file_upload", false)
 	if err != nil {
 		return "", fmt.Errorf("replicate adaptor: upload image failed: %w", err)
 	}

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"io"
+	"net/http"
 
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/gin-gonic/gin"
@@ -19,6 +20,11 @@ func newModelOutputMappingResponseWriter(writer gin.ResponseWriter, rawMapping s
 		return nil, err
 	}
 	return &modelOutputMappingResponseWriter{ResponseWriter: writer, mapper: mapper, info: info}, nil
+}
+
+// Keep the request's existing heartbeat visible to each channel attempt.
+func (w *modelOutputMappingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *modelOutputMappingResponseWriter) Write(data []byte) (int, error) {

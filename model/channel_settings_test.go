@@ -147,15 +147,27 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 			for _, channelType := range []int{constant.ChannelTypeVLLM, constant.ChannelTypeSGLang} {
 				t.Run(fmt.Sprint(channelType), func(t *testing.T) {
 					channel := &Channel{Type: channelType, Key: "EMPTY", Name: "inference", Status: common.ChannelStatusEnabled}
-					channel.SetSetting(dto.ChannelSettings{Proxy: "http://localhost:8080", ModelBehaviors: map[string]dto.ChannelModelBehavior{" m1 ": {ForceUpstreamStreamForNonStream: true}, "orphan": {ForceUpstreamStreamForNonStream: true}}})
+					channel.SetSetting(dto.ChannelSettings{Proxy: "http://localhost:8080", DisableHTTP2Isolation: true, HTTP2ConnectionShards: 8, ModelBehaviors: map[string]dto.ChannelModelBehavior{" m1 ": {ForceUpstreamStreamForNonStream: true}, "orphan": {ForceUpstreamStreamForNonStream: true}}})
 					require.NoError(t, channel.ValidateSettings())
 					require.NotNil(t, channel.GetOtherSettings().AdvancedCustom)
 					require.NoError(t, table.Create(channel).Error)
-					for range 2 {
+					for i := range 2 {
 						var loaded Channel
 						require.NoError(t, table.First(&loaded, channel.Id).Error)
 						assert.Equal(t, channelType, loaded.Type)
 						assert.Equal(t, channel.GetSetting(), loaded.GetSetting())
+						assert.Equal(t, i == 0, loaded.GetSetting().DisableHTTP2Isolation)
+						assert.Equal(t, 8, loaded.GetSetting().HTTP2ConnectionShards)
+						if i == 0 {
+							excluded := []filterdto.ChannelFilter{{Kind: filterdto.FilterExcludeChannel, ChannelIDs: []int{loaded.Id}}}
+							ok, kind := ChannelSatisfiesFilters(&loaded, "allowed", excluded)
+							assert.False(t, ok)
+							assert.Equal(t, filterdto.FilterExcludeChannel, kind)
+							setting := channel.GetSetting()
+							setting.DisableHTTP2Isolation = false
+							channel.SetSetting(setting)
+							require.NoError(t, table.Where("id = ?", loaded.Id).Update("setting", channel.Setting).Error)
+						}
 						assert.True(t, loaded.GetSetting().ModelBehaviors["m1"].ForceUpstreamStreamForNonStream)
 						assert.Empty(t, loaded.OtherSettings)
 						defaults := loaded.GetOtherSettings().AdvancedCustom

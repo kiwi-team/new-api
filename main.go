@@ -326,6 +326,7 @@ func main() {
 	if !controller.WaitChannelRaceAttempts(ctx) {
 		common.SysLog("channel race attempts did not finish before shutdown timeout")
 	}
+	service.ResetProxyClientCache()
 	// Flush completed requests even when draining other requests timed out.
 	if err := model.SaveQuotaDataCache(); err != nil {
 		common.SysError(common.LogText("failed to flush quota data before shutdown: %s", err.Error()))
