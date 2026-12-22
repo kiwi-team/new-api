@@ -196,7 +196,7 @@ beforeEach(() => {
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default', 'premium'] } }
     }
-    if (url === '/api/prefill_group') {
+    if (url === '/api/prefill_group/') {
       return { data: { success: true, data: [] } }
     }
     throw new Error(`Unexpected GET ${url}`)
@@ -214,6 +214,32 @@ afterEach(() => {
     writable: true,
     value: 1024,
   })
+})
+
+test('reopening the editor reuses recent options but reloads the channel details', async () => {
+  client = createAppQueryClient()
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Cancel' }))
+  const reopen = await screen.findByRole('button', { name: 'Open channel' })
+  const options = [
+    '/api/group/',
+    '/api/channel/models',
+    '/api/prefill_group/',
+    '/api/task_plugin_options',
+  ]
+  const get = vi.mocked(api.get)
+  expect(get.mock.calls.map(([url]) => url)).toEqual(
+    expect.arrayContaining(options)
+  )
+  get.mockClear()
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 20_000)
+  await user.click(reopen)
+  await screen.findByDisplayValue('Existing channel')
+  const requests = get.mock.calls.map(([url]) => url)
+  expect(requests).toContain('/api/channel/42')
+  expect(requests.filter((url) => options.includes(url))).toEqual([])
 })
 
 test('restores request path, response model, and Vertex bucket settings in the channel editor', async () => {
@@ -285,6 +311,69 @@ function useWideScreen() {
     toJSON: () => ({}),
   } as DOMRect)
 }
+
+test('HappyOyster accepts both models for a Beijing workspace', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(screen.getByRole('option', { name: /^HappyOyster / }))
+  const address = screen.getByRole('textbox', { name: /^Base URL/ })
+  fireEvent.change(screen.getByLabelText('Name *'), {
+    target: { value: 'Beijing' },
+  })
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: 'test-key' },
+  })
+  expect(address).toHaveAttribute(
+    'placeholder',
+    'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com'
+  )
+  expect(address).toHaveValue('')
+  const fill = screen.getByRole('button', { name: 'Fill Related Models' })
+  const models = within(screen.getByRole('group', { name: 'Models' }))
+  await user.click(fill)
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+  expect(
+    await screen.findByText('Base URL is required for this channel type')
+  ).toBeVisible()
+  fireEvent.change(address, {
+    target: { value: 'https://ws-test.cn-beijing.maas.aliyuncs.com/' },
+  })
+  await user.click(fill)
+  expect(models.getByText('happyoyster-1.0-adventure')).toBeVisible()
+  expect(models.getByText('happyoyster-1.0-directing')).toBeVisible()
+  expect(models.queryByText('custom-model')).toBeNull()
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/channel',
+      expect.objectContaining({
+        channel: expect.objectContaining({
+          models: 'happyoyster-1.0-adventure,happyoyster-1.0-directing',
+        }),
+      }),
+      expect.anything()
+    )
+  )
+})
+
+test('HappyOyster uses the configured Beijing region for a proxy host', async () => {
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(screen.getByRole('option', { name: /^HappyOyster / }))
+  fireEvent.change(screen.getByRole('textbox', { name: /^Base URL/ }), {
+    target: { value: 'https://proxy.example.org' },
+  })
+  fireEvent.change(screen.getByRole('textbox', { name: /^Region/ }), {
+    target: { value: 'cn-beijing' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Fill Related Models' }))
+  const models = within(screen.getByRole('group', { name: 'Models' }))
+  expect(models.getByText('happyoyster-1.0-adventure')).toBeVisible()
+  expect(models.getByText('happyoyster-1.0-directing')).toBeVisible()
+})
 
 test('changing built-in providers updates server-provided URL placeholders without replacing the draft address', async () => {
   const user = userEvent.setup()
@@ -665,6 +754,95 @@ test('configuration navigation retains its height when the form content overflow
   })
   expect(navigation.parentElement).toHaveClass('shrink-0')
   expect(screen.getByRole('dialog')).toHaveClass('sm:max-w-7xl')
+})
+
+test.each([ROLE.SUPER_ADMIN, ROLE.CHANNEL_PROVIDER])(
+  'role %s can select a positive type ID before it appears in the provider catalog',
+  async (role) => {
+    useAuthStore.setState({
+      auth: {
+        ...originalAuth,
+        user: {
+          id: 21,
+          username: 'channel-editor',
+          role,
+          permissions: {
+            admin_permissions: {
+              channel: { read: true, write: true, sensitive_write: true },
+            },
+          },
+        },
+      },
+    })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness />)
+    await user.type(
+      screen.getByRole('combobox', {
+        name: 'Search providers, plugins, or type numbers',
+      }),
+      '9999'
+    )
+    await user.click(
+      screen.getByRole('option', { name: 'Use channel type 9999' })
+    )
+    expect(screen.getByRole('textbox', { name: /^Name\s*\*$/ })).toHaveValue(
+      '#9999'
+    )
+    expect(screen.getByRole('button', { name: 'Create Channel' })).toBeVisible()
+  }
+)
+
+test('a supplier can edit Azure versions without loading platform settings', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 21,
+        username: 'supplier',
+        role: ROLE.CHANNEL_PROVIDER,
+        permissions: {
+          admin_permissions: {
+            channel: { read: true, write: true, sensitive_write: true },
+          },
+        },
+      },
+    },
+  })
+  editingChannel = channelSchema.parse({
+    ...editingChannel,
+    type: 3,
+    group: '',
+    other: '2024-10-21',
+    settings: JSON.stringify({ azure_responses_version: 'preview' }),
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  expect(await screen.findByLabelText(/Default API Version/)).toHaveValue(
+    '2024-10-21'
+  )
+  const version = screen.getByLabelText('Responses API Version')
+  expect(version).toHaveValue('preview')
+  fireEvent.change(version, { target: { value: '2025-04-01-preview' } })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0][1] as { settings: string }
+  expect(payload).toMatchObject({ type: 3, other: '2024-10-21' })
+  expect(JSON.parse(payload.settings)).toMatchObject({
+    azure_responses_version: '2025-04-01-preview',
+  })
+  const requests = vi.mocked(api.get).mock.calls.map(([url]) => url)
+  expect(requests).toContain('/api/task_plugin_options')
+  for (const path of [
+    '/api/request_plugin/instances',
+    '/api/group/',
+    '/api/channel/models',
+    '/api/prefill_group/',
+  ]) {
+    expect(requests).not.toContain(path)
+  }
 })
 
 test('without plugin binding permission only built-in providers are offered', () => {
@@ -2580,7 +2758,12 @@ test('switching edited channels discards a pending model list from the previous 
 })
 
 test('an unknown saved type remains editable without selecting a new provider', async () => {
-  editingChannel = { ...editingChannel, type: 999 }
+  editingChannel = {
+    ...editingChannel,
+    type: 999,
+    setting: JSON.stringify({ future_endpoint_mode: 'regional' }),
+    settings: JSON.stringify({ future_options: { revision: 'v2' } }),
+  }
   const put = vi
     .spyOn(api, 'put')
     .mockResolvedValue({ data: { success: true } })
@@ -2589,7 +2772,14 @@ test('an unknown saved type remains editable without selecting a new provider', 
   expect(screen.getByText('#999')).toBeVisible()
   await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, type: 999 })
+  const payload = put.mock.calls[0][1] as { setting: string; settings: string }
+  expect(payload).toMatchObject({ id: 42, type: 999 })
+  expect(JSON.parse(payload.setting)).toMatchObject({
+    future_endpoint_mode: 'regional',
+  })
+  expect(JSON.parse(payload.settings)).toMatchObject({
+    future_options: { revision: 'v2' },
+  })
 })
 
 test('a background refresh updates untouched values without moving the selected category', async () => {
@@ -3481,7 +3671,10 @@ test('a login plugin saves without a key, then logs in on the new channel', asyn
     '/api/channel',
     expect.objectContaining({
       mode: 'single',
-      channel: expect.objectContaining({ type: CHANNEL_TYPE_TASK_PLUGIN, key: null }),
+      channel: expect.objectContaining({
+        type: CHANNEL_TYPE_TASK_PLUGIN,
+        key: null,
+      }),
     }),
     expect.anything()
   )

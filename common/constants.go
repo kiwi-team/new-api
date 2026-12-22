@@ -30,8 +30,22 @@ var DataExportInterval = 1         // unit: minute
 var DataExportDefaultTime = "hour" // unit: minute
 var DefaultCollapseSidebar = false // default value of collapse sidebar
 var ErrorLogBatchSize = 1
-var SaveErrorLog = false
-var SaveRequestHeaders = true
+
+type LogOption string
+
+const (
+	SaveErrorLog        LogOption = "SAVE_ERROR_LOG"
+	SaveRequestResponse LogOption = "SAVE_REQUEST_RESPONSE"
+	SaveRequestHeaders  LogOption = "SAVE_REQUEST_HEADERS"
+)
+
+// Enabled reads the current options snapshot. Missing and invalid values disable capture.
+func (key LogOption) Enabled() bool {
+	OptionMapRWMutex.RLock()
+	value := OptionMap[string(key)]
+	OptionMapRWMutex.RUnlock()
+	return value == "true" || value == "1"
+}
 
 var QuotaWarningEnabled = false
 var QuotaWarningThreshold = 1000 // unit: dollar
@@ -219,15 +233,16 @@ const (
 )
 
 const (
-	RoleGuestUser  = 0
-	RoleCommonUser = 1
-	RoleLeaderUser = 5 // Leader 用户：可以看消耗统计，但看不到 UID 预算管理
-	RoleAdminUser  = 10
-	RoleRootUser   = 100
+	RoleGuestUser       = 0
+	RoleCommonUser      = 1
+	RoleChannelProvider = 2
+	RoleLeaderUser      = 5 // Leader 用户：可以看消耗统计，但看不到 UID 预算管理
+	RoleAdminUser       = 10
+	RoleRootUser        = 100
 )
 
 func IsValidateRole(role int) bool {
-	return role == RoleGuestUser || role == RoleCommonUser || role == RoleLeaderUser || role == RoleAdminUser || role == RoleRootUser
+	return role == RoleGuestUser || role == RoleCommonUser || role == RoleChannelProvider || role == RoleLeaderUser || role == RoleAdminUser || role == RoleRootUser
 }
 
 var (

@@ -36,6 +36,7 @@ export const usageLogSchema = z.object({
   prompt_tokens: z.number().default(0),
   completion_tokens: z.number().default(0),
   use_time: z.number().default(0),
+  request_body_size: z.number().nullish(),
   is_stream: z.boolean().default(false),
   channel: z.number().default(0),
   channel_name: z.string().nullish().default(''),
@@ -46,6 +47,8 @@ export const usageLogSchema = z.object({
   request_id: z.string().default(''),
   race_result: z.enum(['', 'winner', 'loser']).optional(),
   upstream_request_id: z.string().default(''),
+  message_id: z.string().optional(),
+  upstream_message_id: z.string().optional(),
 })
 
 export type UsageLog = z.infer<typeof usageLogSchema>

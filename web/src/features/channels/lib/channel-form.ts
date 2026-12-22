@@ -20,6 +20,7 @@ import { z } from 'zod'
 
 import {
   CHANNEL_TYPE_CODEX,
+  CHANNEL_TYPE_HAPPY_OYSTER,
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
@@ -42,6 +43,8 @@ import {
   validateAdvancedCustomConfig,
 } from './advanced-custom'
 import { readTaskExtendPluginKeys } from './channel-plugin-extensions'
+import { happyOysterRegion, isHappyOysterBeijing } from './channel-type-config'
+import { parseChannelSettings } from './channel-utils'
 import { supportsResponsesWebSocket } from './responses-websocket'
 
 // ============================================================================
@@ -386,6 +389,7 @@ export const channelFormSchema = z
         CHANNEL_TYPE_TASK_PLUGIN,
         CHANNEL_TYPE_VLLM,
         CHANNEL_TYPE_SGLANG,
+        CHANNEL_TYPE_HAPPY_OYSTER,
       ].includes(data.type) &&
       !data.base_url?.trim()
     ) {
@@ -394,6 +398,13 @@ export const channelFormSchema = z
         'base_url',
         'Base URL is required for this channel type'
       )
+    }
+    if (data.type === CHANNEL_TYPE_HAPPY_OYSTER && data.base_url?.trim()) {
+      const region = happyOysterRegion(data.base_url)
+      const beijing = isHappyOysterBeijing(region, data.other)
+      if (!region || (beijing && !/^https:\/\//i.test(data.base_url.trim()))) {
+        addRequiredIssue(ctx, 'base_url', 'Invalid upstream URL')
+      }
     }
     if (
       data.type === CHANNEL_TYPE_TASK_PLUGIN &&
@@ -844,7 +855,15 @@ function linesFromList(value: unknown): string {
 }
 
 export function buildSettingJSON(formData: ChannelFormValues): string {
+  const protocol = normalizeHttpProtocol(formData.http_protocol)
+  const shards =
+    protocol === HTTP_PROTOCOL_HTTP1
+      ? 1
+      : normalizeHttp2ConnectionShards(formData.http2_connection_shards)
+
   const settingObj: Record<string, unknown> = {
+    // Preserve provider fields this version of the form doesn't know yet.
+    ...parseChannelSettings(formData.setting),
     world_max_seconds: [24, 83].includes(formData.type)
       ? formData.world_max_seconds
       : undefined,
@@ -891,25 +910,14 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.claude_code_billing_header?.trim() || '',
     path_whitelist: listFromLines(formData.path_whitelist),
     path_blacklist: listFromLines(formData.path_blacklist),
-  }
-
-  const protocol = normalizeHttpProtocol(formData.http_protocol)
-  const shards =
-    protocol === HTTP_PROTOCOL_HTTP1
-      ? 1
-      : normalizeHttp2ConnectionShards(formData.http2_connection_shards)
-
-  // Omit defaults so unchanged channels keep equivalent JSON.
-  if (protocol === HTTP_PROTOCOL_HTTP1) {
-    settingObj.http_protocol = HTTP_PROTOCOL_HTTP1
-  } else if (shards > 1) {
-    settingObj.http2_connection_shards = shards
-  }
-  if (formData.disable_http2_isolation === true) {
-    settingObj.disable_http2_isolation = true
-  }
-  if (formData.tls_insecure_skip_verify === true) {
-    settingObj.tls_insecure_skip_verify = true
+    // Omit defaults so switching back to auto removes the stored overrides.
+    http_protocol:
+      protocol === HTTP_PROTOCOL_HTTP1 ? HTTP_PROTOCOL_HTTP1 : undefined,
+    http2_connection_shards: shards > 1 ? shards : undefined,
+    disable_http2_isolation:
+      formData.disable_http2_isolation === true || undefined,
+    tls_insecure_skip_verify:
+      formData.tls_insecure_skip_verify === true || undefined,
   }
 
   return JSON.stringify(settingObj)

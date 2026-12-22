@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +118,6 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		constant.ChannelTypeVidu,
 		constant.ChannelTypeMiniMaxVideo,
 		constant.ChannelTypeTaskPlugin,
-		constant.ChannelTypeHappyOyster,
 		constant.ChannelTypeReactor,
 	}
 	// A task plugin channel whose plugin has relay routes tests like an
@@ -148,7 +148,40 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		}
 	}
 
+	if channel.Type == constant.ChannelTypeHappyOyster {
+		// World creation is billable. Probe the native list endpoint and never
+		// return the workspace's private world metadata to the console.
+		if (testModel != constant.HappyOysterAdventure && testModel != constant.HappyOysterDirecting) || !channel.SupportsModel(testModel) {
+			err := common.NewMessage("Invalid parameters")
+			return testResult{context: c, localErr: err, newAPIError: types.NewError(err, types.ErrorCodeInvalidRequest)}
+		}
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, constant.HappyOysterAPIPath(testModel)+"/worlds", nil)
+		c.Set("resolved_task_model", testModel)
+		if _, err := resolveHappyOysterWorkspace(channel.Other, channel.GetBaseURL()); err != nil {
+			return testResult{context: c, localErr: err, newAPIError: types.NewError(err, types.ErrorCodeInvalidRequest)}
+		}
+		if apiErr := middleware.SetupContextForSelectedChannel(c, channel, testModel); apiErr != nil {
+			return testResult{context: c, localErr: apiErr, newAPIError: apiErr}
+		}
+		key := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
+		query := url.Values{"page": {"1"}, "pageSize": {"1"}}
+		status, _, envelope, err := happyOysterProxy(c, channel, key, http.MethodGet, "/worlds", query, nil)
+		var data struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		if err != nil || !envelope.successful() || common.Unmarshal(envelope.Data, &data) != nil || data.Items == nil {
+			if status < 400 {
+				status = http.StatusBadGateway
+			}
+			failure := common.NewMessage("Channel test failed")
+			return testResult{context: c, localErr: failure, newAPIError: types.NewOpenAIError(failure, types.ErrorCodeBadResponse, status)}
+		}
+		return testResult{context: c}
+	}
 	endpointType = normalizeChannelTestEndpoint(channel, endpointType)
+	if testModel == constant.SeedWorldModel || endpointType == string(constant.EndpointTypeSeedWorld) {
+		return testResult{localErr: errors.New("Seed World requires a billable world creation and an interactive session")}
+	}
 	if endpointType == string(constant.EndpointTypeWorld) || (channel.Type == constant.ChannelTypeGemini && testModel == "genie-4") {
 		return testResult{localErr: errors.New("Genie 4 requires a world WebSocket session")}
 	}
@@ -916,7 +949,17 @@ func TestChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.CacheGetChannel(channelId)
+	var channel *model.Channel
+	supplier := c.GetInt("role") == common.RoleChannelProvider
+	if supplier {
+		var ok bool
+		channel, ok = managedChannel(c, channelId, true)
+		if !ok {
+			return
+		}
+	} else {
+		channel, err = model.CacheGetChannel(channelId)
+	}
 	if err != nil {
 		channel, err = model.GetChannelById(channelId, true)
 		if err != nil {
@@ -930,6 +973,20 @@ func TestChannel(c *gin.Context) {
 	//	}
 	//}()
 	testModel := c.Query("model")
+	if supplier {
+		models := channel.GetModels()
+		testModel = strings.TrimSpace(testModel)
+		if testModel == "" && channel.TestModel != nil {
+			testModel = strings.TrimSpace(*channel.TestModel)
+		}
+		if testModel == "" && len(models) > 0 {
+			testModel = strings.TrimSpace(models[0])
+		}
+		if !channel.SupportsModel(testModel) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+	}
 	endpointType := c.Query("endpoint_type")
 	isStream, _ := strconv.ParseBool(c.Query("stream"))
 	testUserID, err := resolveChannelTestUserID(c)
@@ -943,6 +1000,10 @@ func TestChannel(c *gin.Context) {
 		requestCtx = c.Request.Context()
 	}
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
+	if supplier && (result.localErr != nil || result.newAPIError != nil) {
+		common.ApiErrorT(c, "Channel test failed")
+		return
+	}
 	if result.localErr != nil {
 		resp := gin.H{
 			"success": false,
@@ -1024,7 +1085,7 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 
 	if allowDisable && isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {
 		processChannelError(result.context, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-			newAPIError, nil, milliseconds, result.context.GetString(common.UpstreamRequestIdKey), true, false)
+			newAPIError, nil, milliseconds, common.GetResponseIDs(result.context), true, false)
 		summary.Disabled++
 	}
 

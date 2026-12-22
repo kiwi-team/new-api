@@ -179,9 +179,9 @@ func TestGetMonthlyNonProjectQuotaTreatsNullProjectNameAsNonProject(t *testing.T
 
 // 重启会重复执行迁移，索引已存在时必须静默通过而不是让进程起不来。
 func TestCreateQuotaDataClientUserCreatedAtIndexIsIdempotent(t *testing.T) {
-	require.NoError(t, createQuotaDataClientUserCreatedAtIndex())
+	require.NoError(t, createQuotaDataClientUserCreatedAtIndex(DB))
 	require.True(t, DB.Migrator().HasIndex(&QuotaData{}, "idx_quota_data_client_user_created_at"))
-	require.NoError(t, createQuotaDataClientUserCreatedAtIndex())
+	require.NoError(t, createQuotaDataClientUserCreatedAtIndex(DB))
 	assert.True(t, DB.Migrator().HasIndex(&QuotaData{}, "idx_quota_data_client_user_created_at"))
 }
 

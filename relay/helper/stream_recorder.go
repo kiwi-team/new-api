@@ -3,7 +3,6 @@ package helper
 import (
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 
@@ -28,7 +27,7 @@ type ClientResponseRecorder struct {
 // RecordChatStreamResponse installs the recorder below the reply writers. A
 // handler invoked inside an already instrumented request shares its recorder.
 func RecordChatStreamResponse(c *gin.Context, info *relaycommon.RelayInfo) (*ClientResponseRecorder, func()) {
-	if info.RelayFormat != types.RelayFormatOpenAI || info.RelayMode != relayconstant.RelayModeChatCompletions || !info.ClientIsStream || os.Getenv("SAVE_REQUEST_RESPONSE") != "true" {
+	if info.RelayFormat != types.RelayFormatOpenAI || info.RelayMode != relayconstant.RelayModeChatCompletions || !info.ClientIsStream || !common.SaveRequestResponse.Enabled() {
 		return nil, func() {}
 	}
 	if r, ok := common.GetContextKeyType[*ClientResponseRecorder](c, constant.ContextKeyClientResponseForLog); ok {

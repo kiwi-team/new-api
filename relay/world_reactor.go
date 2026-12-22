@@ -11,7 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/reactorwire"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -27,6 +29,7 @@ type reactorWorld struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	ack                chan struct{}
+	allowCreate        chan struct{}
 	stop               chan struct{}
 	stopOnce           sync.Once
 	commands           chan dto.WorldCommand
@@ -43,11 +46,18 @@ type reactorWorld struct {
 	liveSince          time.Time
 	firstVideo         time.Time
 	video, audio       reactorMediaTrack
+	queuedBytes        atomic.Int64
 	videoRTPDrops      atomic.Uint64
+	videoRTX           atomic.Uint64
 	videoRTPPadding    atomic.Uint64
 	videoAssemblyLagMS atomic.Int64
 	lastPLI            atomic.Int64
 	videoErrors        atomic.Uint64
+	videoDamaged       atomic.Uint64
+	videoSkipped       atomic.Uint64
+	videoRecovered     atomic.Uint64
+	videoPLI           atomic.Uint64
+	recoveryPeakMS     atomic.Int64
 	peer               *webrtc.PeerConnection
 	data, control      *webrtc.DataChannel
 	nextID             int
@@ -124,12 +134,13 @@ func newReactorWorld(parent context.Context, info *relaycommon.RelayInfo) (*reac
 	}
 	httpClient := *client
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	ctx, cancel := context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(context.WithValue(parent, common.RequestIdKey, info.RequestId))
 	return &reactorWorld{
 		coordinator: reactorCoordinator{model: info.UpstreamModelName, base: strings.TrimRight(base.String(), "/"), http: &httpClient},
 		ctx:         ctx,
 		cancel:      cancel,
 		ack:         make(chan struct{}),
+		allowCreate: make(chan struct{}),
 		stop:        make(chan struct{}),
 		commands:    make(chan dto.WorldCommand, 16),
 		responses:   make(chan *reactorwire.DataResponse, 64),
@@ -159,12 +170,6 @@ func (r *reactorWorld) receive() (worldProviderEvent, error) {
 		}
 	case <-r.ctx.Done():
 		return worldProviderEvent{}, r.ctx.Err()
-	}
-	switch e.Type {
-	case "video":
-		r.video.queued.Add(-1)
-	case "audio":
-		r.audio.queued.Add(-1)
 	}
 	return e, nil
 }
@@ -219,20 +224,33 @@ func reactorHTTPCode(stage string, status int) string {
 // persist the provider session before generation can start. Recovery binds only that ID.
 func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 	defer close(r.done)
-	setup, cancel := context.WithTimeout(r.ctx, 26*time.Second)
+	startup, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 	go func() {
 		select {
 		case <-r.stop:
 			cancel()
-		case <-setup.Done():
+		case <-startup.Done():
 		}
 	}()
 	seconds := 60
 	if world != nil && world.MaxDurationSeconds != nil {
 		seconds = *world.MaxDurationSeconds
 	}
+	var refs []*reactorwire.FileRef
+	if existing == "" && world.ReferenceImage != nil {
+		var detail string
+		refs, detail = r.coordinator.preupload(startup, key, world)
+		if detail != "" {
+			r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "image_upload_failed", ErrorDetail: detail})
+			return
+		}
+	}
+	setup, finishSetup := context.WithTimeout(startup, 26*time.Second)
+	defer finishSetup()
+	at := time.Now()
 	status, err := r.coordinator.authorize(setup, key, existing, seconds)
+	logger.LogInfo(r.ctx, common.LogText("Reactor token status=%d elapsed_ms=%d", status, time.Since(at).Milliseconds()))
 	if err != nil {
 		event := worldProviderEvent{Type: "rejected", ErrorCode: reactorHTTPCode("token", status)}
 		if denial, ok := errors.AsType[reactorTokenDenial](err); ok {
@@ -251,10 +269,38 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 		var session struct {
 			ID string `json:"session_id"`
 		}
-		status, err = r.coordinator.request(setup, http.MethodPost, "/sessions", map[string]any{
+		body := map[string]any{
 			"model": map[string]string{"name": r.coordinator.model}, "client_info": reactorClientInfo,
 			"supported_transports": []map[string]string{{"protocol": "webrtc", "version": "1.0"}},
-		}, &session, "")
+		}
+		if len(refs) > 0 {
+			ids := make([]string, len(refs))
+			for i, ref := range refs {
+				ids[i] = ref.UploadId
+			}
+			encoded, err := common.Marshal(ids)
+			if err != nil {
+				r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "image_upload_failed"})
+				return
+			}
+			body["extra_configs"] = map[string]string{"file_ids": string(encoded)}
+			// Leave durable proof that no session could exist until the journal
+			// has crossed the create boundary. Never retry POST /sessions.
+			r.emit(worldProviderEvent{Type: "creating"})
+			select {
+			case <-r.allowCreate:
+			case <-setup.Done():
+				r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "start_cancelled"})
+				return
+			}
+		}
+		if setup.Err() != nil {
+			r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "start_cancelled"})
+			return
+		}
+		at = time.Now()
+		status, err = r.coordinator.request(setup, http.MethodPost, "/sessions", body, &session, "")
+		logger.LogInfo(r.ctx, common.LogText("Reactor session create status=%d elapsed_ms=%d", status, time.Since(at).Milliseconds()))
 		if err != nil || !validReactorID(session.ID) {
 			kind := "uncertain"
 			if status >= 400 && status < 500 && status != http.StatusRequestTimeout {
@@ -280,7 +326,9 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			return
 		}
 	}
+	at = time.Now()
 	code, err := r.connect(setup)
+	logger.LogInfo(r.ctx, common.LogText("Reactor WebRTC ready=%t elapsed_ms=%d", err == nil, time.Since(at).Milliseconds()))
 	if err != nil {
 		if !recovering {
 			r.emit(worldProviderEvent{Type: "rejected", ErrorCode: code})
@@ -301,20 +349,12 @@ func (r *reactorWorld) run(key, existing string, world *dto.WorldCreate) {
 			}
 		}
 		if r.coordinator.model == constant.ReactorHaloModel {
-			r.runHalo(setup, world)
+			r.runHalo(setup, world, refs)
 			return
 		}
 		var uploads map[string]*reactorwire.FileRef
-		if world.ReferenceImage != nil {
-			ref, detail := r.coordinator.upload(setup, world.ReferenceImage)
-			if detail != "" {
-				r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "image_upload_failed", ErrorDetail: detail})
-				return
-			}
-			// Like the Reactor SDK, send this advisory notification best effort.
-			// start_world carries the confirmed upload reference on the data channel.
-			uploads = map[string]*reactorwire.FileRef{"reference_image": ref}
-			_ = r.notify(&reactorwire.Control{FileUploaded: ref})
+		if len(refs) > 0 {
+			uploads = map[string]*reactorwire.FileRef{"reference_image": refs[0]}
 		}
 		select {
 		case <-r.stop:

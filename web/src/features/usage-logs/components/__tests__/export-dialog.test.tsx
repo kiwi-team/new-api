@@ -168,8 +168,9 @@ it('blocks a range longer than the configured limit before any request', async (
 it.each([
   { role: ROLE.USER, endpoint: '/api/log/self/export' },
   { role: ROLE.ADMIN, endpoint: '/api/log/export/stream' },
+  { role: ROLE.SUPER_ADMIN, endpoint: '/api/log/export/stream' },
 ])(
-  'downloads the filtered CSV through $endpoint',
+  'downloads the filtered CSV through $endpoint with role $role',
   async ({ role, endpoint }) => {
     const fetchSpy = mockExportResponse([
       {
@@ -182,6 +183,8 @@ it.each([
         quota: 0,
         other: '',
         request_id: 'req-2',
+        upstream_message_id: 'msg-provider',
+        upstream_request_id: 'req-provider',
       },
       {
         id: 2,
@@ -199,7 +202,15 @@ it.each([
     const success = vi.spyOn(toast, 'success')
     const user = userEvent.setup()
     const range = recentRange()
-    renderExport({ role, search: { ...range, model: 'gpt-4o' } })
+    renderExport({
+      role,
+      search: {
+        ...range,
+        model: 'gpt-4o',
+        upstreamRequestId: 'req-provider',
+        upstreamMessageId: 'msg-provider',
+      },
+    })
 
     await user.click(await screen.findByRole('button', { name: 'Export' }))
     await user.click(
@@ -221,6 +232,17 @@ it.each([
     const rows = (await file.text()).trimEnd().split('\r\n')
     expect(rows).toHaveLength(3)
     expect(rows[1]).toContain('"req-2"')
+    if (role === ROLE.SUPER_ADMIN) {
+      expect(params.get('upstream_request_id')).toBe('req-provider')
+      expect(params.get('upstream_message_id')).toBe('msg-provider')
+      expect(rows[1]).toContain('"msg-provider"')
+      expect(rows[1]).toContain('"req-provider"')
+    } else {
+      expect(params.has('upstream_request_id')).toBe(false)
+      expect(params.has('upstream_message_id')).toBe(false)
+      expect(rows[1]).not.toContain('msg-provider')
+      expect(rows[1]).not.toContain('req-provider')
+    }
     expect(rows[2]).toContain('"req-1"')
     expect(success).toHaveBeenCalledWith('Exported 2 logs')
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())

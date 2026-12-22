@@ -13,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/volcengine"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -149,7 +150,7 @@ func TestVolcengineMessagesNativeParameters(t *testing.T) {
 }
 
 func TestVolcengineMessagesDatabaseMatrix(t *testing.T) {
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })

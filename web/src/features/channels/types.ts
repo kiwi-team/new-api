@@ -64,6 +64,7 @@ export type ChannelBalanceResult = z.infer<typeof channelBalanceResultSchema>
 export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
 
 export const channelSchema = z.object({
+  owner_user_id: z.number().optional(),
   id: z.number(),
   type: z.number(),
   key: z.string(),
@@ -346,6 +347,7 @@ export type ChannelSortBy =
 export type ChannelSortOrder = 'asc' | 'desc'
 
 export interface GetChannelsParams {
+  owner_user_id?: number
   p?: number
   page_size?: number
   status?: string // 'enabled', 'disabled', or empty for all
@@ -358,6 +360,7 @@ export interface GetChannelsParams {
 }
 
 export interface SearchChannelsParams {
+  owner_user_id?: number
   keyword?: string
   group?: string
   model?: string

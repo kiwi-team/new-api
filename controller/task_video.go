@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/task/novita"
 	"github.com/QuantumNous/new-api/relay/channel/task/vertex/yunwu"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -90,7 +91,7 @@ func updateVideoTaskAll(ctx context.Context, platform constant.TaskPlatform, cha
 }
 
 func updateVideoSingleTask(ctx context.Context, adaptor legacyVideoTaskAdaptor, channel *model.Channel, taskId string, taskM map[string]*model.Task) error {
-	baseURL := constant.ChannelBaseURLs[channel.Type]
+	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
 		baseURL = channel.GetBaseURL()
 	}
@@ -107,6 +108,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor legacyVideoTaskAdaptor, 
 	if privateData.Key != "" {
 		key = privateData.Key
 	}
+	service.AttachChannelTaskScope(ctx, adaptor, channel)
 	resp, err := adaptor.FetchTask(baseURL, key, map[string]any{
 		"task_id": taskId,
 		"action":  task.Action,

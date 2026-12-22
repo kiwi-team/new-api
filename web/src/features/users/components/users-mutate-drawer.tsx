@@ -251,14 +251,20 @@ export function UsersMutateDrawer({
           if (!proof) return
           proofToken = proof.proof_token
         }
-      } else if ((payload.role ?? 0) >= ROLE.ADMIN) {
+      } else if (
+        (payload.role ?? 0) >= ROLE.ADMIN ||
+        payload.role === ROLE.CHANNEL_PROVIDER
+      ) {
+        const supplier = payload.role === ROLE.CHANNEL_PROVIDER
         const proof = await requestVerification({
           scope: 'admin.user.create',
           context: { role: payload.role ?? ROLE.ADMIN },
-          title: t('Verify to create administrator'),
-          description: t(
-            'Confirm your identity before creating an administrator account.'
-          ),
+          title: supplier ? t('Add User') : t('Verify to create administrator'),
+          description: supplier
+            ? t('Channel Provider')
+            : t(
+                'Confirm your identity before creating an administrator account.'
+              ),
         })
         if (!proof) return
         proofToken = proof.proof_token
@@ -369,6 +375,14 @@ export function UsersMutateDrawer({
                         <Select
                           items={[
                             { value: '1', label: t('Common User') },
+                            ...(isRoot
+                              ? [
+                                  {
+                                    value: String(ROLE.CHANNEL_PROVIDER),
+                                    label: t('Channel Provider'),
+                                  },
+                                ]
+                              : []),
                             { value: '10', label: t('Admin') },
                           ]}
                           onValueChange={(value) =>
@@ -387,6 +401,13 @@ export function UsersMutateDrawer({
                               <SelectItem value='1'>
                                 {t('Common User')}
                               </SelectItem>
+                              {isRoot && (
+                                <SelectItem
+                                  value={String(ROLE.CHANNEL_PROVIDER)}
+                                >
+                                  {t('Channel Provider')}
+                                </SelectItem>
+                              )}
                               <SelectItem value='10'>{t('Admin')}</SelectItem>
                             </SelectGroup>
                           </SelectContent>

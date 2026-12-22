@@ -47,7 +47,9 @@ const consumeLog: UsageLog = {
     cache_creation_tokens_1h: 5,
   }),
   request_id: 'req-1',
-  upstream_request_id: '',
+  upstream_request_id: 'req-provider',
+  message_id: 'chat-1',
+  upstream_message_id: 'msg-2',
 }
 
 async function chineseTranslator() {
@@ -75,7 +77,7 @@ describe('usage log CSV export', () => {
   test('header in the user view has no user or channel column', async () => {
     const t = await chineseTranslator()
 
-    const header = getLogCsvHeader(false, t)
+    const header = getLogCsvHeader('self', t)
 
     expect(header[0]).toBe('时间')
     expect(header).not.toContain('用户')
@@ -85,18 +87,38 @@ describe('usage log CSV export', () => {
   test('administrator row shows the user and channel next to the matching header', async () => {
     const t = await chineseTranslator()
 
-    const header = getLogCsvHeader(true, t)
-    const row = getLogCsvRow(consumeLog, true, t)
+    const header = getLogCsvHeader('admin', t)
+    const row = getLogCsvRow(consumeLog, 'admin', t)
 
     expect(row).toHaveLength(header.length)
     expect(row[header.indexOf('用户')]).toBe('alice')
     expect(row[header.indexOf('渠道')]).toBe('#162 azure')
   })
 
+  test.each(['self', 'admin', 'root'] as const)(
+    'limits upstream ID columns in the %s CSV',
+    async (view) => {
+      const t = await chineseTranslator()
+      const header = getLogCsvHeader(view, t)
+      const row = getLogCsvRow(consumeLog, view, t)
+      expect(row).toHaveLength(header.length)
+      expect(row[header.indexOf('Message ID')]).toBe('chat-1')
+      if (view === 'root') {
+        expect(row[header.indexOf('Upstream Message ID')]).toBe('msg-2')
+        expect(row[header.indexOf('Upstream Request ID')]).toBe('req-provider')
+      } else {
+        expect(header).not.toContain('Upstream Message ID')
+        expect(header).not.toContain('Upstream Request ID')
+        expect(row).not.toContain('msg-2')
+        expect(row).not.toContain('req-provider')
+      }
+    }
+  )
+
   test('consume log row matches the log table values', async () => {
     const t = await chineseTranslator()
 
-    expect(getLogCsvRow(consumeLog, false, t)).toEqual([
+    expect(getLogCsvRow(consumeLog, 'self', t)).toEqual([
       '2026-10-12 08:30:05',
       '消费',
       'prod',
@@ -111,13 +133,14 @@ describe('usage log CSV export', () => {
       '3s',
       '203.0.113.9',
       'req-1',
+      'chat-1',
       '',
     ])
   })
 
   test('cache write cell counts OpenAI 12-hour writes once as part of the total', async () => {
     const t = await chineseTranslator()
-    const header = getLogCsvHeader(false, t)
+    const header = getLogCsvHeader('self', t)
 
     const row = getLogCsvRow(
       {
@@ -130,7 +153,7 @@ describe('usage log CSV export', () => {
           cache_creation_ratio_12h: 2.5,
         }),
       },
-      false,
+      'self',
       t
     )
 
@@ -150,7 +173,7 @@ describe('usage log CSV export', () => {
       }),
     }
 
-    const row = getLogCsvRow(topup, false, t)
+    const row = getLogCsvRow(topup, 'self', t)
 
     expect(row.slice(1, 2)).toEqual(['充值'])
     expect(row.slice(5, 12)).toEqual(['', '', '', '', '', '', ''])

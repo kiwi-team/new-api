@@ -977,6 +977,10 @@ func GetTaskPluginOptions(c *gin.Context) {
 				parts.Task, parts.Provider, parts.Login, parts.Refresh = false, false, false, false
 			}
 			seen[meta.Key] = true
+			supplier := c.GetInt("role") == common.RoleChannelProvider
+			if supplier && !parts.Task && !parts.Provider {
+				continue
+			}
 			hasIcon := false
 			if layer == 0 {
 				if row, rowErr := model.GetTaskPluginVersion(meta.Key, ""); rowErr == nil {
@@ -1018,6 +1022,11 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"relayPaths":         relayPaths(loaded.Meta),
 				"relayRoutes":        relayRouteOptions(loaded.Meta),
 				"responsesWebsocket": loaded.Meta.ServesResponsesWebSocket(""),
+			}
+			if supplier {
+				for _, key := range []string{"configSchema", "usageSchema", "usageProfiles", "samples", "transform", "transform_hooks", "scope", "optional"} {
+					delete(option, key)
+				}
 			}
 			if len(loaded.Meta.KeyHint) > 0 {
 				option["keyHint"] = loaded.Meta.KeyHint

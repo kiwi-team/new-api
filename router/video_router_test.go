@@ -16,13 +16,16 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relay"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -415,6 +418,165 @@ func TestHeyGenArchivesCompletedVideoWhenS3IsConfigured(t *testing.T) {
 	assert.EqualValues(t, 3, downloads.Load())
 	require.NoError(t, model.DB.First(&token, h.tokenID).Error)
 	assert.Equal(t, 2*37_500, before-token.RemainQuota)
+}
+
+func TestOpenAINextMuseVideo(t *testing.T) {
+	h := newRelayHarness(t)
+	const images = `["https://media.example/one.webp","data:image/png;base64,aW1hZ2U=","https://media.example/three","https://media.example/four"]`
+	const video = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42"
+	formType, form := multipartRequest(t, map[string]string{
+		"model": "muse-video-2.0", "prompt": "@Image1 turns", "mute_voice": "false",
+		"mode": "reference-to-video", "size": "720x1280", "reference_images": `["https://media.example/one"]`,
+	})
+	for _, tc := range []struct {
+		name, contentType, request, upstream, action, terminal string
+		quota                                                  int
+	}{
+		{
+			"text", "application/json", `{"model":"muse-video-2.0","prompt":"Rain","mute_voice":false}`,
+			`{"model":"muse-video-2.0","prompt":"Rain","seconds":4,"aspect_ratio":"16:9","mute_voice":false}`,
+			"text_to_video", "completed", 160_000,
+		},
+		{
+			"references", "application/json", `{"model":"muse-video-2.0","prompt":"@Image2 follows @Image1","reference_images":` + images + `,"seconds":30,"aspect_ratio":"21:9","mute_voice":true}`,
+			`{"model":"muse-video-2.0","prompt":"@Image2 follows @Image1","reference_images":` + images + `,"seconds":30,"aspect_ratio":"21:9","mute_voice":true}`,
+			"reference_to_video", "completed", 1_200_000,
+		},
+		{
+			"mapped model", "application/json", `{"model":"muse-alias","prompt":"@Image1 turns","references":[{"type":"image","url":"https://media.example/one"}],"metadata":{"duration":"8","aspect_ratio":"3:4","mute_voice":true}}`,
+			`{"model":"muse-video-2.0","prompt":"@Image1 turns","reference_images":["https://media.example/one"],"seconds":8,"aspect_ratio":"3:4","mute_voice":true}`,
+			"reference_to_video", "cancelled", 320_000,
+		},
+		{
+			"multipart converted to JSON", formType, form,
+			`{"model":"muse-video-2.0","prompt":"@Image1 turns","reference_images":["https://media.example/one"],"seconds":4,"aspect_ratio":"9:16","mute_voice":false}`,
+			"reference_to_video", "failed", 160_000,
+		},
+		{
+			"expired", "application/json", `{"model":"muse-video-2.0","prompt":"Night","seconds":"6"}`,
+			`{"model":"muse-video-2.0","prompt":"Night","seconds":6,"aspect_ratio":"16:9"}`,
+			"text_to_video", "expired", 240_000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls, writes atomic.Int32
+			var baseURL string
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/v1/videos") {
+					assert.Equal(t, "Bearer provider-key", r.Header.Get("Authorization"))
+					w.Header().Set("Content-Type", "application/json")
+				}
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/videos":
+					assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+					body, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.JSONEq(t, tc.upstream, string(body))
+					_, _ = io.WriteString(w, `{"id":"vendor-job","status":"queued","progress":0}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/vendor-job":
+					if polls.Add(1) == 1 {
+						_, _ = io.WriteString(w, `{"id":"vendor-job","task_id":"internal-id","status":"in_progress","progress":42}`)
+					} else if tc.terminal == "completed" {
+						fmt.Fprintf(w, `{"id":"vendor-job","status":"completed","video_url":%q}`, baseURL+"/source?temporary=1")
+					} else {
+						fmt.Fprintf(w, `{"id":"vendor-job","status":%q,"error":{"message":"Render stopped"}}`, tc.terminal)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == "/source":
+					assert.Empty(t, r.Header.Get("Authorization"))
+					assert.Equal(t, "1", r.URL.Query().Get("temporary"))
+					w.Header().Set("Content-Type", "video/mp4")
+					_, _ = io.WriteString(w, video)
+				case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/videos/"):
+					writes.Add(1)
+					body, err := io.ReadAll(r.Body)
+					assert.NoError(t, err)
+					assert.Contains(t, string(body), video)
+					w.Header().Set("ETag", `"test"`)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+			baseURL = upstream.URL
+			configureVideoStorageFixture(t, upstream)
+			common.OptionMap["S3Bucket"] = "video-tests"
+			channel := h.pluginChannel("openai-next", "provider-key")
+			mapping := `{"muse-alias":"muse-video-2.0"}`
+			channel.Models, channel.ModelMapping, channel.BaseURL = "muse-video-2.0,muse-alias", &mapping, &baseURL
+			h.install(t, channel)
+
+			var token model.Token
+			require.NoError(t, model.DB.First(&token, h.tokenID).Error)
+			before := token.RemainQuota
+			created := h.send(t, "/v1/videos", tc.contentType, tc.request)
+			require.Equal(t, http.StatusOK, created.status, created.body)
+			assert.Equal(t, tc.quota, created.quota)
+			var job kitdto.OpenAIVideo
+			require.NoError(t, common.UnmarshalJsonStr(created.body, &job))
+			require.NotEmpty(t, job.ID)
+			assert.NotEqual(t, "vendor-job", job.ID)
+			task, ok, err := model.GetByTaskId(h.userID, job.ID)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, tc.action, task.Action)
+
+			get := func() kitdto.OpenAIVideo {
+				req := httptest.NewRequest(http.MethodGet, "/v1/videos/"+job.ID, nil)
+				req.Header.Set("Authorization", "Bearer "+relayTestToken)
+				rec := httptest.NewRecorder()
+				h.gateway.Config.Handler.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var result kitdto.OpenAIVideo
+				require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+				assert.Equal(t, job.ID, result.ID)
+				assert.Equal(t, job.ID, result.TaskID)
+				assert.Equal(t, job.Model, result.Model)
+				return result
+			}
+			progress := get()
+			assert.Equal(t, "in_progress", progress.Status)
+			assert.Equal(t, 42, progress.Progress)
+			final := get()
+			require.NoError(t, model.DB.First(&token, h.tokenID).Error)
+			if tc.terminal == "completed" {
+				assert.Equal(t, "completed", final.Status)
+				assert.True(t, strings.HasPrefix(final.VideoUrl, "https://video-tests.s3.us-east-1.amazonaws.com/videos/"), final.VideoUrl)
+				assert.Equal(t, final.VideoUrl, final.Url)
+				assert.Equal(t, final.VideoUrl, get().VideoUrl)
+				assert.EqualValues(t, 1, writes.Load())
+				assert.Equal(t, tc.quota, before-token.RemainQuota)
+			} else {
+				assert.Equal(t, "failed", final.Status)
+				require.NotNil(t, final.Error)
+				assert.Equal(t, "Render stopped", final.Error.Message)
+				assert.Zero(t, writes.Load())
+				assert.Equal(t, before, token.RemainQuota)
+			}
+			assert.EqualValues(t, 2, polls.Load())
+		})
+	}
+}
+
+func TestOpenAINextMuseRejectsInvalidInputsBeforeBilling(t *testing.T) {
+	h := newRelayHarness(t)
+	channel := h.pluginChannel("openai-next", "provider-key")
+	channel.Models = "muse-video-2.0"
+	h.install(t, channel)
+	for _, fields := range []string{
+		`"prompt":" "`, `"prompt":"X","seconds":3`, `"prompt":"X","duration":31`,
+		`"prompt":"X","seconds":4.5`, `"prompt":"X","metadata":{"seconds":-1}`,
+		`"prompt":"X","seconds":5,"metadata":{"duration":7}`, `"prompt":"X","metadata":{"n":2}`,
+		`"prompt":"X","aspect_ratio":"2:1"`, `"prompt":"X","mute_voice":"false"`,
+		`"prompt":"X","mode":"reference-to-video"`, `"prompt":"X","metadata":{"reference_images":[null]}`,
+		`"prompt":"X","reference_images":[]`, `"prompt":"X","reference_images":["https://a","https://b","https://c","https://d","https://e"]`,
+		`"prompt":"X","reference_images":["file:///tmp/a"]`, `"prompt":"X","references":[{"type":"video","url":"https://media.example/a"}]`,
+		`"prompt":"X","reference_images":["https://a"],"images":["https://b"]`,
+	} {
+		res := h.post(t, "/v1/videos", `{"model":"muse-video-2.0",`+fields+`}`)
+		assert.Equal(t, http.StatusBadRequest, res.status, fields)
+		assert.Zero(t, res.quota, fields)
+	}
 }
 
 func TestOpenAINextMagi2StoresVideoBeforeReturningURL(t *testing.T) {
@@ -903,4 +1065,273 @@ func TestGetOpenAIVideoRouteHandsNativeXAITaskToPluginQuery(t *testing.T) {
 			assert.NotContains(t, recorder.Body.String(), "xai-private-1")
 		})
 	}
+}
+
+func TestPixVerseV7Catalog(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	controller.DashboardListModels(c)
+	var catalog struct {
+		Data map[int][]string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &catalog))
+	models := catalog.Data[constant.ChannelTypePixverse]
+	assert.Contains(t, models, "pixverse-v5.5-transition")
+	assert.NotContains(t, models, "pixverse-v7-transition")
+	for _, name := range []string{"pixverse-v7", "pixverse-v7-t2v", "pixverse-v7-i2v", "pixverse-v7-fusion"} {
+		assert.Contains(t, models, name)
+		endpoints := common.GetEndpointTypesByChannelType(constant.ChannelTypePixverse, name)
+		require.Len(t, endpoints, 1)
+		endpoint, ok := common.GetDefaultEndpointInfo(endpoints[0])
+		require.True(t, ok)
+		assert.Equal(t, common.EndpointInfo{Method: http.MethodPost, Path: "/v1/videos"}, endpoint)
+		expr, ok := billing_setting.GetBuiltinBillingExpr(name)
+		require.True(t, ok)
+		require.NoError(t, billing_setting.SmokeTestModelExpr(name, expr))
+	}
+}
+
+func TestPixVerseV7Video(t *testing.T) {
+	h := newRelayHarness(t)
+	channel := h.newChannel(constant.ChannelTypePixverse, "pixverse-test-key")
+	channel.Models = "pixverse-v7,pixverse-v7-t2v,pixverse-v7-i2v,pixverse-v7-fusion,film"
+	channel.ModelMapping = new(`{"film":"pixverse-v7-fusion"}`)
+	h.install(t, channel)
+	formType, form := multipartRequest(t, map[string]string{
+		"model": "pixverse-v7-i2v", "input_reference": "https://media.example/a.png", "seconds": "3", "seed": "0",
+		"metadata": `{"quality":"480p","generate_audio_switch":false}`,
+	})
+	for _, tc := range []struct {
+		name, model, request, operation, expected, result string
+		held, charged                                     int
+	}{
+		{
+			"text", "pixverse-v7-t2v", `{"model":"pixverse-v7-t2v","prompt":"Snow","duration":60,"quality":"2K","aspect_ratio":"21:9","generate_audio":true}`, "text",
+			`{"model":"v7","prompt":"Snow","duration":60,"quality":"2k","aspect_ratio":"21:9","generate_audio_switch":true}`,
+			`"status":1,"input_video_duration":0,"output_video_duration":60,"duration":60`, 8_000_000, 8_000_000,
+		},
+		{
+			"single image without prompt", "pixverse-v7-i2v", form, "img",
+			`{"model":"v7","duration":3,"quality":"480p","img_url":"https://media.example/a.png","seed":0,"generate_audio_switch":false}`,
+			`"status":1,"duration":3`, 53_333, 53_333,
+		},
+		{
+			"uploaded image", "pixverse-v7", `{"model":"pixverse-v7","prompt":"Turn","metadata":{"img_id":1234,"duration":"10"},"size":"1080x1920"}`, "img",
+			`{"model":"v7","prompt":"Turn","duration":10,"quality":"1080p","img_id":1234}`,
+			`"status":7`, 711_111, 0,
+		},
+		{
+			"two images use Fusion", "pixverse-v7", `{"model":"pixverse-v7","images":["https://media.example/start","https://media.example/end"],"prompt":"Day to night"}`, "fusion",
+			`{"model":"v7","duration":5,"quality":"720p","prompt":"Day to night","aspect_ratio":"16:9","image_references":[{"img_url":"https://media.example/start"},{"img_url":"https://media.example/end"}]}`,
+			`"status":1,"output_video_duration":5,"input_video_duration":0`, 177_778, 177_778,
+		},
+		{
+			"frame ID and URL", "pixverse-v7", `{"model":"pixverse-v7","first_frame_img":987,"last_frame_img_url":"https://media.example/end","prompt":"Sunset"}`, "fusion",
+			`{"model":"v7","duration":5,"quality":"720p","prompt":"Sunset","aspect_ratio":"16:9","image_references":[{"img_id":987,"ref_name":"first_frame"},{"img_url":"https://media.example/end","ref_name":"last_frame"}]}`,
+			`"status":1,"output_video_duration":5,"input_video_duration":0`, 177_778, 177_778,
+		},
+		{
+			"named frame references", "pixverse-v7-fusion", `{"model":"pixverse-v7-fusion","references":[{"role":"last_frame","url":"https://media.example/b"},{"role":"first_frame","url":"https://media.example/a"}],"prompt":"From @first_frame to @last_frame slowly","aspect_ratio":"auto"}`, "fusion",
+			`{"model":"v7","duration":5,"quality":"720p","prompt":"From @first_frame to @last_frame slowly","aspect_ratio":"auto","image_references":[{"img_url":"https://media.example/a","ref_name":"first_frame"},{"img_url":"https://media.example/b","ref_name":"last_frame"}]}`,
+			`"status":8`, 177_778, 0,
+		},
+		{
+			"mixed Fusion settles input once", "film", `{"model":"film","prompt":"@scene follows @motion with @sound playing","seconds":"10","metadata":{"video_references":[{"video_media_id":123,"ref_name":"motion"},{"video_url":"https://media.example/clip"}],"image_references":[{"img_id":45,"ref_name":"scene"}],"audio_references":[{"audio_url":"https://media.example/sound","ref_name":"sound"}]}}`, "fusion",
+			`{"model":"v7","duration":10,"quality":"720p","aspect_ratio":"16:9","prompt":"@scene follows @motion with @sound playing","video_references":[{"video_media_id":123,"ref_name":"motion"},{"video_url":"https://media.example/clip"}],"image_references":[{"img_id":45,"ref_name":"scene"}],"audio_references":[{"audio_url":"https://media.example/sound","ref_name":"sound"}]}`,
+			`"status":1,"input_video_duration":8,"output_video_duration":10,"duration":10`, 1_422_222, 640_000,
+		},
+		{
+			"audio only", "pixverse-v7", `{"model":"pixverse-v7","references":[{"type":"audio","url":"https://media.example/sound"}],"aspect_ratio":"1:1"}`, "fusion",
+			`{"model":"v7","duration":5,"quality":"720p","aspect_ratio":"1:1","audio_references":[{"audio_url":"https://media.example/sound"}]}`,
+			`"status":1,"output_video_duration":5,"input_video_duration":0`, 177_778, 177_778,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.upstream.reset()
+			h.upstream.respond = func(w http.ResponseWriter, attempt int, req capturedRequest) {
+				assert.Equal(t, "pixverse-test-key", req.Header.Get("API-KEY"))
+				assert.NotEmpty(t, req.Header.Get("Ai-Trace-Id"))
+				w.Header().Set("Content-Type", "application/json")
+				if attempt == 1 {
+					assert.Equal(t, "POST /openapi/v2/video/"+tc.operation+"/generate", req.Method+" "+req.URL)
+					assert.JSONEq(t, tc.expected, req.Body)
+					_, _ = io.WriteString(w, `{"ErrCode":0,"Resp":{"video_id":1000000000000003,"credits":10}}`)
+					return
+				}
+				assert.Equal(t, "GET /openapi/v2/video/result/1000000000000003", req.Method+" "+req.URL)
+				if attempt == 2 {
+					_, _ = io.WriteString(w, `{"ErrCode":0,"Resp":{"status":5}}`)
+					return
+				}
+				fmt.Fprintf(w, `{"ErrCode":0,"ErrMsg":"Success","Resp":{"id":1000000000000003,"url":"https://media.example/output.mp4","size":999,"credits":99,%s}}`, tc.result)
+			}
+			var token model.Token
+			require.NoError(t, model.DB.First(&token, h.tokenID).Error)
+			before := token.RemainQuota
+			contentType := "application/json"
+			if tc.request == form {
+				contentType = formType
+			}
+			submit := h.send(t, "/v1/videos", contentType, tc.request)
+			require.Equal(t, http.StatusOK, submit.status, submit.body)
+			assert.Equal(t, tc.held, submit.quota)
+			var job kitdto.OpenAIVideo
+			require.NoError(t, common.UnmarshalJsonStr(submit.body, &job))
+			require.True(t, strings.HasPrefix(job.ID, "task_"))
+			assert.Equal(t, tc.model, job.Model)
+			assert.NotContains(t, submit.body, "1000000000000003")
+			get := func() kitdto.OpenAIVideo {
+				req := httptest.NewRequest(http.MethodGet, "/v1/videos/"+job.ID, nil)
+				req.Header.Set("Authorization", "Bearer "+relayTestToken)
+				rec := httptest.NewRecorder()
+				h.gateway.Config.Handler.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var result kitdto.OpenAIVideo
+				require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+				assert.Equal(t, job.ID, result.ID)
+				assert.Equal(t, job.Model, result.Model)
+				return result
+			}
+			assert.Equal(t, "in_progress", get().Status)
+			result := get()
+			if tc.charged > 0 {
+				assert.Equal(t, "completed", result.Status)
+				assert.Equal(t, "https://media.example/output.mp4", result.VideoUrl)
+				assert.Equal(t, result.VideoUrl, result.Url)
+				var expected struct {
+					Duration int `json:"duration"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(tc.expected, &expected))
+				assert.Equal(t, fmt.Sprint(expected.Duration), result.Seconds)
+			} else {
+				assert.Equal(t, "failed", result.Status)
+				require.NotNil(t, result.Error)
+				assert.NotEqual(t, "Success", result.Error.Message)
+				assert.Empty(t, result.VideoUrl)
+			}
+			assert.Equal(t, result.Status, get().Status)
+			require.NoError(t, model.DB.First(&token, h.tokenID).Error)
+			assert.Equal(t, tc.charged, before-token.RemainQuota)
+			requests := h.upstream.captured()
+			require.GreaterOrEqual(t, len(requests), 3)
+			assert.NotEqual(t, requests[1].Header.Get("Ai-Trace-Id"), requests[2].Header.Get("Ai-Trace-Id"))
+		})
+	}
+}
+
+func TestPixVerseV7ValidationBeforeBilling(t *testing.T) {
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypePixverse, "test-key")
+	ch.Models = "pixverse-v7,pixverse-v7-t2v,pixverse-v7-i2v,pixverse-v7-fusion,pixverse-v7-transition"
+	h.install(t, ch)
+	for _, fields := range []string{
+		`"prompt":" "`, `"prompt":"X","duration":2`, `"prompt":"X","seconds":"61"`, `"prompt":"X","duration":0`,
+		`"prompt":"X","seconds":3.5`, `"prompt":"X","metadata":{"duration":-1}`,
+		`"prompt":"X","metadata":{"seconds":"18446744073709551615"}`,
+		`"prompt":"X","seconds":"3","metadata":{"duration":60}`, `"prompt":"X","metadata":{"model":"v6"}`,
+		`"prompt":"X","resolution":"720p","metadata":{"quality":"2k"}`,
+		`"prompt":"X","quality":"540p"`, `"prompt":"X","aspect_ratio":"auto"`,
+		`"prompt":"X","metadata":{"template_id":8}`, `"prompt":"X","n":2`,
+		`"image":"file:///tmp/a"`, `"img_url":"https://example.com:8080/image"`,
+		`"img_id":1,"img_url":"https://example.com/image"`, `"img_id":0`,
+		`"images":["https://media.example/a","https://media.example/b"]`,
+		`"prompt":"X","last_frame_img":9`, `"prompt":"X","images":[]`,
+		`"prompt":"X","references":[{"type":"video","role":"reference_image","url":"https://media.example/v"}]`,
+		`"prompt":"X","video_references":[{"source_video_id":10}]`,
+		`"prompt":"X","image_references":[{"img_id":123,"ref_name":"hero"}],"video_references":[{"video_media_id":2,"ref_name":"hero"}]`,
+		`"prompt":"X","video_references":[` + strings.Repeat(`{"video_media_id":2},`, 5) + `{"video_media_id":1}]`,
+		`"prompt":"X","image_references":[` + strings.Repeat(`{"img_id":2},`, 30) + `{"img_id":1}]`,
+		`"audio_references":[{"audio_media_id":2}],"aspect_ratio":"auto"`,
+	} {
+		res := h.post(t, "/v1/videos", `{"model":"pixverse-v7",`+fields+`}`)
+		assert.Equal(t, http.StatusBadRequest, res.status, fields)
+		assert.Zero(t, res.quota, fields)
+	}
+	for _, request := range []string{
+		`{"model":"pixverse-v7-t2v","prompt":"X","img_id":1}`,
+		`{"model":"pixverse-v7-i2v","prompt":"X"}`,
+		`{"model":"pixverse-v7-fusion","prompt":"X"}`,
+		`{"model":"pixverse-v7-transition","prompt":"X","first_frame_img":1,"last_frame_img":2}`,
+	} {
+		res := h.post(t, "/v1/videos", request)
+		assert.Equal(t, http.StatusBadRequest, res.status, request)
+		assert.Zero(t, res.quota)
+	}
+	formType, form := multipartRequest(t, map[string]string{"model": "pixverse-v7", "prompt": "X", "metadata": `{"duration":3601}`})
+	res := h.send(t, "/v1/videos", formType, form)
+	assert.Equal(t, http.StatusBadRequest, res.status)
+	assert.Zero(t, res.quota)
+	// Never drop an unsupported file upload and charge for a text-only job.
+	formType, form = multipartRequest(t, map[string]string{"model": "pixverse-v7", "prompt": "X"}, formFile{field: "input_reference", filename: "frame.png", contentType: "image/png", content: []byte("image")})
+	res = h.send(t, "/v1/videos", formType, form)
+	assert.Equal(t, http.StatusBadRequest, res.status)
+	assert.Zero(t, res.quota)
+	assert.Empty(t, h.upstream.captured())
+}
+
+func TestPixVerseV7SubmissionErrors(t *testing.T) {
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypePixverse, "test-key")
+	ch.Models = "pixverse-v7"
+	h.install(t, ch)
+	for _, tc := range []struct {
+		reply  string
+		status int
+	}{
+		{`{"ErrCode":40001,"ErrMsg":"Invalid prompt","Resp":{"video_id":123}}`, http.StatusBadRequest},
+		{`{"ErrCode":0,"Resp":{"video_id":0}}`, http.StatusBadGateway},
+	} {
+		h.upstream.reset()
+		h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+			_, _ = io.WriteString(w, tc.reply)
+		}
+		res := h.post(t, "/v1/videos", `{"model":"pixverse-v7","prompt":"X"}`)
+		assert.Equal(t, tc.status, res.status, res.body)
+		assert.Zero(t, res.quota)
+		assert.Len(t, h.upstream.captured(), 1)
+	}
+}
+
+func TestPixVerseV7PendingUsage(t *testing.T) {
+	h := newRelayHarness(t)
+	ch := h.newChannel(constant.ChannelTypePixverse, "test-key")
+	ch.Models = "pixverse-v7"
+	h.install(t, ch)
+	factory, limit := service.GetTaskAdaptorFunc, constant.TaskQueryLimit
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
+	constant.TaskQueryLimit = 10
+	t.Cleanup(func() { service.GetTaskAdaptorFunc, constant.TaskQueryLimit = factory, limit })
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, req capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		switch attempt {
+		case 1:
+			assert.JSONEq(t, `{"model":"v7","prompt":"Fly","duration":4,"quality":"720p","aspect_ratio":"16:9","video_references":[{"video_url":"https://media.example/v","ref_name":"motion"}]}`, req.Body)
+			_, _ = io.WriteString(w, `{"ErrCode":0,"Resp":{"video_id":345}}`)
+		case 2:
+			_, _ = io.WriteString(w, `{"ErrCode":0,"Resp":{"status":1,"url":"https://media.example/out","output_video_duration":4}}`)
+		case 3:
+			_, _ = io.WriteString(w, `{"ErrCode":0,"Resp":{"status":1,"url":"https://media.example/out","input_video_duration":3000000000,"output_video_duration":4}}`)
+		default:
+			_, _ = io.WriteString(w, `{"ErrCode":0,"Resp":{"status":1,"url":"https://media.example/out","input_video_duration":10,"output_video_duration":4}}`)
+		}
+	}
+	var token model.Token
+	require.NoError(t, model.DB.First(&token, h.tokenID).Error)
+	before := token.RemainQuota
+	submitted := h.post(t, "/v1/videos", `{"model":"pixverse-v7","prompt":"Fly","duration":4,"references":[{"role":"reference_video","url":"https://media.example/v","id":"motion"}]}`)
+	require.Equal(t, http.StatusOK, submitted.status, submitted.body)
+	require.Equal(t, 1_208_889, submitted.quota)
+	var job kitdto.OpenAIVideo
+	require.NoError(t, common.UnmarshalJsonStr(submitted.body, &job))
+	for _, charge := range []int{1_208_889, 1_208_889, 497_778, 497_778} {
+		service.RunTaskPollingOnce(t.Context(), nil)
+		task, ok, err := model.GetByTaskId(h.userID, job.ID)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), task.Status)
+		assert.Equal(t, charge == submitted.quota, task.PrivateData.BillingPending)
+		require.NoError(t, model.DB.First(&token, h.tokenID).Error)
+		assert.Equal(t, charge, before-token.RemainQuota)
+	}
+	assert.Len(t, h.upstream.captured(), 4)
 }

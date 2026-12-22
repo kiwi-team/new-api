@@ -15,6 +15,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -68,9 +69,9 @@ func seedExportLogs(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, now int64) {
 	extra := model.LogJSON(`{"mt_session_id":"mt-1","trace_id":"trace-1","traj_id":"traj-1"}`)
 	header := model.LogJSON(`{"X-Request-ID":"private-header"}`)
 	logs := []model.Log{
-		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, RequestId: "a-1", Other: `{"admin_info":{"use_channel":["9"]}}`, Request: "private-request", Response: "private-response", Usage: "private-usage", Extra: &extra, Header: &header, SessionId: "session-1"},
+		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, RequestId: "a-1", MessageId: "chat-client", UpstreamMessageId: "msg-provider", UpstreamRequestId: "req-provider", Other: `{"admin_info":{"use_channel":["9"]}}`, Request: "private-request", Response: "private-response", Usage: "private-usage", Extra: &extra, Header: &header, SessionId: "session-1"},
 		{UserId: 2, Username: "bob", CreatedAt: now - 1800, Type: model.LogTypeConsume, ModelName: "gpt-b", ChannelId: 9, Quota: 20, RequestId: "b-1"},
-		{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeError, ModelName: "gpt-a", RequestId: "a-2"},
+		{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeError, ModelName: "gpt-a", RequestId: "a-2", RequestBodySize: new(int64)},
 		{UserId: 1, Username: "alice", CreatedAt: now - 400*24*3600, Type: model.LogTypeConsume, ModelName: "gpt-a", RequestId: "a-old"},
 	}
 	for i := range logs {
@@ -177,6 +178,9 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 						var preserved model.Log
 						require.NoError(t, db.Where("request_id = ?", "release-log").First(&preserved).Error)
 						assert.Equal(t, "preserved", preserved.Content)
+						assert.Empty(t, preserved.MessageId)
+						assert.Empty(t, preserved.UpstreamMessageId)
+						assert.Nil(t, preserved.RequestBodySize)
 						assert.Equal(t, 123, preserved.Quota)
 						if tc.kind != "clickhouse" {
 							assert.True(t, db.Migrator().HasIndex(&model.Log{}, "idx_created_at_id"))
@@ -185,6 +189,29 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 					}
 					query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-2*24*3600, now+3600)
 
+					if tc.kind != "clickhouse" {
+						for _, index := range []string{"idx_logs_message_id", "idx_logs_upstream_message_id"} {
+							assert.True(t, db.Migrator().HasIndex(&model.Log{}, index), index)
+						}
+					}
+					for _, filter := range []string{"message_id=chat-client", "upstream_message_id=msg-provider", "upstream_request_id=req-provider"} {
+						filtered := callLogHandler(t, ExportUserLogs, 1, common.RoleRootUser, query+"&"+filter)
+						require.Equal(t, []any{"a-1"}, exportedRequestIds(filtered))
+						assert.Equal(t, "chat-client", filtered[0]["message_id"])
+						assert.Equal(t, "msg-provider", filtered[0]["upstream_message_id"])
+						assert.Equal(t, "req-provider", filtered[0]["upstream_request_id"])
+					}
+					for _, filter := range []string{"message_id=CHAT-CLIENT", "upstream_message_id=msg-%25"} {
+						filtered := callLogHandler(t, ExportUserLogs, 1, common.RoleRootUser, query+"&"+filter)
+						assert.Empty(t, exportedRequestIds(filtered))
+					}
+					for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+						filtered := callLogHandler(t, ExportUserLogs, 1, role, query+"&message_id=chat-client&upstream_request_id=unknown&upstream_message_id=unknown")
+						require.Equal(t, []any{"a-1"}, exportedRequestIds(filtered))
+						assert.Equal(t, "chat-client", filtered[0]["message_id"])
+						assert.NotContains(t, filtered[0], "upstream_message_id")
+						assert.NotContains(t, filtered[0], "upstream_request_id")
+					}
 					listed := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query)[0]
 					require.Equal(t, true, listed["success"])
 					assert.EqualValues(t, 2, listed["data"].(map[string]any)["total"])
@@ -195,6 +222,8 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 					own := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query)
 					require.Len(t, own, 3)
 					assert.Equal(t, []any{"a-2", "a-1"}, exportedRequestIds(own))
+					assert.Equal(t, float64(0), own[0]["request_body_size"])
+					assert.Nil(t, own[1]["request_body_size"])
 					assert.Equal(t, map[string]any{"success": true, "message": "", "data": map[string]any{"count": float64(2)}}, own[2])
 					if tc.kind == "clickhouse" {
 						assert.Equal(t, float64(1), own[0]["id"])
@@ -282,7 +311,7 @@ func TestRequestLogIPDatabaseMatrix(t *testing.T) {
 			mainDB, _ := newAuditTestDatabase(t, dialect.name, dsn)
 			logDB, _ := newAuditTestDatabase(t, dialect.name, dsn)
 			useLogExportDatabases(t, mainDB, logDB, dialect.typ, dialect.typ)
-			require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.Channel{}, &model.SystemTaskLock{}))
+			require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.Channel{}, &model.Token{}, &model.SystemTaskLock{}))
 			require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.ErrorLog{}))
 			versionQuery := "SELECT VERSION()"
 			if dialect.name == "sqlite" {
@@ -291,12 +320,14 @@ func TestRequestLogIPDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, logDB.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("database version: %s", version)
-			previousConsume, previousExport, previousSaveError := common.LogConsumeEnabled, common.DataExportEnabled, common.SaveErrorLog
+			previousConsume, previousExport := common.LogConsumeEnabled, common.DataExportEnabled
 			previousUserExport := operation_setting.GetLogSetting().UserExportEnabled
-			common.LogConsumeEnabled, common.DataExportEnabled, common.SaveErrorLog = true, false, true
+			common.LogConsumeEnabled, common.DataExportEnabled = true, false
+			testutil.SetLogOption(t, common.SaveErrorLog, true)
 			operation_setting.GetLogSetting().UserExportEnabled = true
+			testutil.SetLogOption(t, common.SaveRequestResponse, true)
 			t.Cleanup(func() {
-				common.LogConsumeEnabled, common.DataExportEnabled, common.SaveErrorLog = previousConsume, previousExport, previousSaveError
+				common.LogConsumeEnabled, common.DataExportEnabled = previousConsume, previousExport
 				operation_setting.GetLogSetting().UserExportEnabled = previousUserExport
 			})
 			require.NoError(t, mainDB.Create(&model.User{Id: 1, Username: "ip-owner", Setting: `{"record_ip_log":false}`}).Error)
@@ -321,13 +352,18 @@ func TestRequestLogIPDatabaseMatrix(t *testing.T) {
 					ctx.Set("username", "ip-owner")
 					ctx.Set(common.RequestIdKey, requestID)
 					other := model.NewLogOther()
+					ctx.Set(common.UpstreamRequestIdKey, "provider-req")
+					common.CaptureUpstreamMessageID(ctx, []byte(`{"id":"provider-msg"}`))
+					common.CaptureClientMessageID(ctx, []byte(`{"id":"client-msg"}`))
+					other.SetPublic("upstream_request_id", "legacy-provider-req")
+					other.SetAdmin("timing", map[string]any{"attempts": []any{map[string]any{"upstream_request_id": "retry-provider-req", "attempt_id": "attempt-1"}}})
 					other.SetPublic("request_path", "/v1/chat/completions")
 					other.SetPublic("ip", source.ip)
 					other.SetAdmin("caller_ip", source.ip)
 					other.SetAdmin("server_ip", "192.0.2.20")
 					other.SetRoot("client_ip", source.ip)
-					model.RecordConsumeLog(ctx, 1, model.RecordConsumeLogParams{TokenId: 11, ModelName: "ip-model", Other: other})
-					model.RecordErrorLog(ctx, 1, 0, "ip-model", "", "upstream failure", 11, 1, false, "default", "", other)
+					model.RecordConsumeLog(ctx, 1, model.RecordConsumeLogParams{TokenId: 11, ModelName: "ip-model", Other: other, Response: `{"id":"provider-msg"}`})
+					model.RecordErrorLog(ctx, 1, 0, "ip-model", "", "upstream failure", 11, 1, false, "default", common.GetResponseIDs(ctx), other)
 					service.RecordRequestError(ctx, types.NewOpenAIError(fmt.Errorf("upstream failure"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway))
 					var stored []model.Log
 					require.NoError(t, logDB.Where("request_id = ?", requestID).Find(&stored).Error)
@@ -359,7 +395,11 @@ func TestRequestLogIPDatabaseMatrix(t *testing.T) {
 								continue
 							}
 							t.Run(fmt.Sprintf("%s role=%d", endpoint.name, role), func(t *testing.T) {
-								lines := callLogHandler(t, endpoint.handler, 1, role, "request_id="+requestID)
+								query := "request_id=" + requestID
+								if role < common.RoleRootUser {
+									query += "&upstream_message_id=unknown&upstream_request_id=unknown"
+								}
+								lines := callLogHandler(t, endpoint.handler, 1, role, query)
 								var logs []any
 								if endpoint.stream {
 									require.Equal(t, true, lines[len(lines)-1]["success"])
@@ -373,12 +413,21 @@ func TestRequestLogIPDatabaseMatrix(t *testing.T) {
 								require.Len(t, logs, 2)
 								for _, item := range logs {
 									log := item.(map[string]any)
+									assert.Equal(t, "client-msg", log["message_id"])
+									assert.Equal(t, requestID, log["request_id"])
 									if role == common.RoleRootUser {
+										assert.Equal(t, "provider-msg", log["upstream_message_id"])
+										assert.Equal(t, "provider-req", log["upstream_request_id"])
 										assert.Equal(t, source.ip, log["ip"])
 									} else {
+										serialized := common.MapToJsonStr(log)
+										assert.NotContains(t, serialized, "upstream_message_id")
+										assert.NotContains(t, serialized, "upstream_request_id")
+										assert.NotContains(t, serialized, "provider-req")
+										assert.NotContains(t, serialized, "provider-msg")
 										assert.Empty(t, log["ip"])
-										assert.NotContains(t, common.MapToJsonStr(log), source.ip)
-										assert.NotContains(t, common.MapToJsonStr(log), "192.0.2.20")
+										assert.NotContains(t, serialized, source.ip)
+										assert.NotContains(t, serialized, "192.0.2.20")
 									}
 								}
 							})
@@ -389,6 +438,10 @@ func TestRequestLogIPDatabaseMatrix(t *testing.T) {
 					tokenContext.Set("token_id", 11)
 					GetLogByKey(tokenContext)
 					assert.NotContains(t, tokenRecorder.Body.String(), source.ip)
+					assert.Contains(t, tokenRecorder.Body.String(), "client-msg")
+					assert.NotContains(t, tokenRecorder.Body.String(), "upstream_request_id")
+					assert.NotContains(t, tokenRecorder.Body.String(), "upstream_message_id")
+					assert.NotContains(t, tokenRecorder.Body.String(), "provider-msg")
 					for _, endpoint := range []struct {
 						name    string
 						handler gin.HandlerFunc
@@ -469,9 +522,9 @@ func TestLogIdentityLookupDatabaseMatrix(t *testing.T) {
 						require.NoError(t, logDB.Raw(versionSQL).Scan(&version).Error)
 						t.Logf("database: %s %s", dialect.name, version)
 						require.NoError(t, mainDB.Create(&[]model.User{{Id: 1, Username: "owner", AffCode: "owner"}, {Id: 2, Username: "other", AffCode: "other"}}).Error)
-						previousSave, previousOptions := common.SaveErrorLog, common.OptionMap
-						common.SaveErrorLog, common.OptionMap = true, map[string]string{}
-						t.Cleanup(func() { common.SaveErrorLog, common.OptionMap = previousSave, previousOptions })
+						previousOptions := common.OptionMap
+						common.OptionMap = map[string]string{"SAVE_ERROR_LOG": "true"}
+						t.Cleanup(func() { common.OptionMap = previousOptions })
 						ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 						ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages?api_key=must-not-be-logged", nil)
 						ctx.Request.RemoteAddr = "[2001:db8::42]:45678"
@@ -690,7 +743,7 @@ func TestAcquireLogExportLock(t *testing.T) {
 	}
 }
 
-// Schema fixture from v1.0.0-rc.45, retained to verify real upgrades.
+// The v1.0.0-rc.45 logs schema is unchanged in v1.0.0-rc.52.
 type releasedLogRC45 struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`

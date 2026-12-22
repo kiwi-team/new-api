@@ -1,5 +1,7 @@
 package volcengine
 
+import "github.com/QuantumNous/new-api/constant"
+
 var ModelList = []string{
 	"seed-tts-2.0", "seed-icl-2.0",
 	"Doubao-pro-128k",
@@ -19,6 +21,7 @@ var ModelList = []string{
 	"doubao-seed-asr-2.0",
 	"doubao-seed-asr-2.0-streaming",
 	"seeduplex-1.2.6.1",
+	constant.SeedWorldModel,
 }
 
 var ChannelName = "volcengine"

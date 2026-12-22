@@ -57,23 +57,10 @@ func haloRefusal(code string) string {
 	}
 }
 
-func (r *reactorWorld) runHalo(setup context.Context, world *dto.WorldCreate) {
+func (r *reactorWorld) runHalo(setup context.Context, world *dto.WorldCreate, refs []*reactorwire.FileRef) {
 	var setupCommands []haloCommand
 	var items []any
-	images := append([]dto.WorldImage{*world.ReferenceImage}, world.CharacterImages...)
-	for i := range images {
-		ref, detail := r.coordinator.upload(setup, &images[i])
-		if detail != "" {
-			select {
-			case <-r.stop:
-				// No setup command has been sent yet. The owner releases the GPU.
-				r.emit(worldProviderEvent{Type: "ended", Reason: "reset"})
-			default:
-				r.emit(worldProviderEvent{Type: "rejected", ErrorCode: "image_upload_failed", ErrorDetail: detail})
-			}
-			return
-		}
-		_ = r.notify(&reactorwire.Control{FileUploaded: ref})
+	for i, ref := range refs {
 		if i == 0 {
 			setupCommands = append(setupCommands, haloCommand{name: "set_first_frame", uploads: map[string]*reactorwire.FileRef{"image": ref}})
 		} else {

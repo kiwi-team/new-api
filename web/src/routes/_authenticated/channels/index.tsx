@@ -30,6 +30,7 @@ const channelsSearchSchema = z.object({
   status: z.array(z.string()).optional().catch([]),
   type: z.array(z.string()).optional().catch([]),
   group: z.array(z.string()).optional().catch([]),
+  owner_user_id: z.coerce.string().optional().catch(''),
   model: z.string().optional().catch(''),
 })
 
@@ -37,7 +38,10 @@ export const Route = createFileRoute('/_authenticated/channels/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    if (!auth.user || auth.user.role < ROLE.ADMIN) {
+    if (
+      !auth.user ||
+      (auth.user.role < ROLE.ADMIN && auth.user.role !== ROLE.CHANNEL_PROVIDER)
+    ) {
       throw redirect({
         to: '/403',
       })

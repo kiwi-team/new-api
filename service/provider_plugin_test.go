@@ -672,7 +672,7 @@ export function revoke() { throw new Error("vendor said no"); }`, jsplugin.Optio
 	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key)) })
 
 	assert.NotPanics(t, func() {
-		RevokePluginCredentials(plugin.Meta.Key, "https://api.example", "", 1, nil, []string{expiringLine(t, plugin.Meta.Key, "a", "a", 0)})
+		RevokePluginCredentials(plugin.Meta.Key, "https://api.example", dto.ChannelSettings{}, 1, nil, []string{expiringLine(t, plugin.Meta.Key, "a", "a", 0)})
 	})
 }
 

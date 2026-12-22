@@ -48,6 +48,7 @@ import {
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { hasPermission } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
@@ -117,6 +118,9 @@ export function ChannelsTable() {
 
   const idSort = sorting[0]?.id === 'id'
 
+  const user = useAuthStore((state) => state.auth.user)
+  const supplier = user?.role === ROLE.CHANNEL_PROVIDER
+
   // URL state management
   const {
     globalFilter,
@@ -153,6 +157,7 @@ export function ChannelsTable() {
       },
       { columnId: 'type', searchKey: 'type', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
+      { columnId: 'owner_user_id', searchKey: 'owner_user_id', type: 'string' },
       { columnId: 'model', searchKey: 'model', type: 'string' },
     ],
   })
@@ -180,8 +185,9 @@ export function ChannelsTable() {
     () => (columnFilters.find((f) => f.id === 'type')?.value as string[]) || [],
     [columnFilters]
   )
-  const groupFilter =
-    (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
+  const groupFilter = supplier
+    ? []
+    : (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -194,6 +200,14 @@ export function ChannelsTable() {
     columnId: 'model',
     onColumnFiltersChange,
   })
+
+  const owner = useDebouncedColumnFilter({
+    columnFilters,
+    columnId: 'owner_user_id',
+    onColumnFiltersChange,
+  })
+  const ownerFilter = owner.value ? Number(owner.value) : undefined
+  const ownerID = supplier ? user.id : ownerFilter
 
   // Determine whether to use search or regular list API
   const shouldSearch = Boolean(globalFilter?.trim() || modelFilter.trim())
@@ -223,6 +237,7 @@ export function ChannelsTable() {
   // Fetch groups for filter
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
+    enabled: !supplier,
     queryFn: async () => requireServerSuccess(await getGroups()),
   })
 
@@ -256,6 +271,7 @@ export function ChannelsTable() {
       tag_mode: enableTagMode,
       id_sort: idSort,
       ...sortParams,
+      owner_user_id: ownerID,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
     }),
@@ -280,6 +296,7 @@ export function ChannelsTable() {
             tag_mode: enableTagMode,
             id_sort: idSort,
             ...sortParams,
+            owner_user_id: ownerID,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
           })
@@ -302,13 +319,14 @@ export function ChannelsTable() {
             tag_mode: enableTagMode,
             id_sort: idSort,
             ...sortParams,
+            owner_user_id: ownerID,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
           })
         )
       }
     },
-    placeholderData: (previousData) => previousData,
+    placeholderData: (previousData) => (supplier ? undefined : previousData),
   })
 
   // Apply tag aggregation if tag mode is enabled
@@ -329,12 +347,12 @@ export function ChannelsTable() {
     storageKey: CHANNELS_VIEW_MODE_STORAGE_KEY,
     defaultMode: 'card',
   })
-  const user = useAuthStore((state) => state.auth.user)
   const sortField = (sorting[0]?.id ??
     (idSort ? 'id' : 'priority')) as ChannelSortBy
   const sortDesc = sorting[0]?.desc ?? true
   const [reorderEnabled, setReorderEnabled] = useState(false)
   const canReorder =
+    !supplier &&
     sortField === 'priority' &&
     !enableTagMode &&
     hasPermission(user, 'channel', 'write')
@@ -382,7 +400,26 @@ export function ChannelsTable() {
   )
 
   // Reuse the same handle cell in the table and channel cards.
-  const baseColumns = useChannelsColumns({ enableSelection: batchMode })
+  const allColumns = useChannelsColumns({ enableSelection: batchMode })
+  const baseColumns = useMemo(
+    () =>
+      supplier
+        ? allColumns.filter(
+            (col) =>
+              !(
+                'accessorKey' in col &&
+                [
+                  'group',
+                  'tag',
+                  'priority',
+                  'weight',
+                  'owner_user_id',
+                ].includes(String(col.accessorKey))
+              )
+          )
+        : allColumns,
+    [allColumns, supplier]
+  )
   const columns = useMemo<ColumnDef<Channel>[]>(
     () =>
       reorderActive
@@ -557,16 +594,29 @@ export function ChannelsTable() {
             searchDebounceMs: 500,
             onReset: () => {
               resetModelFilterInput()
+              owner.resetInput()
             },
             additionalSearch: (
-              <Input
-                placeholder={t('Filter by model...')}
-                value={modelFilterInput}
-                onChange={onModelFilterInputChange}
-                onCompositionStart={onModelFilterCompositionStart}
-                onCompositionEnd={onModelFilterCompositionEnd}
-                className='w-full sm:w-[150px] lg:w-[180px]'
-              />
+              <>
+                <Input
+                  placeholder={t('Filter by model...')}
+                  value={modelFilterInput}
+                  onChange={onModelFilterInputChange}
+                  onCompositionStart={onModelFilterCompositionStart}
+                  onCompositionEnd={onModelFilterCompositionEnd}
+                  className='w-full sm:w-[150px] lg:w-[180px]'
+                />
+                {!supplier && (
+                  <Input
+                    type='number'
+                    min={0}
+                    placeholder={t('Provider ID')}
+                    value={owner.inputValue}
+                    onChange={owner.onChange}
+                    className='w-full sm:w-[125px]'
+                  />
+                )}
+              </>
             ),
             filters: [
               {
@@ -581,13 +631,17 @@ export function ChannelsTable() {
                 options: typeFilterOptions,
                 singleSelect: true,
               },
-              {
-                columnId: 'group',
-                title: t('Group'),
-                options: groupFilterOptions,
-                singleSelect: true,
-                translateOptionLabels: false,
-              },
+              ...(supplier
+                ? []
+                : [
+                    {
+                      columnId: 'group',
+                      title: t('Group'),
+                      options: groupFilterOptions,
+                      singleSelect: true,
+                      translateOptionLabels: false,
+                    },
+                  ]),
             ],
             preActions: (
               <>

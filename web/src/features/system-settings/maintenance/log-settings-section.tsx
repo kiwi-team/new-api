@@ -40,6 +40,7 @@ import {
   SettingsForm,
   SettingsFormGrid,
   SettingsSwitchContent,
+  SettingsSwitchField,
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
@@ -51,6 +52,9 @@ import { ServerLogFiles } from './server-log-files'
 
 const logSettingsSchema = z.object({
   LogConsumeEnabled: z.boolean(),
+  SAVE_ERROR_LOG: z.boolean(),
+  SAVE_REQUEST_RESPONSE: z.boolean(),
+  SAVE_REQUEST_HEADERS: z.boolean(),
   UserLogQueryLimitDays: z.number().int().min(1).max(3650),
   log_setting: z.object({
     user_export_enabled: z.boolean(),
@@ -67,6 +71,9 @@ type LogSettingsSectionProps = {
   defaultValues: {
     UserLogQueryLimitDays: number
     LogConsumeEnabled: boolean
+    SAVE_ERROR_LOG: boolean
+    SAVE_REQUEST_RESPONSE: boolean
+    SAVE_REQUEST_HEADERS: boolean
     'log_setting.user_export_enabled': boolean
     'log_setting.max_range_days': number
     'system_task_setting.retention_days': number
@@ -83,6 +90,9 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
     () => ({
       UserLogQueryLimitDays: props.defaultValues.UserLogQueryLimitDays,
       LogConsumeEnabled: props.defaultValues.LogConsumeEnabled,
+      SAVE_ERROR_LOG: props.defaultValues.SAVE_ERROR_LOG,
+      SAVE_REQUEST_RESPONSE: props.defaultValues.SAVE_REQUEST_RESPONSE,
+      SAVE_REQUEST_HEADERS: props.defaultValues.SAVE_REQUEST_HEADERS,
       log_setting: {
         user_export_enabled:
           props.defaultValues['log_setting.user_export_enabled'],
@@ -107,6 +117,9 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
   const onSubmit = async (values: LogSettingsFormValues) => {
     const changes = [
       ['LogConsumeEnabled', values.LogConsumeEnabled],
+      ['SAVE_ERROR_LOG', values.SAVE_ERROR_LOG],
+      ['SAVE_REQUEST_RESPONSE', values.SAVE_REQUEST_RESPONSE],
+      ['SAVE_REQUEST_HEADERS', values.SAVE_REQUEST_HEADERS],
       ['UserLogQueryLimitDays', values.UserLogQueryLimitDays],
       [
         'log_setting.user_export_enabled',
@@ -141,29 +154,53 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
             <h4 id={recordingTitleId} className='font-medium'>
               {t('Log recording')}
             </h4>
-            <FormField
-              control={form.control}
-              name='LogConsumeEnabled'
-              render={({ field }) => (
-                <SettingsSwitchItem>
-                  <SettingsSwitchContent>
-                    <FormLabel>{t('Record quota usage')}</FormLabel>
-                    <FormDescription>
-                      {t(
-                        'Track per-request consumption to power usage analytics. Keeping this on increases database writes.'
-                      )}
-                    </FormDescription>
-                  </SettingsSwitchContent>
-                  <FormControl>
-                    <Switch
-                      checked={field.value}
-                      onCheckedChange={field.onChange}
-                    />
-                  </FormControl>
-                  <FormMessage />
-                </SettingsSwitchItem>
-              )}
-            />
+            {(
+              [
+                {
+                  name: 'LogConsumeEnabled',
+                  label: t('Record quota usage'),
+                  description: t(
+                    'Track per-request consumption to power usage analytics. Keeping this on increases database writes.'
+                  ),
+                },
+                {
+                  name: 'SAVE_ERROR_LOG',
+                  label: t('Save error logs'),
+                  description: t(
+                    'Record failed attempts separately. The final failure may include the request body.'
+                  ),
+                },
+                {
+                  name: 'SAVE_REQUEST_RESPONSE',
+                  label: t('Save request and response bodies'),
+                  description: t(
+                    'Include prompts, files and model output in usage logs. These may contain sensitive data.'
+                  ),
+                },
+                {
+                  name: 'SAVE_REQUEST_HEADERS',
+                  label: t('Save request headers'),
+                  description: t(
+                    'Include client request headers in usage and error logs.'
+                  ),
+                },
+              ] as const
+            ).map((option) => (
+              <FormField
+                key={option.name}
+                control={form.control}
+                name={option.name}
+                render={({ field }) => (
+                  <SettingsSwitchField
+                    controlId={`${recordingTitleId}-${option.name}`}
+                    label={option.label}
+                    description={option.description}
+                    checked={field.value}
+                    onCheckedChange={field.onChange}
+                  />
+                )}
+              />
+            ))}
           </div>
 
           <SettingsControlGroup>

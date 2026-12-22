@@ -72,6 +72,11 @@ async function renderPage() {
   const router = createRouter({
     routeTree: rootRoute.addChildren([
       authenticatedRoute.addChildren([errorLogsRoute]),
+      createRoute({
+        getParentRoute: () => rootRoute,
+        path: '/403',
+        component: () => <p>Forbidden</p>,
+      }),
     ]),
     history: createMemoryHistory({ initialEntries: ['/error-logs?page=1'] }),
   })
@@ -149,6 +154,35 @@ describe('error log filter controls', () => {
     vi.useRealTimers()
     api.defaults.adapter = originalAdapter
     useAuthStore.getState().auth.reset()
+  })
+
+  test('admin is redirected before the error log filters can be accessed', async () => {
+    useAuthStore.getState().auth.setUser({ id: 2, username: 'admin', role: 10 })
+    await renderPage()
+    expect(await screen.findByText('Forbidden')).toBeVisible()
+    expect(screen.queryByLabelText('Upstream Message ID')).toBeNull()
+    expect(screen.queryByLabelText('Upstream Request ID')).toBeNull()
+  })
+
+  test('root can filter errors by both upstream IDs', async () => {
+    await renderPage()
+    const query = screen.getByRole('button', { name: 'Query' })
+    await waitFor(() => expect(query).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('Upstream Request ID'), {
+      target: { value: ' req-provider ' },
+    })
+    fireEvent.change(screen.getByLabelText('Upstream Message ID'), {
+      target: { value: ' msg-provider ' },
+    })
+    fireEvent.click(query)
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          upstream_request_id: 'req-provider',
+          upstream_message_id: 'msg-provider',
+        })
+      )
+    )
   })
 
   test('channel, key, and client UID filters expose searchable options', async () => {

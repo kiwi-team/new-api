@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -58,7 +57,7 @@ func TypeSafeHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIEr
 	}
 	logger.LogDebug(c, "System One request body: %s", jsonData)
 
-	saveRequestResponse := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveRequestResponse := common.SaveRequestResponse.Enabled()
 	requestStr := ""
 	if saveRequestResponse {
 		requestStr = string(jsonData)

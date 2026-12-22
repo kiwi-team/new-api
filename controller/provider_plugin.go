@@ -28,7 +28,7 @@ type pluginLoginCallbackRequest struct {
 	Params map[string]string `json:"params"`
 }
 
-// pluginLoginIdentity is the administrator session a login flow belongs to:
+// pluginLoginIdentity is the dashboard session a login flow belongs to:
 // a browser session, or a scoped access token with its own session.
 func pluginLoginIdentity(c *gin.Context) (service.PluginLoginIdentity, bool) {
 	identity, ok := middleware.GetStepUpIdentity(c)
@@ -36,7 +36,10 @@ func pluginLoginIdentity(c *gin.Context) (service.PluginLoginIdentity, bool) {
 		writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
 		return service.PluginLoginIdentity{}, false
 	}
-	return service.PluginLoginIdentity{UserID: identity.UserID, SessionID: identity.SessionID}, true
+	return service.PluginLoginIdentity{
+		UserID: identity.UserID, SessionID: identity.SessionID,
+		OwnChannelsOnly: c.GetInt("role") == common.RoleChannelProvider,
+	}, true
 }
 
 func pluginLoginChannelID(c *gin.Context) (int, bool) {

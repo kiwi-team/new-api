@@ -336,6 +336,7 @@ func TestProtectedFetchRoundTripperReusesTransportPerProxy(t *testing.T) {
 
 func TestReactorUploadFakeDNS(t *testing.T) {
 	const bucket = "reactor-uploads-qdph.s3.us-west-2.amazonaws.com"
+	const files = "reactor-files-uswe2-prod.s3-accelerate.amazonaws.com"
 	fake4, fake6 := "198.18.0.46", "2001:2::2e"
 	for _, tc := range []struct {
 		name, env, host, port     string
@@ -343,6 +344,9 @@ func TestReactorUploadFakeDNS(t *testing.T) {
 		generalFetch, insecureTLS bool
 		wantDial                  []string
 	}{
+		{name: "local preupload", env: "dev", host: files, answers: []string{fake4, fake6}, wantDial: []string{fake4, fake6}},
+		{name: "production preupload", env: "production", host: files, answers: []string{fake4}},
+		{name: "local preupload lookalike", env: "dev", host: files + ".example.com", answers: []string{fake4}},
 		{name: "local S3 dual stack", env: "dev", host: bucket, answers: []string{fake4, fake6}, wantDial: []string{fake4, fake6}},
 		{name: "local Halo S3 us-east-2", env: "dev", host: "reactor-uploads-fpcx.s3.us-east-2.amazonaws.com", answers: []string{fake4, fake6}, wantDial: []string{fake4, fake6}},
 		{name: "local GCS IPv6", env: "dev", host: "storage.googleapis.com", answers: []string{fake6}, wantDial: []string{fake6}},

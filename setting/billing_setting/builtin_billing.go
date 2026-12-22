@@ -13,9 +13,19 @@ const deepSeekPeak = `weekday("Asia/Shanghai") >= 1 && weekday("Asia/Shanghai") 
 
 const deepSeekFlashExpr = deepSeekPeak + ` ? tier("peak", p * 0.3 + cr * 0.006 + c * 1.2) : tier("off_peak", p * 0.15 + cr * 0.003 + c * 0.6)`
 
+// https://docs.platform.pixverse.ai/pixverse-api-pricing-2394995m0
+// V7 charges 8/16/32/60 credits per second at 225 credits per USD.
+// Only reference videos contribute input seconds. Audio is included.
+const pixVerseV7Expr = `u("resolution") == "480p" ? tier("480p", u("input_seconds") * 0.035555555555555556 + u("output_seconds") * 0.035555555555555556) : u("resolution") == "720p" ? tier("720p", u("input_seconds") * 0.07111111111111111 + u("output_seconds") * 0.07111111111111111) : u("resolution") == "1080p" ? tier("1080p", u("input_seconds") * 0.14222222222222222 + u("output_seconds") * 0.14222222222222222) : tier("2k", u("input_seconds") * 0.26666666666666666 + u("output_seconds") * 0.26666666666666666)`
+
 // Built-in token prices use actual USD per million tokens. Keep new model
 // defaults here instead of splitting them across the legacy ratio tables.
 var builtinBillingExpr = map[string]string{
+	"pixverse-v7":        pixVerseV7Expr,
+	"pixverse-v7-t2v":    pixVerseV7Expr,
+	"pixverse-v7-i2v":    pixVerseV7Expr,
+	"pixverse-v7-fusion": pixVerseV7Expr,
+
 	"happywan":       `u("resolution") == "480P" ? tier("480P", u("seconds") * 0.04411764705882353) : u("resolution") == "720P" ? tier("720P", u("seconds") * 0.08823529411764706) : tier("1080P", u("seconds") * 0.17647058823529413)`,
 	"happywan-prime": `u("resolution") == "480P" ? tier("480P", u("input_seconds") * 0.03970588235294118 + u("output_seconds") * 0.0661764705882353) : u("resolution") == "720P" ? tier("720P", u("input_seconds") * 0.07941176470588236 + u("output_seconds") * 0.1323529411764706) : tier("1080P", u("input_seconds") * 0.15882352941176472 + u("output_seconds") * 0.2647058823529412)`,
 	// HeyGen Avatar 6 self-serve USD per generated second, by inference resolution.
@@ -25,6 +35,9 @@ var builtinBillingExpr = map[string]string{
 	// https://open.higgsfield.ai/models/sand/magi-2/text-to-video/api-reference
 	// All three MAGI-2 modes charge USD per requested second, including audio.
 	"magi-2": `tier("standard", u("seconds") * 0.08)`,
+	// Meta bills generated seconds, including reference images and the audio track.
+	// https://dev.meta.ai/docs/pricing-rate-limits (2026-12-21).
+	"muse-video-2.0": `tier("standard", u("seconds") * 0.08)`,
 	// https://docs.volcengine.com/docs/ark/model-pricing?lang=zh (2026-11-16).
 	// Seedream 5.5: CNY 0.05 per input image, 0.13 per output image <= 2.61M
 	// pixels, 0.23 above it (up to 4.63M). Each layer is an output image.
@@ -122,10 +135,10 @@ var builtinBillingExpr = map[string]string{
 	// USD 1 = CNY 6.7487. TokenHub reports each model's billable total as input.
 	"hy-asr-3.0-preview":    `tier("standard", p * 1.481766859)`,
 	"hy-image-v3.5-preview": `tier("standard", p * 1.481766859)`,
-	// https://platform.qianwenai.com/docs/api-reference/world-model/happyoyster-adventure-openapi-reference.md
-	// HappyOyster Adventure OpenAPI pricing, checked 2026-09-22. `price_scope`
-	// is selected explicitly on the channel (international or global).
-	"happyoyster-1.0-adventure": `u("price_scope") == "international" ? tier("international", u("world_creations") * 0.0077 + u("experience_seconds") * 0.0308) : tier("global", u("world_creations") * 0.007067 + u("experience_seconds") * 0.028267)`,
+	// https://www.alibabacloud.com/help/en/model-studio/happyoyster-1-0-adventure
+	// USD per world and per 480p second (2026-12-20). Beijing and Virginia
+	// currently cost the same. Keep earlier snapshots without a region valid.
+	"happyoyster-1.0-adventure": `u("price_scope") == "international" ? tier("international", u("world_creations") * 0.0077 + u("experience_seconds") * 0.0308) : u("region") == "cn-beijing" ? tier("cn-beijing", u("world_creations") * 0.007067 + u("experience_seconds") * 0.028267) : tier("global", u("world_creations") * 0.007067 + u("experience_seconds") * 0.028267)`,
 	// https://api-docs.deepseek.com/quick_start/pricing (2026-10-17). Off-peak
 	// is half the peak price. deepseek-v4-flash and deepseek-v4-flash-vision-exp
 	// run on V4.1 Flash and bill at the Flash price. Images bill as input
@@ -143,6 +156,21 @@ var builtinBillingExpr = map[string]string{
 // GetBuiltinTaskUsageSchema describes native task meters for the existing
 // pricing editor and expression validation. It does not select a task protocol.
 func GetBuiltinTaskUsageSchema(modelName string) map[string]jsplugin.UsageFieldSchema {
+	switch modelName {
+	case "pixverse-v7", "pixverse-v7-t2v", "pixverse-v7-i2v", "pixverse-v7-fusion":
+		return map[string]jsplugin.UsageFieldSchema{
+			"input_seconds":  {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Reference video unit price", "zh": "参考视频单价"}},
+			"output_seconds": {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Video generation unit price", "zh": "视频生成单价"}},
+			"resolution":     {Enum: []string{"480p", "720p", "1080p", "2k"}, Description: jsplugin.LocalizedText{"en": "Output video resolution", "zh": "输出视频分辨率"}},
+		}
+	}
+	// Ark publishes the units but only shows invitees their contract prices.
+	if modelName == constant.SeedWorldModel {
+		return map[string]jsplugin.UsageFieldSchema{
+			"world_creations": {Type: "number", Unit: "count", Description: jsplugin.LocalizedText{"en": "World initialization unit price", "zh": "世界初始化单价"}},
+			"total_tokens":    {Type: "number", Unit: "token", Description: jsplugin.LocalizedText{"en": "Real-time interaction unit price", "zh": "实时交互单价"}},
+		}
+	}
 	if relaycommon.IsHappyWanModel(modelName) {
 		return map[string]jsplugin.UsageFieldSchema{
 			"seconds":        {Type: "number", Unit: "second", Description: jsplugin.LocalizedText{"en": "Video generation unit price", "zh": "视频生成单价"}},

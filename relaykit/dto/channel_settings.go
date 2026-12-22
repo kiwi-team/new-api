@@ -14,6 +14,9 @@ import (
 )
 
 type ChannelSettings struct {
+	// PublicHTTPSOnly is a runtime transport constraint supplied by the host.
+	// Neither persisted settings nor incoming JSON can change it.
+	PublicHTTPSOnly        bool                            `json:"-"`
 	WorldMaxSeconds        *int                            `json:"world_max_seconds,omitempty"`
 	ModelBehaviors         map[string]ChannelModelBehavior `json:"model_behaviors,omitempty"`
 	GoogleRequestPrivacy   *GoogleRequestPrivacySettings   `json:"google_request_privacy,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,14 +18,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/happyoyster"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -258,6 +262,36 @@ func TestHappyOysterWebPDimensions(t *testing.T) {
 	assert.Equal(t, 100, height)
 }
 
+const beijingHost = "https://ws-test.cn-beijing.maas.aliyuncs.com"
+
+func TestHappyOysterBeijingChannel(t *testing.T) {
+	for _, tc := range []struct {
+		host, models string
+		valid        bool
+	}{
+		{beijingHost + "/", constant.HappyOysterAdventure, true},
+		{"", constant.HappyOysterAdventure, false},
+		{"https://cn-beijing.maas.aliyuncs.com", constant.HappyOysterAdventure, false},
+		{"http://ws-test.cn-beijing.maas.aliyuncs.com", constant.HappyOysterAdventure, false},
+		{beijingHost + happyoyster.APIPath, constant.HappyOysterAdventure, false},
+		{beijingHost + "?region=international", constant.HappyOysterAdventure, false},
+		{beijingHost + ".example.com", constant.HappyOysterAdventure, false},
+		{beijingHost, constant.HappyOysterAdventure + "," + constant.HappyOysterDirecting, true},
+		{"https://ws-test.ap-southeast-1.maas.aliyuncs.com", constant.HappyOysterDirecting, true},
+		{"https://ws-test.us-east-1.maas.aliyuncs.com", constant.HappyOysterDirecting, true},
+	} {
+		t.Run(tc.host+tc.models, func(t *testing.T) {
+			channel := model.Channel{Type: constant.ChannelTypeHappyOyster, BaseURL: &tc.host, Key: "test-only", Models: tc.models}
+			err := validateChannel(&channel, true)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
 func TestHappyOysterPriceScope(t *testing.T) {
 	for _, tc := range []struct {
 		configured string
@@ -270,17 +304,20 @@ func TestHappyOysterPriceScope(t *testing.T) {
 		{baseURL: "https://workspace.us-east-1.maas.aliyuncs.com", want: "global"},
 		{configured: " International ", baseURL: "https://proxy.example.com", want: "international"},
 		{configured: "GLOBAL", baseURL: "https://proxy.example.com", want: "global"},
+		{configured: "cn-beijing", baseURL: "https://proxy.example.com", want: "global"},
+		{configured: "cn-beijing", baseURL: "http://proxy.example.com", wantError: true},
+		{configured: "cn-beijing", baseURL: "https://workspace.us-east-1.maas.aliyuncs.com", wantError: true},
 		{baseURL: "https://proxy.example.com", wantError: true},
 		{configured: "unknown", wantError: true},
 	} {
 		t.Run(tc.configured+tc.baseURL, func(t *testing.T) {
-			got, err := happyOysterPriceScope(tc.configured, tc.baseURL)
+			got, err := resolveHappyOysterWorkspace(tc.configured, tc.baseURL)
 			if tc.wantError {
 				assert.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, got.priceScope)
 		})
 	}
 }
@@ -370,6 +407,9 @@ func TestHappyOysterTravelRoutingAcceptsOpaqueEncryptedID(t *testing.T) {
 }
 
 func TestHappyOysterLogRetainsCompleteWorldPayloads(t *testing.T) {
+	previousConsume, previousExport := common.LogConsumeEnabled, common.DataExportEnabled
+	common.LogConsumeEnabled, common.DataExportEnabled = true, false
+	t.Cleanup(func() { common.LogConsumeEnabled, common.DataExportEnabled = previousConsume, previousExport })
 	db, err := gorm.Open(sqlite.Open("file:happyoyster-log-payloads?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.User{}, &model.Channel{}))
@@ -388,12 +428,22 @@ func TestHappyOysterLogRetainsCompleteWorldPayloads(t *testing.T) {
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, happyoyster.APIPath+"/worlds", strings.NewReader(requestBody))
 
-	happyOysterLog(c, &relaycommon.RelayInfo{UserId: 7, TokenId: 11, UsingGroup: "default", ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 9}}, 123, "HappyOyster world creation", "opaque-world-id", "", happyOysterLogPayload{Request: requestBody, Response: responseBody})
+	info := &relaycommon.RelayInfo{UserId: 7, TokenId: 11, UsingGroup: "default", ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 9}}
+	for _, enabled := range []bool{true, false} {
+		testutil.SetLogOption(t, common.SaveRequestResponse, enabled)
+		happyOysterLog(c, info, 123, "HappyOyster world creation", "opaque-world-id", "", happyOysterLogPayload{Request: requestBody, Response: responseBody})
 
-	var log model.Log
-	require.NoError(t, db.Where("model_name = ?", happyOysterModel).First(&log).Error)
-	assert.Equal(t, requestBody, log.Request)
-	assert.Equal(t, responseBody, log.Response)
+		var log model.Log
+		require.NoError(t, db.Where("model_name = ?", happyOysterModel).Last(&log).Error)
+		assert.Equal(t, 123, log.Quota)
+		if enabled {
+			assert.Equal(t, requestBody, log.Request)
+			assert.Equal(t, responseBody, log.Response)
+		} else {
+			assert.Empty(t, log.Request)
+			assert.Empty(t, log.Response)
+		}
+	}
 }
 
 func TestHappyOysterListValidationUsesOfficialBusinessEnvelope(t *testing.T) {
@@ -469,10 +519,16 @@ func TestHappyOysterEnvelopeDoesNotTreatMissingCodeAsSuccess(t *testing.T) {
 	assert.False(t, response.successful())
 }
 
-func TestHappyOysterDirectingLifecycleAndInstructionBilling(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:ho-directing-lifecycle?mode=memory&cache=shared"), &gorm.Config{})
+func happyOysterLifecycleDB(t *testing.T) (*gorm.DB, model.User, model.Token) {
+	t.Helper()
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.HappyOysterWorld{}, &model.HappyOysterTravel{}, &model.HappyOysterTicket{}, &model.HappyOysterClientToken{}, &model.HappyOysterInstruction{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}, &model.SettlementConfig{}))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&model.HappyOysterWorld{}, &model.HappyOysterTravel{}, &model.HappyOysterTicket{}, &model.HappyOysterClientToken{}, &model.HappyOysterInstruction{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}, &model.SettlementConfig{}, &model.QuotaDataEventRecord{}))
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousRedis, previousBatch := common.RedisEnabled, common.BatchUpdateEnabled
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
@@ -484,10 +540,194 @@ func TestHappyOysterDirectingLifecycleAndInstructionBilling(t *testing.T) {
 		common.RedisEnabled, common.BatchUpdateEnabled = previousRedis, previousBatch
 		common.SetDatabaseTypes(previousMain, previousLog)
 	})
-	user := model.User{Username: "ho-directing", Quota: 10_000_000, Group: "default"}
+	user := model.User{Username: "ho-test", Quota: 10_000_000, Group: "default"}
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "ho-client-test", RemainQuota: 10_000_000, Status: common.TokenStatusEnabled}
 	require.NoError(t, db.Create(&token).Error)
+	return db, user, token
+}
+
+type happyOysterTransport func(*http.Request) (*http.Response, error)
+
+func (f happyOysterTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestHappyOysterBeijingWorkspaceTransport(t *testing.T) {
+	client, err := service.GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+	require.NoError(t, err)
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	calls := 0
+	client.Transport = happyOysterTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		require.Equal(t, beijingHost, "https://"+r.URL.Host)
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": {"https://ws-test.us-east-1.maas.aliyuncs.com/api/v1/tokens"}},
+			Body:       http.NoBody,
+		}, nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tokens", nil)
+	_, _, err = happyoyster.GenerateTemporaryAPIKey(req, beijingHost, "test-only", "", dto.ChannelSettings{TLSInsecureSkipVerify: true}, 60)
+	require.Error(t, err)
+	assert.Zero(t, calls)
+	status, _, err := happyoyster.GenerateTemporaryAPIKey(req, beijingHost, "test-only", "", dto.ChannelSettings{}, 60)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusTemporaryRedirect, status)
+	assert.Equal(t, 1, calls)
+}
+
+func TestHappyOysterBeijingAllowsDirectingOnPartialUpdate(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
+	for _, tc := range []struct {
+		host, modelName, field, value string
+	}{
+		{beijingHost, constant.HappyOysterAdventure, "models", constant.HappyOysterDirecting},
+		{"https://ws-test.us-east-1.maas.aliyuncs.com", constant.HappyOysterDirecting, "base_url", beijingHost},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			channel := model.Channel{Type: constant.ChannelTypeHappyOyster, BaseURL: &tc.host, Key: "test-only", Models: tc.modelName, Group: "default"}
+			require.NoError(t, channel.Insert())
+			body, err := common.Marshal(gin.H{"id": channel.Id, tc.field: tc.value})
+			require.NoError(t, err)
+			out := putUpdateChannel(t, 1, common.RoleRootUser, string(body))
+			require.Contains(t, out.Body.String(), `"success":true`)
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			assert.Equal(t, constant.HappyOysterDirecting, stored.Models)
+			assert.Equal(t, beijingHost, stored.GetBaseURL())
+		})
+	}
+}
+
+func TestHappyOysterBeijingAdventureLifecycle(t *testing.T) {
+	db, user, token := happyOysterLifecycleDB(t)
+	baseURL := beijingHost + "/"
+	channel := model.Channel{Type: constant.ChannelTypeHappyOyster, Status: common.ChannelStatusEnabled, Name: "Beijing", Key: "upstream-test", BaseURL: &baseURL, Models: constant.HappyOysterAdventure}
+	require.NoError(t, db.Create(&channel).Error)
+	client, err := service.GetHttpClientWithProxySettings("", channel.GetSetting())
+	require.NoError(t, err)
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	calls := 0
+	list := `{"output":{"items":[],"pagination":{"total":0}}}`
+	const create = `{"mode":1,"async":false,"perspective":"first_person","prompt":"雪山","firstFrameImage":{"url":"https://example.org/frame.png"}}`
+	client.Transport = happyOysterTransport(func(r *http.Request) (*http.Response, error) {
+		assert.Equal(t, "https", r.URL.Scheme)
+		assert.Equal(t, "ws-test.cn-beijing.maas.aliyuncs.com", r.URL.Host)
+		calls++
+		key := "Bearer upstream-test"
+		var body string
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET " + happyoyster.APIPath + "/worlds?page=1&pageSize=1":
+			body = list
+		case "POST " + happyoyster.APIPath + "/worlds":
+			data, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			assert.JSONEq(t, create, string(data))
+			body = `{"output":{"encryptedWorldId":"beijing-world","status":"ready"},"request_id":"bj-1"}`
+		case "POST " + happyoyster.APIPath + "/worlds/get-travel-credential":
+			body = `{"code":0,"data":{"encryptedWorldId":"beijing-world","ticket":"tk_bj","expiresIn":1800}}`
+		case "POST /api/v1/tokens?expire_in_seconds=60":
+			body = fmt.Sprintf(`{"token":"st-bj","expires_at":%d}`, time.Now().Unix()+60)
+		case "POST " + happyoyster.APIPath + "/travels/enter-travel":
+			key = "Bearer st-bj"
+			body = `{"code":0,"data":{"encryptedWorldId":"beijing-world","encryptedTravelId":"bj-travel","maxExperienceTimeSec":90,"version":"wanderV2","rtcConfig":{"token":"rtc-private"}}}`
+		case "GET " + happyoyster.APIPath + "/travels/status?encryptedTravelId=bj-travel":
+			body = `{"code":0,"data":{"encryptedTravelId":"bj-travel","status":"completed"}}`
+		case "GET " + happyoyster.APIPath + "/travels/artifacts?encryptedTravelId=bj-travel":
+			body = `{"code":0,"data":{"encryptedTravelId":"bj-travel","video":{"original":{"durationSec":10},"withWatermark":{"durationSec":10}}}}`
+		default:
+			t.Fatalf("unexpected HappyOyster request %s", r.URL)
+		}
+		assert.Equal(t, key, r.Header.Get("Authorization"))
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	result := testChannel(t.Context(), &channel, user.Id, "", "", false)
+	require.NoError(t, result.localErr)
+	require.Equal(t, 1, calls)
+	list = `{"code":403003,"message":"private upstream details","data":null}`
+	result = testChannel(t.Context(), &channel, user.Id, "", "", false)
+	require.Error(t, result.localErr)
+	assert.NotContains(t, result.localErr.Error(), "private upstream details")
+	assert.NotNil(t, result.newAPIError)
+	assert.Error(t, testChannel(t.Context(), &channel, user.Id, constant.HappyOysterDirecting, "", false).localErr)
+	assert.Equal(t, 2, calls)
+
+	engine := gin.New()
+	engine.Use(middleware.HappyOysterClientTokenAuth(), func(c *gin.Context) {
+		c.Set("resolved_task_model", constant.HappyOysterAdventure)
+		common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+		common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+		common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+		require.NoError(t, middlewareSetupHappyOysterContext(c, &channel, channel.Key, 0, baseURL))
+	}, middleware.HappyOysterModelAuth())
+	engine.POST("/api/v1/tokens", HappyOysterIssueTemporaryAPIKey)
+	engine.POST(happyoyster.APIPath+"/worlds", HappyOysterCreateWorld)
+	engine.POST(happyoyster.APIPath+"/worlds/get-travel-credential", HappyOysterWorldOperation)
+	engine.POST(happyoyster.APIPath+"/travels/enter-travel", HappyOysterEnterTravel)
+	post := func(path, body, key string) *httptest.ResponseRecorder {
+		out := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(out, req)
+		return out
+	}
+	invalid := post(happyoyster.APIPath+"/worlds", strings.Replace(create, `"mode":1`, `"mode":2`, 1), token.Key)
+	assert.Contains(t, invalid.Body.String(), `"code":400000`)
+	created := post(happyoyster.APIPath+"/worlds", create, token.Key)
+	require.Equal(t, 200, created.Code, created.Body.String())
+	assert.Contains(t, created.Body.String(), "beijing-world")
+	var creation model.Log
+	require.NoError(t, db.Where(map[string]any{"type": model.LogTypeConsume}).First(&creation).Error)
+	assert.Equal(t, 3534, creation.Quota)
+	assert.Contains(t, creation.Other, `"matched_tier":"cn-beijing"`)
+	assert.Contains(t, creation.Other, `"price_scope":"global"`)
+	assert.Contains(t, creation.Other, `"region":"cn-beijing"`)
+	ticket := post(happyoyster.APIPath+"/worlds/get-travel-credential", `{"encryptedWorldId":"beijing-world"}`, token.Key)
+	require.Contains(t, ticket.Body.String(), "tk_bj")
+	temporary := post("/api/v1/tokens", "", token.Key)
+	require.Contains(t, temporary.Body.String(), "st-bj")
+	assert.Equal(t, "no-store", temporary.Header().Get("Cache-Control"))
+	assert.Equal(t, 403, post(happyoyster.APIPath+"/worlds", create, "st-bj").Code)
+	const enter = `{"ticket":"tk_bj","maxExperienceTimeSec":90}`
+	entered := post(happyoyster.APIPath+"/travels/enter-travel", enter, "st-bj")
+	require.Equal(t, 200, entered.Code, entered.Body.String())
+	assert.Contains(t, entered.Body.String(), "wanderV2")
+	assert.Equal(t, 400, post(happyoyster.APIPath+"/travels/enter-travel", enter, "st-bj").Code)
+	travel, err := model.GetHappyOysterTravel(user.Id, "bj-travel", constant.HappyOysterAdventure)
+	require.NoError(t, err)
+	assert.Equal(t, baseURL, travel.BaseURL)
+	assert.Equal(t, 1_272_015, travel.PreConsumedQuota)
+	assert.Equal(t, 1, RunHappyOysterPollingOnce(t.Context()))
+	assert.Equal(t, 0, RunHappyOysterPollingOnce(t.Context()))
+	require.NoError(t, db.First(travel, travel.Id).Error)
+	assert.Equal(t, model.HappyOysterSettlementDone, travel.SettlementState)
+	assert.Equal(t, 141335, travel.ActualQuota)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 10_000_000-3534-141335, user.Quota)
+	assert.Equal(t, user.Quota, token.RemainQuota)
+	assert.Equal(t, 8, calls)
+	require.NoError(t, db.Model(&model.HappyOysterClientToken{}).Where("user_id = ?", user.Id).Update("expires_at", time.Now().Unix()-1).Error)
+	assert.Equal(t, http.StatusUnauthorized, post(happyoyster.APIPath+"/travels/enter-travel", enter, "st-bj").Code)
+	var logs []model.Log
+	require.NoError(t, db.Find(&logs).Error)
+	for _, log := range logs {
+		for _, secret := range []string{channel.Key, "tk_bj", "st-bj", "rtc-private"} {
+			assert.NotContains(t, log.Request+log.Response+log.Other, secret)
+		}
+	}
+}
+
+func TestHappyOysterDirectingLifecycleAndInstructionBilling(t *testing.T) {
+	db, user, token := happyOysterLifecycleDB(t)
 	var instructions atomic.Int32
 	instructionEntered := make(chan struct{})
 	allowInstruction := make(chan struct{})
@@ -582,8 +822,13 @@ func TestHappyOysterDirectingLifecycleAndInstructionBilling(t *testing.T) {
 		engine.ServeHTTP(out, req)
 		return out
 	}
-	created := call("POST", "/worlds", `{"prompt":"海边","resolution":"480p","async":false}`)
+	const createBody = `{"prompt":"海边","resolution":"480p","async":false}`
+	created := call("POST", "/worlds", createBody)
 	require.Equal(t, 200, created.Code, created.Body.String())
+	var creation model.Log
+	require.NoError(t, db.Where(map[string]any{"type": model.LogTypeConsume}).First(&creation).Error)
+	assert.JSONEq(t, createBody, creation.Request)
+	assert.JSONEq(t, created.Body.String(), creation.Response)
 	world, err := model.GetHappyOysterWorld(user.Id, "world-directing", constant.HappyOysterDirecting)
 	require.NoError(t, err)
 	assert.Equal(t, "480p", world.Resolution)

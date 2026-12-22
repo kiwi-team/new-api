@@ -39,15 +39,15 @@ type QuotaDataEvent struct {
 	PayloadHash string    `json:"payload_hash"`
 }
 
-type QuotaDataAppliedEvent struct {
-	EventID     string `gorm:"primaryKey;size:64"`
-	PayloadHash string `gorm:"size:64;not null"`
-	ApplyToken  string `gorm:"size:36;not null"`
-	AppliedAt   int64
-}
+const (
+	quotaSQLSource = "v2-sql"
+	// Legacy SQL consumers select every "pending" row regardless of source.
+	quotaSQLPending = "v2_pending"
+	quotaDataWindow = 10 * time.Minute
+)
 
-// QuotaDataEventRecord also retains quarantined messages for operator repair.
-// Neither receipts nor accepted payloads expire automatically.
+// SQL-only installations use this row both as an inbox and as a temporary
+// idempotency record. Redis writers never access the inbox.
 type QuotaDataEventRecord struct {
 	EventID     string `gorm:"primaryKey;size:64"`
 	PayloadHash string `gorm:"size:64;not null"`
@@ -226,8 +226,14 @@ var quotaDataCounterColumns = []string{
 	"cache_write_1h_request_count", "cache_read_request_count", "stream_request_count", "frt_sum", "request_time_sum",
 }
 
+// Early v2 SQL installations used the legacy pending state. Only an
+// explicit v2 source makes such a row eligible for v2 recovery.
+func pendingQuotaDataInbox(db *gorm.DB) *gorm.DB {
+	return db.Model(&QuotaDataEventRecord{}).Where("source = ? AND state IN ?", quotaSQLSource, []string{quotaSQLPending, "pending"})
+}
+
 func persistQuotaDataEvent(ctx context.Context, event QuotaDataEvent, payload string) error {
-	row := QuotaDataEventRecord{EventID: event.EventID, PayloadHash: event.PayloadHash, Payload: payload, State: "pending", Source: "database", SourceID: event.EventID, CreatedAt: time.Now().Unix()}
+	row := QuotaDataEventRecord{EventID: event.EventID, PayloadHash: event.PayloadHash, Payload: payload, State: quotaSQLPending, Source: quotaSQLSource, SourceID: event.EventID, CreatedAt: time.Now().Unix()}
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
 			return err
@@ -236,143 +242,177 @@ func persistQuotaDataEvent(ctx context.Context, event QuotaDataEvent, payload st
 		if err := lockForUpdate(tx).First(&existing, "event_id = ?", event.EventID).Error; err != nil {
 			return err
 		}
-		if existing.PayloadHash != event.PayloadHash || existing.Payload != payload {
+		if existing.Source != quotaSQLSource || existing.PayloadHash != event.PayloadHash || existing.Payload != payload {
 			return fmt.Errorf("%w: event identity conflict", errInvalidQuotaDataEvent)
 		}
 		return nil
 	})
 }
 
-// applyQuotaDataEvents is shared by Redis and database consumers. Receipts,
-// aggregates, UID totals and matching inbox completion commit together.
+// The inbox row itself serializes concurrent SQL consumers. A stale poll
+// whose row has already expired cannot recreate a previously applied event.
 func applyQuotaDataEvents(ctx context.Context, events []QuotaDataEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
 	unique := make(map[string]QuotaDataEvent, len(events))
+	ids := make([]string, 0, len(events))
 	for _, event := range events {
 		if err := event.validate(); err != nil {
 			return err
 		}
-		if prior, ok := unique[event.EventID]; ok && prior.PayloadHash != event.PayloadHash {
-			return fmt.Errorf("%w: conflicting events in batch", errInvalidQuotaDataEvent)
+		if prior, ok := unique[event.EventID]; ok {
+			if prior.PayloadHash != event.PayloadHash {
+				return fmt.Errorf("%w: conflicting events in batch", errInvalidQuotaDataEvent)
+			}
+			continue
 		}
 		unique[event.EventID] = event
-	}
-	ids := make([]string, 0, len(unique))
-	for id := range unique {
-		ids = append(ids, id)
+		ids = append(ids, event.EventID)
 	}
 	slices.Sort(ids)
-	nonProjectUsers := make(map[string]struct{})
-	var committedAlerts []QuotaDataEvent
+	batch := newQuotaBatch()
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		applyToken := uuid.NewString()
-		receipts := make([]QuotaDataAppliedEvent, 0, len(ids))
-		for _, id := range ids {
-			receipts = append(receipts, QuotaDataAppliedEvent{EventID: id, PayloadHash: unique[id].PayloadHash, ApplyToken: applyToken, AppliedAt: time.Now().Unix()})
+		// Claim as the first statement so SQLite never has to upgrade a
+		// stale read snapshot to a writer. The token identifies this
+		// transaction's rows even when consumers polled overlapping sets.
+		claim := uuid.NewString()
+		updated := pendingQuotaDataInbox(tx).Where("event_id IN ?", ids).
+			Updates(map[string]any{"state": "applied", "source_id": claim, "last_error": "", "next_attempt": time.Now().Add(quotaDataWindow).Unix()})
+		if updated.Error != nil {
+			return updated.Error
 		}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&receipts, quotaDataBatchSize).Error; err != nil {
+		var rows []QuotaDataEventRecord
+		if err := lockForUpdate(tx).Where("source = ? AND event_id IN ?", quotaSQLSource, ids).Order("event_id").Find(&rows).Error; err != nil {
 			return err
 		}
-		receipts = nil
-		if err := lockForUpdate(tx).Where("event_id IN ?", ids).Order("event_id").Find(&receipts).Error; err != nil {
-			return err
-		}
-		if len(receipts) != len(ids) {
-			return errors.New("quota data receipt disappeared")
-		}
-		buckets := make(map[string]QuotaData)
-		for _, receipt := range receipts {
-			event := unique[receipt.EventID]
-			if receipt.PayloadHash != event.PayloadHash {
-				return fmt.Errorf("%w: committed event identity conflict", errInvalidQuotaDataEvent)
+		for _, row := range rows {
+			event := unique[row.EventID]
+			if row.PayloadHash != event.PayloadHash {
+				return fmt.Errorf("%w: inbox identity conflict", errInvalidQuotaDataEvent)
 			}
-			if receipt.ApplyToken != applyToken {
+			if row.SourceID != claim {
 				continue
 			}
-			if common.AlertCollectionEnabled() {
-				committedAlerts = append(committedAlerts, event)
-			}
-			q, exists := buckets[event.BucketKey]
-			if !exists {
-				q = event.Delta
-				q.BucketKey = event.BucketKey
-			} else {
-				if q.identity() != event.Delta.identity() {
-					return fmt.Errorf("%w: bucket collision", errInvalidQuotaDataEvent)
-				}
-				if err := q.accumulateChecked(event.Delta); err != nil {
-					return err
-				}
-			}
-			buckets[event.BucketKey] = q
-		}
-		keys := make([]string, 0, len(buckets))
-		for key := range buckets {
-			keys = append(keys, key)
-		}
-		slices.Sort(keys)
-		uidDeltas := make(map[string]QuotaData)
-		for _, key := range keys {
-			delta := buckets[key]
-			// Insert an empty bucket first. Its unique key serializes competing
-			// writers even when the bucket did not exist before this transaction.
-			empty := delta
-			empty.CacheReadTokens, empty.CacheCreationTokens = 0, 0
-			empty.Count, empty.Quota, empty.TokenUsed, empty.PromptTokens, empty.CompletionTokens, empty.CachedTokens = 0, 0, 0, 0, 0, 0
-			empty.ClaudeCacheCreation5mTokens, empty.ClaudeCacheCreation1hTokens = 0, 0
-			empty.CacheWrite5mRequestCount, empty.CacheWrite1hRequestCount, empty.CacheReadRequestCount = 0, 0, 0
-			empty.StreamRequestCount, empty.FrtSum, empty.RequestTimeSum = 0, 0, 0
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&empty).Error; err != nil {
+			if err := batch.add(event.BucketKey, event.Delta); err != nil {
 				return err
 			}
-			var row QuotaData
-			if err := lockForUpdate(tx).Where("bucket_key = ?", key).First(&row).Error; err != nil {
-				return err
-			}
-			if row.identity() != delta.identity() {
-				return fmt.Errorf("%w: stored bucket collision", errInvalidQuotaDataEvent)
-			}
-			if err := row.accumulateChecked(delta); err != nil {
-				return err
-			}
-			if err := tx.Model(&row).Select(quotaDataCounterColumns).Updates(&row).Error; err != nil {
-				return err
-			}
-			if delta.ClientUserId != "" {
-				total := uidDeltas[delta.ClientUserId]
-				if err := total.accumulateChecked(QuotaData{Quota: delta.Quota}); err != nil {
-					return err
-				}
-				uidDeltas[delta.ClientUserId] = total
-				if delta.ProjectName == "" {
-					nonProjectUsers[delta.ClientUserId] = struct{}{}
-				}
-			}
+			batch.events = append(batch.events, event)
 		}
-		uids := make([]string, 0, len(uidDeltas))
-		for uid := range uidDeltas {
-			uids = append(uids, uid)
+		if updated.RowsAffected != int64(len(batch.events)) {
+			return errors.New("quota data inbox changed during commit")
 		}
-		slices.Sort(uids)
-		for _, uid := range uids {
-			if err := increaseCliendUserUsedQuota(tx, uid, uidDeltas[uid].Quota); err != nil {
-				return err
-			}
-		}
-		// Do not mark an inbox entry with the same ID but different content done.
-		condition := tx.Where("1 = 0")
-		for _, id := range ids {
-			condition = condition.Or("event_id = ? AND payload_hash = ?", id, unique[id].PayloadHash)
-		}
-		return tx.Model(&QuotaDataEventRecord{}).Where("state = ?", "pending").Where(condition).Updates(map[string]any{"state": "applied", "last_error": ""}).Error
+		return batch.persist(tx)
 	})
 	if err == nil {
-		invalidateMonthlyNonProjectQuotaCache(nonProjectUsers)
-		for _, event := range committedAlerts {
+		batch.afterCommit(true)
+	}
+	return err
+}
+
+type quotaBatch struct {
+	buckets map[string]QuotaData
+	events  []QuotaDataEvent
+}
+
+func newQuotaBatch() *quotaBatch {
+	return &quotaBatch{buckets: make(map[string]QuotaData)}
+}
+
+func (batch *quotaBatch) add(key string, delta QuotaData) error {
+	current, ok := batch.buckets[key]
+	if !ok {
+		delta.BucketKey = key
+		batch.buckets[key] = delta
+		return nil
+	}
+	if current.identity() != delta.identity() {
+		return fmt.Errorf("%w: bucket collision", errInvalidQuotaDataEvent)
+	}
+	if err := current.accumulateChecked(delta); err != nil {
+		return err
+	}
+	batch.buckets[key] = current
+	return nil
+}
+
+func (batch *quotaBatch) afterCommit(first bool) {
+	nonProjectUsers := make(map[string]struct{})
+	for _, q := range batch.buckets {
+		if q.ClientUserId != "" && q.ProjectName == "" {
+			nonProjectUsers[q.ClientUserId] = struct{}{}
+		}
+	}
+	invalidateMonthlyNonProjectQuotaCache(nonProjectUsers)
+	if first && common.AlertCollectionEnabled() {
+		for _, event := range batch.events {
 			_ = AcceptAlertUsage(event)
 		}
 	}
-	return err
+}
+
+// persistBucket writes the hourly statistics only. The caller accounts
+// for UID usage according to the billing period of the adjustment.
+func (delta QuotaData) persistBucket(tx *gorm.DB, key string) error {
+	// Insert an empty bucket first. Its unique key serializes competing
+	// writers even when the bucket did not exist before this transaction.
+	empty := delta
+	empty.CacheReadTokens, empty.CacheCreationTokens = 0, 0
+	empty.Count, empty.Quota, empty.TokenUsed, empty.PromptTokens, empty.CompletionTokens, empty.CachedTokens = 0, 0, 0, 0, 0, 0
+	empty.ClaudeCacheCreation5mTokens, empty.ClaudeCacheCreation1hTokens = 0, 0
+	empty.CacheWrite5mRequestCount, empty.CacheWrite1hRequestCount, empty.CacheReadRequestCount = 0, 0, 0
+	empty.StreamRequestCount, empty.FrtSum, empty.RequestTimeSum = 0, 0, 0
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&empty).Error; err != nil {
+		return err
+	}
+	var row QuotaData
+	if err := lockForUpdate(tx).Where("bucket_key = ?", key).First(&row).Error; err != nil {
+		return err
+	}
+	if row.identity() != delta.identity() {
+		return fmt.Errorf("%w: stored bucket collision", errInvalidQuotaDataEvent)
+	}
+	if err := row.accumulateChecked(delta); err != nil {
+		return err
+	}
+	if err := tx.Model(&row).Select(quotaDataCounterColumns).Updates(&row).Error; err != nil {
+		return err
+	}
+	return nil
+}
+
+// The caller must claim its inbox rows or advance its partition checkpoint
+// in this same transaction. Keep bucket and UID lock ordering identical.
+func (batch *quotaBatch) persist(tx *gorm.DB) error {
+	buckets := batch.buckets
+	keys := make([]string, 0, len(buckets))
+	for key := range buckets {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	uidDeltas := make(map[string]QuotaData)
+	for _, key := range keys {
+		delta := buckets[key]
+		if err := delta.persistBucket(tx, key); err != nil {
+			return err
+		}
+		if delta.ClientUserId != "" {
+			total := uidDeltas[delta.ClientUserId]
+			if err := total.accumulateChecked(QuotaData{Quota: delta.Quota}); err != nil {
+				return err
+			}
+			uidDeltas[delta.ClientUserId] = total
+		}
+	}
+	uids := make([]string, 0, len(uidDeltas))
+	for uid := range uidDeltas {
+		uids = append(uids, uid)
+	}
+	slices.Sort(uids)
+	for _, uid := range uids {
+		if err := increaseCliendUserUsedQuota(tx, uid, uidDeltas[uid].Quota); err != nil {
+			return err
+		}
+	}
+	return nil
 }

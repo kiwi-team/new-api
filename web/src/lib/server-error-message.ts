@@ -132,6 +132,26 @@ export function getServerErrorStatus(value: unknown): number | undefined {
   return undefined
 }
 
+/** Remaining cooldown for a 429, measured from the original failure. */
+export function getRateLimitDelay(error: unknown, failedAt: number): number {
+  if (!error) return 0
+  for (const source of getServerErrorSources(error)) {
+    const response = isRecord(source.response) ? source.response : source
+    if (response.status !== 429) continue
+    const headers = isRecord(response.headers) ? response.headers : {}
+    const hint = String(
+      headers['retry-after'] ?? headers['Retry-After'] ?? ''
+    ).trim()
+    const retryAt = /^\d+$/.test(hint)
+      ? failedAt + Number(hint) * 1000
+      : Date.parse(hint)
+    const until = Number.isFinite(retryAt) ? retryAt : failedAt + 60_000
+    // Longer intervals overflow browser timers and fire almost immediately.
+    return Math.max(0, Math.min(until - Date.now(), 2_147_483_647))
+  }
+  return 0
+}
+
 export function isServerErrorCancelled(value: unknown): boolean {
   return getServerErrorSources(value).some(
     (source) =>

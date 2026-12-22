@@ -110,7 +110,7 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://private.example.com")
 	apiErr := types.NewErrorWithStatusCode(errors.New("upstream https://private.example.com/path?token=review-token api_key:review-secret"), types.ErrorCodeChannelNoAvailableKey, http.StatusUnauthorized)
-	ProcessChannelError(c, types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, apiErr, nil, "", 0, false)
+	ProcessChannelError(c, types.ChannelError{ChannelId: channel.Id, ChannelName: channel.Name, AutoBan: true}, apiErr, nil, common.ResponseIDs{}, 0, false)
 	var notification WebhookPayload
 	select {
 	case payload := <-notifications:
@@ -238,8 +238,8 @@ func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {
 		channelError := types.ChannelError{ChannelId: 52, ChannelName: "qwen-tuyang-guan"}
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 
-		ProcessChannelError(c, channelError, apiErr, nil, "", 0, false)
-		ProcessChannelError(c, channelError, apiErr, nil, "", 0, false)
+		ProcessChannelError(c, channelError, apiErr, nil, common.ResponseIDs{}, 0, false)
+		ProcessChannelError(c, channelError, apiErr, nil, common.ResponseIDs{}, 0, false)
 
 		var notification kitdto.FeishuNotify
 		select {
@@ -267,10 +267,10 @@ func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {
 		common.SetContextKey(c, constant.ContextKeyOriginalModel, "context-model")
 		relayInfo := &relaycommon.RelayInfo{OriginModelName: "requested-model"}
 
-		ProcessChannelError(c, channelError, apiErr, nil, "", 3000, false)
-		ProcessChannelError(c, channelError, apiErr, nil, "", 1999, true)
+		ProcessChannelError(c, channelError, apiErr, nil, common.ResponseIDs{}, 3000, false)
+		ProcessChannelError(c, channelError, apiErr, nil, common.ResponseIDs{}, 1999, true)
 		assert.Empty(t, notifications, "non-final and below-threshold errors must not send slow alerts")
-		ProcessChannelError(c, channelError, apiErr, relayInfo, "", 3000, true)
+		ProcessChannelError(c, channelError, apiErr, relayInfo, common.ResponseIDs{}, 3000, true)
 
 		var notification kitdto.FeishuNotify
 		select {
@@ -287,7 +287,7 @@ func TestProcessChannelErrorSendsFeishuAlerts(t *testing.T) {
 
 		// A missing relay info still reports the model from the request context.
 		channelError.ChannelId = 36
-		ProcessChannelError(c, channelError, apiErr, nil, "", 3000, true)
+		ProcessChannelError(c, channelError, apiErr, nil, common.ResponseIDs{}, 3000, true)
 		select {
 		case payload := <-notifications:
 			require.NoError(t, common.Unmarshal(payload, &notification))

@@ -93,25 +93,31 @@ function getLogTypeValue(value: unknown): LogTypeValue {
     : LOG_TYPE_ALL_VALUE
 }
 
-function buildSearchSourceKey(values: {
-  id?: unknown
-  startTime?: unknown
-  endTime?: unknown
-  channel?: unknown
-  model?: unknown
-  token?: unknown
-  group?: unknown
-  username?: unknown
-  requestId?: unknown
-  upstreamRequestId?: unknown
-  clientUserId?: unknown
-  mtSessionId?: unknown
-  traceId?: unknown
-  trajId?: unknown
-  sessionId?: unknown
-  type?: unknown
-}) {
+function buildSearchSourceKey(
+  isRootView: boolean,
+  values: {
+    id?: unknown
+    startTime?: unknown
+    endTime?: unknown
+    channel?: unknown
+    model?: unknown
+    token?: unknown
+    group?: unknown
+    username?: unknown
+    requestId?: unknown
+    upstreamRequestId?: unknown
+    messageId?: unknown
+    upstreamMessageId?: unknown
+    clientUserId?: unknown
+    mtSessionId?: unknown
+    traceId?: unknown
+    trajId?: unknown
+    sessionId?: unknown
+    type?: unknown
+  }
+) {
   return [
+    isRootView,
     values.id,
     values.startTime,
     values.endTime,
@@ -122,6 +128,8 @@ function buildSearchSourceKey(values: {
     values.username,
     values.requestId,
     values.upstreamRequestId,
+    values.messageId,
+    values.upstreamMessageId,
     values.clientUserId,
     values.mtSessionId,
     values.traceId,
@@ -145,7 +153,7 @@ export function CommonLogsFilterBar<TData>(
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const searchParams = route.useSearch()
-  const { isAdminView: isAdmin } = useLogsViewScope()
+  const { isAdminView: isAdmin, isRootView } = useLogsViewScope()
   const { sensitiveVisible, setSensitiveVisible } = useUsageLogsContext()
   const fetchingLogs = useIsFetching({ queryKey: ['logs'] })
   const { data: adminGroups } = useQuery({
@@ -169,6 +177,12 @@ export function CommonLogsFilterBar<TData>(
 
   const searchState = useMemo<CommonLogDraft>(() => {
     const { start, end } = getDefaultTimeRange()
+    const upstreamRequestId = isRootView
+      ? searchParams.upstreamRequestId
+      : undefined
+    const upstreamMessageId = isRootView
+      ? searchParams.upstreamMessageId
+      : undefined
     const sourceValues = {
       id: searchParams.id,
       startTime: searchParams.startTime,
@@ -179,7 +193,9 @@ export function CommonLogsFilterBar<TData>(
       group: searchParams.group,
       username: searchParams.username,
       requestId: searchParams.requestId,
-      upstreamRequestId: searchParams.upstreamRequestId,
+      upstreamRequestId,
+      messageId: searchParams.messageId,
+      upstreamMessageId,
       clientUserId: searchParams.clientUserId,
       mtSessionId: searchParams.mtSessionId,
       traceId: searchParams.traceId,
@@ -199,7 +215,9 @@ export function CommonLogsFilterBar<TData>(
       group: searchParams.group || undefined,
       username: searchParams.username || undefined,
       requestId: searchParams.requestId || undefined,
-      upstreamRequestId: searchParams.upstreamRequestId || undefined,
+      upstreamRequestId: upstreamRequestId || undefined,
+      messageId: searchParams.messageId || undefined,
+      upstreamMessageId: upstreamMessageId || undefined,
       clientUserId: searchParams.clientUserId || undefined,
       mtSessionId: searchParams.mtSessionId || undefined,
       traceId: searchParams.traceId || undefined,
@@ -207,11 +225,12 @@ export function CommonLogsFilterBar<TData>(
       sessionId: searchParams.sessionId || undefined,
     }
     return {
-      sourceKey: buildSearchSourceKey(sourceValues),
+      sourceKey: buildSearchSourceKey(isRootView, sourceValues),
       filters,
       logType: getLogTypeValue(searchParams.type),
     }
   }, [
+    isRootView,
     searchParams.id,
     searchParams.startTime,
     searchParams.endTime,
@@ -222,6 +241,8 @@ export function CommonLogsFilterBar<TData>(
     searchParams.username,
     searchParams.requestId,
     searchParams.upstreamRequestId,
+    searchParams.messageId,
+    searchParams.upstreamMessageId,
     searchParams.clientUserId,
     searchParams.mtSessionId,
     searchParams.traceId,
@@ -330,7 +351,7 @@ export function CommonLogsFilterBar<TData>(
       endTime: end.getTime(),
     }
     setDraft({
-      sourceKey: buildSearchSourceKey(resetSearch),
+      sourceKey: buildSearchSourceKey(isRootView, resetSearch),
       filters: resetFilters,
       logType: LOG_TYPE_ALL_VALUE,
     })
@@ -345,7 +366,7 @@ export function CommonLogsFilterBar<TData>(
     })
     queryClient.invalidateQueries({ queryKey: ['logs'] })
     queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-  }, [navigate, queryClient])
+  }, [isRootView, navigate, queryClient])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -361,6 +382,8 @@ export function CommonLogsFilterBar<TData>(
     !!filters.channel ||
     !!filters.requestId ||
     !!filters.upstreamRequestId ||
+    !!filters.messageId ||
+    !!filters.upstreamMessageId ||
     !!filters.clientUserId ||
     !!filters.mtSessionId ||
     !!filters.traceId ||
@@ -378,6 +401,8 @@ export function CommonLogsFilterBar<TData>(
     isAdmin ? filters.channel : undefined,
     filters.requestId,
     filters.upstreamRequestId,
+    filters.messageId,
+    filters.upstreamMessageId,
     filters.clientUserId,
     filters.mtSessionId,
     filters.traceId,
@@ -635,12 +660,39 @@ export function CommonLogsFilterBar<TData>(
       </LogsFilterField>
       <LogsFilterField>
         <LogsFilterInput
-          placeholder={t('Upstream Request ID')}
-          value={filters.upstreamRequestId || ''}
-          onChange={(e) => handleChange('upstreamRequestId', e.target.value)}
+          aria-label={t('Message ID')}
+          placeholder={t('Message ID')}
+          value={filters.messageId || ''}
+          onChange={(e) => handleChange('messageId', e.target.value)}
           onKeyDown={handleKeyDown}
         />
       </LogsFilterField>
+      {isRootView && (
+        <>
+          <LogsFilterField>
+            <LogsFilterInput
+              aria-label={t('Upstream Request ID')}
+              placeholder={t('Upstream Request ID')}
+              value={filters.upstreamRequestId || ''}
+              onChange={(e) =>
+                handleChange('upstreamRequestId', e.target.value)
+              }
+              onKeyDown={handleKeyDown}
+            />
+          </LogsFilterField>
+          <LogsFilterField>
+            <LogsFilterInput
+              aria-label={t('Upstream Message ID')}
+              placeholder={t('Upstream Message ID')}
+              value={filters.upstreamMessageId || ''}
+              onChange={(e) =>
+                handleChange('upstreamMessageId', e.target.value)
+              }
+              onKeyDown={handleKeyDown}
+            />
+          </LogsFilterField>
+        </>
+      )}
     </>
   )
 

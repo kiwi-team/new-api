@@ -131,7 +131,7 @@ func (s *TimingScope) RequestTimingContext() context.Context {
 	return s.timingContext
 }
 func AttachTimingScope(adaptor any, ctx context.Context) {
-	if TimingFromContext(ctx) == nil {
+	if TimingFromContext(ctx) == nil && taskQueryClient(ctx) == nil {
 		return
 	}
 	if target, ok := adaptor.(interface{ SetTimingContext(context.Context) }); ok {
@@ -180,7 +180,11 @@ func OutboundTimingContext(source context.Context, operation string) context.Con
 	if !RequestTimingEnabled {
 		return source
 	}
-	return BackgroundTimingContext(operation, "")
+	background := BackgroundTimingContext(operation, "")
+	if client := taskQueryClient(source); client != nil {
+		return WithTaskQueryClient(background, client)
+	}
+	return background
 }
 
 func TimingFromContext(ctx context.Context) *RequestTiming {

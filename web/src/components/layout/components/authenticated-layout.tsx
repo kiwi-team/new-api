@@ -24,6 +24,7 @@ import { LayoutProvider } from '@/context/layout-provider'
 import { SearchProvider } from '@/context/search-provider'
 import { useOrgWhitelistRedirect } from '@/hooks/use-org-whitelist-redirect'
 import { getCookie } from '@/lib/cookies'
+import { ROLE } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -37,6 +38,9 @@ type AuthenticatedLayoutProps = {
 export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
   const defaultOpen = getCookie('sidebar_state') !== 'false'
   useOrgWhitelistRedirect()
+  const supplier = useAuthStore(
+    (s) => s.auth.user?.role === ROLE.CHANNEL_PROVIDER
+  )
   const signedIn = useAuthStore((s) => !!s.auth.user)
   // Unmount pages on sign-out, otherwise their queries refetch and toast "Session expired!" / "invalid access token"
   if (!signedIn) return null
@@ -46,7 +50,12 @@ export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
       <SearchProvider>
         <SidebarProvider defaultOpen={defaultOpen} className='flex-col'>
           <SkipToMain />
-          <AppHeader />
+          <AppHeader
+            showTopNav={!supplier}
+            showSearch={!supplier}
+            showNotifications={!supplier}
+            showConfigDrawer={!supplier}
+          />
           <div className='flex min-h-0 w-full flex-1'>
             <AppSidebar />
             <SidebarInset
@@ -62,7 +71,7 @@ export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
             </SidebarInset>
           </div>
         </SidebarProvider>
-        <CommandMenu />
+        {!supplier && <CommandMenu />}
       </SearchProvider>
     </LayoutProvider>
   )

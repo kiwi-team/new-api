@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -31,7 +30,7 @@ func AudioHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	if !ok {
 		return types.NewError(errors.New("invalid request type"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
-	saveRequestResponse := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveRequestResponse := common.SaveRequestResponse.Enabled()
 	requestStr := ""
 	responseStr := ""
 

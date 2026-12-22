@@ -20,6 +20,7 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { AuthenticatedLayout } from '@/components/layout'
 import { resolveAuthentication } from '@/lib/auth-session'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated')({
@@ -37,6 +38,16 @@ export const Route = createFileRoute('/_authenticated')({
         to: '/sign-in',
         search: { redirect: location.href },
       })
+    }
+
+    if (
+      auth.user.role === ROLE.CHANNEL_PROVIDER &&
+      !/^\/oauth\/plugin\/[^/]+\/callback\/?$/.test(location.pathname) &&
+      !['/channels', '/profile', '/security'].includes(
+        location.pathname.replace(/\/+$/, '')
+      )
+    ) {
+      throw redirect({ to: '/channels' })
     }
   },
   component: AuthenticatedLayout,

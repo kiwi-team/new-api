@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -115,12 +116,13 @@ func TestRequestTimingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
 			t.Logf("database: %s %s; separate log store: %t", dialect, version, separate)
 			previousDB, previousLogDB := model.DB, model.LOG_DB
-			previousTiming, previousErrors, previousDebug := common.RequestTimingEnabled, common.SaveErrorLog, common.DebugEnabled
+			previousTiming, previousDebug := common.RequestTimingEnabled, common.DebugEnabled
 			previousConsume, previousExport := common.LogConsumeEnabled, common.DataExportEnabled
 			previousRedis, previousMemory := common.RedisEnabled, common.MemoryCacheEnabled
 			previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
 			model.DB, model.LOG_DB = mainDB, db
-			common.RequestTimingEnabled, common.SaveErrorLog = true, true
+			common.RequestTimingEnabled = true
+			testutil.SetLogOption(t, common.SaveErrorLog, true)
 			common.DebugEnabled = false
 			common.LogConsumeEnabled, common.DataExportEnabled = true, false
 			common.RedisEnabled, common.MemoryCacheEnabled = false, false
@@ -129,7 +131,7 @@ func TestRequestTimingDatabaseMatrix(t *testing.T) {
 				require.NoError(t, mainDB.Migrator().DropTable(userTable))
 				require.NoError(t, db.Migrator().DropTable(&model.ErrorLog{}, &model.Log{}, &model.Token{}))
 				model.DB, model.LOG_DB = previousDB, previousLogDB
-				common.RequestTimingEnabled, common.SaveErrorLog = previousTiming, previousErrors
+				common.RequestTimingEnabled = previousTiming
 				common.DebugEnabled = previousDebug
 				common.LogConsumeEnabled, common.DataExportEnabled = previousConsume, previousExport
 				common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
@@ -619,9 +621,10 @@ func TestRequestTimingClaudeWaitingPingAndCancellation(t *testing.T) {
 }
 
 func TestRequestTimingSeparatesAuthenticationDecodeAndBusinessValidation(t *testing.T) {
-	previousTiming, previousErrors := common.RequestTimingEnabled, common.SaveErrorLog
-	common.RequestTimingEnabled, common.SaveErrorLog = true, false
-	t.Cleanup(func() { common.RequestTimingEnabled, common.SaveErrorLog = previousTiming, previousErrors })
+	previousTiming := common.RequestTimingEnabled
+	common.RequestTimingEnabled = true
+	testutil.SetLogOption(t, common.SaveErrorLog, false)
+	t.Cleanup(func() { common.RequestTimingEnabled = previousTiming })
 	for _, tc := range []struct {
 		name string
 		body string
@@ -1083,11 +1086,11 @@ func TestRequestTimingIngressCompressionAndProgress(t *testing.T) {
 
 func TestRequestBodyTimeoutInterruptsStalledSocket(t *testing.T) {
 	require.NoError(t, i18n.Init())
-	prevIdle, prevTotal, prevTiming, prevSave := common.RequestBodyIdleLimit, common.RequestBodyTotalLimit, common.RequestTimingEnabled, common.SaveErrorLog
+	prevIdle, prevTotal, prevTiming := common.RequestBodyIdleLimit, common.RequestBodyTotalLimit, common.RequestTimingEnabled
 	t.Cleanup(func() {
-		common.RequestBodyIdleLimit, common.RequestBodyTotalLimit, common.RequestTimingEnabled, common.SaveErrorLog = prevIdle, prevTotal, prevTiming, prevSave
+		common.RequestBodyIdleLimit, common.RequestBodyTotalLimit, common.RequestTimingEnabled = prevIdle, prevTotal, prevTiming
 	})
-	common.SaveErrorLog = false
+	testutil.SetLogOption(t, common.SaveErrorLog, false)
 	for _, tc := range []struct {
 		name        string
 		timing      bool

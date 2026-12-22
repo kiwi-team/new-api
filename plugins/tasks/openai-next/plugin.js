@@ -1,16 +1,22 @@
+const MUSE = "muse-video-2.0";
+
 export const meta = {
-  apiVersion: 1, key: "openai-next", name: "OpenAI Next", icon: "text:ON", version: "1.1.0",
+  apiVersion: 1, key: "openai-next", name: "OpenAI Next", icon: "text:ON", version: "1.2.0",
   author: { name: "QuantumNous" },
-  description: { en: "MAGI-2 video generation with text, frame guidance or media references", zh: "MAGI-2 文生视频、首尾帧引导和多模态参考视频生成" },
-  baseUrl: "https://us.api.openai-next.com", models: ["magi-2"], fetchMode: "per_task",
+  description: { en: "MAGI-2 and Muse Video 2.0 text and reference videos, plus MAGI-2 keyframes", zh: "MAGI-2 和 Muse Video 2.0 文生视频与参考生视频，支持 MAGI-2 首尾帧" },
+  baseUrl: "https://us.api.openai-next.com", models: ["magi-2", MUSE], fetchMode: "per_task",
   protocols: ["openai_video"], requiredCapabilities: ["s3-video@1"],
   usageSchema: { seconds: { type: "number", unit: "second", description: { en: "Video generation unit price", zh: "视频生成单价" } } },
-  usageExamples: [{ label: "1080p · 5s", facts: { seconds: 5 } }],
+  usageExamples: [{ label: "5s", facts: { seconds: 5 } }],
 };
 
 const ratios = {
   "2520x1080": "21:9", "2560x1080": "21:9", "1920x1080": "16:9", "1440x1080": "4:3",
   "1080x1080": "1:1", "1080x1440": "3:4", "1080x1920": "9:16",
+};
+const museRatios = {
+  ...ratios, "1680x720": "21:9", "1280x720": "16:9", "960x720": "4:3",
+  "720x720": "1:1", "720x960": "3:4", "720x1280": "9:16",
 };
 const limits = { image: 10, video: 5, audio: 5 };
 const referenceTypes = {
@@ -30,32 +36,78 @@ function seconds(value) {
   return n;
 }
 
-function generationRequest(input) {
+function upstreamModel(ctx) {
+  return (ctx.upstreamModel || ctx.model).toLowerCase();
+}
+
+function generationRequest(ctx, input = ctx.requestBody) {
+  const model = upstreamModel(ctx);
+  if (!meta.models.includes(model)) throw new Error("Unsupported OpenAI Next model");
+  const muse = model === MUSE;
   if (input.metadata !== undefined && (!input.metadata || typeof input.metadata !== "object" || Array.isArray(input.metadata)))
     throw new Error("metadata must be an object");
   const req = { ...input.metadata, ...input };
   if (req.parts !== undefined) throw new Error("Use prompt and references to specify generation inputs");
   if (req.n !== undefined && req.n !== 1 && req.n !== "1") throw new Error("Only one video per generation is supported");
-  const duration = seconds(req.seconds ?? req.duration ?? 5);
+  if (muse && (req.seconds === null || req.aspect_ratio === null)) throw new Error("seconds and aspect_ratio cannot be null");
+  const duration = seconds(req.seconds ?? req.duration ?? (muse ? 4 : 5));
   if (req.duration !== undefined && seconds(req.duration) !== duration) throw new Error("seconds and duration must match");
   let aspectRatio = req.aspect_ratio ?? "16:9";
-  if (req.size !== undefined && req.size !== "1080p") {
+  const sizes = muse ? museRatios : ratios;
+  if (req.size !== undefined && req.size !== (muse ? "720p" : "1080p")) {
     const size = typeof req.size === "string" ? req.size.toLowerCase().replace("*", "x") : "";
-    if (!Object.hasOwn(ratios, size)) throw new Error("Unsupported 1080p video size");
-    if (req.aspect_ratio !== undefined && req.aspect_ratio !== ratios[size]) throw new Error("size and aspect_ratio must match");
-    aspectRatio = ratios[size];
+    if (!Object.hasOwn(sizes, size)) throw new Error("Unsupported video size");
+    if (req.aspect_ratio !== undefined && req.aspect_ratio !== sizes[size]) throw new Error("size and aspect_ratio must match");
+    aspectRatio = sizes[size];
   }
-  if (!Object.values(ratios).includes(aspectRatio)) throw new Error("Unsupported aspect_ratio");
+  if (!Object.values(sizes).includes(aspectRatio)) throw new Error("Unsupported aspect_ratio");
+  if (muse) {
+    if (typeof req.prompt !== "string" || !req.prompt.trim()) throw new Error("Muse requires a nonempty prompt");
+    const body = { model, prompt: req.prompt, seconds: duration, aspect_ratio: aspectRatio };
+    if (req.mute_voice !== undefined) {
+      if (typeof req.mute_voice !== "boolean") throw new Error("mute_voice must be a boolean");
+      body.mute_voice = req.mute_voice;
+    }
+    const images = museReferenceImages(req);
+    const action = images.length ? "reference_to_video" : "text_to_video";
+    if (req.mode !== undefined && req.mode !== action && req.mode !== action.replace(/_/g, "-"))
+      throw new Error("Muse mode must match the presence of reference_images");
+    if (images.length) body.reference_images = images;
+    return { action, body, duration };
+  }
   if (req.resolution !== undefined && req.resolution !== "1080p") throw new Error("MAGI-2 requires 1080p");
   if (req.generate_audio !== undefined && typeof req.generate_audio !== "boolean") throw new Error("generate_audio must be a boolean");
   const { action, parts } = generationParts(req);
-  const body = { model: "magi-2", parts, duration, aspectRatio, resolution: "1080p", generateAudio: req.generate_audio ?? true };
+  const body = { model, parts, duration, aspectRatio, resolution: "1080p", generateAudio: req.generate_audio ?? true };
   if (req.seed !== undefined) {
     if (!Number.isSafeInteger(req.seed) || req.seed < -1) throw new Error("seed must be an integer of -1 or greater");
     body.seed = req.seed;
   }
 
-  return { action, body };
+  return { action, body, duration };
+}
+
+// Muse assigns @Image1, @Image2, ... by position, including for a single image.
+function museReferenceImages(req) {
+  for (const field of ["first_frame", "last_frame", "last_frame_uri", "end_image_url", "video_url", "video_urls", "audio_urls", "reference_videos", "reference_audios"]) {
+    if (req[field] !== undefined) throw new Error("Muse supports reference images only");
+  }
+  const sources = ["reference_images", "reference_image", "references", "images", "input_reference", "image", "image_urls", "image_url"]
+    .filter(field => req[field] !== undefined);
+  if (!sources.length) return [];
+  if (sources.length > 1) throw new Error("Use only one reference image field");
+  const field = sources[0];
+  const images = ["input_reference", "image", "image_url", "reference_image"].includes(field) ? [req[field]] : req[field];
+  if (!Array.isArray(images) || images.length < 1 || images.length > 4) throw new Error("Muse requires 1 to 4 reference images");
+  return images.map(image => {
+    if (field === "references") {
+      if (!image || (image.type !== undefined && image.type !== "image") || (image.role !== undefined && image.role !== "reference_image"))
+        throw new Error("Muse references must be images with the reference_image role");
+      image = image.url;
+    }
+    if (typeof image === "string" && /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$/i.test(image)) return image;
+    return mediaURL(image);
+  });
 }
 
 function generationParts(req) {
@@ -145,16 +197,16 @@ export const protocols = {
         req = Object.create(null);
         for (const [name, values] of Object.entries(ctx.body.fields || {})) {
           if (values.length !== 1) throw new Error(name + " must be provided once");
-          req[name] = ["metadata", "images", "references", "generate_audio"].includes(name) ? JSON.parse(values[0]) : values[0];
+          req[name] = ["metadata", "images", "references", "generate_audio", "reference_images", "mute_voice"].includes(name) ? JSON.parse(values[0]) : values[0];
         }
       } else if (ctx.body?.kind !== "json" || !req || typeof req !== "object" || Array.isArray(req)) throw new Error("JSON or multipart object required");
       for (const name of ["seed", "image_url", "end_image_url", "image_urls", "video_urls", "audio_urls"])
         if (Object.hasOwn(req, name)) throw new Error("Use metadata." + name + " for this parameter");
-      const { action } = generationRequest(req);
+      const { action } = generationRequest(ctx, req);
       return { kind: "submit", model: ctx.model, action, requestBody: req };
     },
     render(ctx, task) {
-      if (task.status === "SUCCESS") return { url: task.data.url };
+      if (task.status === "SUCCESS") return { url: task.data.url, video_url: task.data.url };
       if (task.status === "FAILURE") return { error: { code: "task_failed", message: task.fail_reason } };
       return {};
     },
@@ -163,21 +215,20 @@ export const protocols = {
 
 function generationsURL(ctx) {
   if (!ctx.baseUrl.startsWith("https://")) throw new Error("OpenAI Next requires an HTTPS base URL");
-  return ctx.baseUrl.replace(/\/+$/, "") + "/miga/v2/generations";
+  return ctx.baseUrl.replace(/\/+$/, "") + (upstreamModel(ctx) === MUSE ? "/v1/videos" : "/miga/v2/generations");
 }
 
 export function buildSubmitRequest(ctx) {
-  if ((ctx.upstreamModel || ctx.model).toLowerCase() !== "magi-2") throw new Error("Unsupported OpenAI Next model");
   if (ctx.files?.length) throw new Error("OpenAI Next requires public HTTPS media URLs");
-  const { action, body } = generationRequest(ctx.requestBody);
+  const { action, body, duration } = generationRequest(ctx);
   return { url: generationsURL(ctx), method: "POST",
     headers: { Authorization: "Bearer " + ctx.apiKey, "Content-Type": "application/json" }, body,
-    action, state: { seconds: body.duration }, nonIdempotent: true };
+    action, state: { seconds: duration }, nonIdempotent: true };
 }
 
 export function extractUsage(ctx) {
   if (ctx.usagePurpose === "billing_ratios") return null;
-  return { seconds: ctx.state?.seconds ?? generationRequest(ctx.requestBody).body.duration };
+  return { seconds: ctx.state?.seconds ?? generationRequest(ctx).duration };
 }
 
 export function parseSubmitResponse(ctx, response) {
@@ -192,6 +243,23 @@ export function buildQueryRequest(ctx) {
 
 export function parseTaskResult(ctx, data) {
   if (data?.id !== ctx.taskId) return { status: "UNKNOWN", reason: "Unexpected OpenAI Next task ID" };
+  if (upstreamModel(ctx) === MUSE) {
+    switch (data.status) {
+      case "queued": return { status: "QUEUED", progress: "0%" };
+      case "in_progress":
+      case "processing": {
+        const result = { status: "IN_PROGRESS" };
+        if (Number.isInteger(data.progress) && data.progress >= 0 && data.progress < 100) result.progress = data.progress + "%";
+        return result;
+      }
+      case "completed": return { status: "SUCCESS", url: mediaURL(data.video_url) };
+      case "failed":
+      case "cancelled":
+      case "canceled":
+      case "expired": return { status: "FAILURE", reason: data.error?.message || "Muse task " + data.status };
+      default: return { status: "UNKNOWN", reason: "Unrecognized Muse task status" };
+    }
+  }
   switch (data.status) {
     case "queued": return { status: "QUEUED" };
     case "processing": return { status: "IN_PROGRESS" };

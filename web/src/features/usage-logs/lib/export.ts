@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 
+import type { LogsViewAccess } from '../components/usage-logs-provider'
 import type { UsageLog } from '../data/schema'
 import { logTokenName, parseLogOther, renderLogContent } from './format'
 import {
@@ -32,7 +33,8 @@ type Translate = (key: string, options?: Record<string, unknown>) => string
  * Column titles of the exported log file. User and channel columns are only
  * in the administrator view, matching the log table.
  */
-export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
+export function getLogCsvHeader(view: LogsViewAccess, t: Translate): string[] {
+  const isAdmin = view !== 'self'
   return [
     t('Time'),
     t('Type'),
@@ -50,6 +52,10 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
     t('Duration'),
     t('IP'),
     t('Request ID'),
+    t('Message ID'),
+    ...(view === 'root'
+      ? [t('Upstream Request ID'), t('Upstream Message ID')]
+      : []),
     t('Details'),
   ]
 }
@@ -57,9 +63,10 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
 /** One log as the cells under getLogCsvHeader, shown as in the log table. */
 export function getLogCsvRow(
   log: UsageLog,
-  isAdmin: boolean,
+  view: LogsViewAccess,
   t: Translate
 ): string[] {
+  const isAdmin = view !== 'self'
   const other = parseLogOther(log.other ?? '')
   const usage = isDisplayableLogType(log.type)
   const cacheWrite =
@@ -90,6 +97,10 @@ export function getLogCsvRow(
     isTimingLogType(log.type) ? `${log.use_time ?? 0}s` : '',
     log.ip ?? '',
     log.request_id ?? '',
+    log.message_id ?? '',
+    ...(view === 'root'
+      ? [log.upstream_request_id ?? '', log.upstream_message_id ?? '']
+      : []),
     renderLogContent(other, t) ?? log.content ?? '',
   ]
 }

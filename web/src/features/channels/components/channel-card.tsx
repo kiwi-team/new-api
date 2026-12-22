@@ -69,6 +69,7 @@ function ChannelCardComponent({
   const nameCell = renderCell('name')
   const statusCell = renderCell('status')
   const actionsCell = renderCell('actions')
+  const showRouting = cells.some((cell) => cell.column.id === 'priority')
   const priorityCell = renderCell('priority')
   const weightCell = renderCell('weight')
   const balanceCell = renderCell('balance')
@@ -110,25 +111,41 @@ function ChannelCardComponent({
           priority/response and weight/last tested on the right. */}
         <StatusBadgeTypeContext.Provider value='text'>
           <div className='grid grid-cols-[minmax(0,1fr)_auto_auto] items-start gap-3'>
-            <div className='min-w-0 overflow-hidden text-sm'>
+            <div
+              className={
+                showRouting
+                  ? 'min-w-0 overflow-hidden text-sm'
+                  : 'col-span-3 min-w-0 overflow-hidden text-sm'
+              }
+            >
               {!isTagRow && (
                 <div className={labelClass}>
                   #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
+                  {showRouting && !!row.original.owner_user_id && (
+                    <>
+                      {' '}
+                      · {t('Provider ID')} {renderCell('owner_user_id')}
+                    </>
+                  )}
                 </div>
               )}
               {nameCell}
             </div>
-            <div
-              data-column-id='priority'
-              className='flex min-w-0 flex-col gap-1'
-            >
-              <span className={labelClass}>{t('Priority')}</span>
-              {priorityCell}
-            </div>
-            <div className='flex min-w-0 flex-col gap-1'>
-              <span className={labelClass}>{t('Weight')}</span>
-              {weightCell}
-            </div>
+            {showRouting && (
+              <>
+                <div
+                  data-column-id='priority'
+                  className='flex min-w-0 flex-col gap-1'
+                >
+                  <span className={labelClass}>{t('Priority')}</span>
+                  {priorityCell}
+                </div>
+                <div className='flex min-w-0 flex-col gap-1'>
+                  <span className={labelClass}>{t('Weight')}</span>
+                  {weightCell}
+                </div>
+              </>
+            )}
             <dl className='col-span-3 grid grid-cols-subgrid gap-y-1'>
               <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
                 <dt className={labelClass}>{t('Used / Remaining')}</dt>
@@ -157,22 +174,24 @@ function ChannelCardComponent({
         </StatusBadgeTypeContext.Provider>
 
         {/* Groups retain their compact, full-width footer. */}
-        <div className='min-w-0'>
-          {groups.length > 0 ? (
-            <div className='-ml-1.5 flex min-w-0 flex-wrap gap-1'>
-              {groups.map((g) => (
-                <GroupBadge
-                  key={g}
-                  group={g}
-                  label={sensitiveVisible ? undefined : SENSITIVE_MASK}
-                  size='sm'
-                />
-              ))}
-            </div>
-          ) : (
-            <span className='text-muted-foreground text-sm'>-</span>
-          )}
-        </div>
+        {showRouting && (
+          <div className='min-w-0'>
+            {groups.length > 0 ? (
+              <div className='-ml-1.5 flex min-w-0 flex-wrap gap-1'>
+                {groups.map((g) => (
+                  <GroupBadge
+                    key={g}
+                    group={g}
+                    label={sensitiveVisible ? undefined : SENSITIVE_MASK}
+                    size='sm'
+                  />
+                ))}
+              </div>
+            ) : (
+              <span className='text-muted-foreground text-sm'>-</span>
+            )}
+          </div>
+        )}
       </div>
     </ChannelRowActionsLayoutContext.Provider>
   )

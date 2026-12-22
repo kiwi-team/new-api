@@ -76,6 +76,9 @@ func InitOptionMap() {
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	common.OptionMap["LogConsumeEnabled"] = strconv.FormatBool(common.LogConsumeEnabled)
+	common.OptionMap[string(common.SaveErrorLog)] = "false"
+	common.OptionMap[string(common.SaveRequestResponse)] = "false"
+	common.OptionMap[string(common.SaveRequestHeaders)] = "false"
 	common.OptionMap[common.RelayRequestGzipEnabledKey] = strconv.FormatBool(common.GetEnvOrDefaultBool(common.RelayRequestGzipEnabledKey, true))
 	common.OptionMap[common.RelayRequestGzipChannelIDsKey] = common.GetEnvOrDefaultString(common.RelayRequestGzipChannelIDsKey, "")
 	gzipLevel, _ := common.ParseRelayRequestGzipLevel(common.GetEnvOrDefaultString(common.RelayRequestGzipLevelKey, ""))
@@ -307,7 +310,7 @@ func validateOptionValue(key string, value string) error {
 		return err
 	}
 	switch key {
-	case common.RelayRequestGzipEnabledKey:
+	case string(common.SaveErrorLog), string(common.SaveRequestResponse), string(common.SaveRequestHeaders), common.RelayRequestGzipEnabledKey:
 		if value != "true" && value != "false" && value != "1" && value != "0" {
 			return common.NewMessage("Invalid parameters")
 		}

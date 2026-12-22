@@ -59,6 +59,12 @@ export function buildSearchParams(
         ...(commonFilters.upstreamRequestId && {
           upstreamRequestId: commonFilters.upstreamRequestId,
         }),
+        ...(commonFilters.messageId?.trim() && {
+          messageId: commonFilters.messageId.trim(),
+        }),
+        ...(commonFilters.upstreamMessageId?.trim() && {
+          upstreamMessageId: commonFilters.upstreamMessageId.trim(),
+        }),
         ...(commonFilters.clientUserId && {
           clientUserId: commonFilters.clientUserId,
         }),

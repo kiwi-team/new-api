@@ -31,8 +31,11 @@ import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { Channel } from '../../types'
+import { ChannelsDialogs } from '../channels-dialogs'
 import { ChannelsProvider } from '../channels-provider'
 import { ChannelsTable } from '../channels-table'
 
@@ -80,12 +83,16 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  useAuthStore.getState().auth.setUser(null)
   localStorage.clear()
   clients.splice(0).forEach((client) => client.clear())
   vi.restoreAllMocks()
 })
 
-async function renderChannelsPage(searchGate: () => Promise<void>) {
+async function renderChannelsPage(
+  searchGate: () => Promise<void>,
+  supplier = false
+) {
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/channel/search') {
       await searchGate()
@@ -108,8 +115,9 @@ async function renderChannelsPage(searchGate: () => Promise<void>) {
     getParentRoute: () => auth,
     path: 'channels/',
     component: () => (
-      <ChannelsProvider>
+      <ChannelsProvider supplier={supplier}>
         <ChannelsTable />
+        {supplier && <ChannelsDialogs />}
       </ChannelsProvider>
     ),
   })
@@ -152,4 +160,20 @@ it('refetches the channel list with the current filters and marks Refresh busy w
   expect(refresh).toHaveAttribute('aria-busy', 'true')
   release()
   await waitFor(() => expect(refresh).toHaveAttribute('aria-busy', 'false'))
+})
+
+it('restricts the supplier view to own channels without requesting group data', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 21, role: ROLE.CHANNEL_PROVIDER, username: 'supplier' })
+  const get = await renderChannelsPage(() => Promise.resolve(), true)
+  expect(get.mock.calls.map(([url]) => url)).toEqual(['/api/channel/search'])
+  expect(get.mock.calls[0][1]?.params).toMatchObject({
+    owner_user_id: 21,
+    group: undefined,
+  })
+  expect(screen.queryByPlaceholderText('Provider ID')).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Group' })
+  ).not.toBeInTheDocument()
 })

@@ -160,6 +160,7 @@ export function buildApiParams(config: {
   searchParams: Record<string, unknown>
   columnFilters?: Array<{ id: string; value: unknown }>
   isAdmin: boolean
+  isRoot?: boolean
 }): GetLogsParams {
   const { page, pageSize, searchParams, columnFilters = [], isAdmin } = config
 
@@ -197,8 +198,14 @@ export function buildApiParams(config: {
     ...(searchParams.requestId
       ? { request_id: String(searchParams.requestId) }
       : {}),
-    ...(searchParams.upstreamRequestId
+    ...(config.isRoot && searchParams.upstreamRequestId
       ? { upstream_request_id: String(searchParams.upstreamRequestId) }
+      : {}),
+    ...(searchParams.messageId
+      ? { message_id: String(searchParams.messageId).trim() }
+      : {}),
+    ...(config.isRoot && searchParams.upstreamMessageId
+      ? { upstream_message_id: String(searchParams.upstreamMessageId).trim() }
       : {}),
     ...(searchParams.clientUserId
       ? { client_user_id: String(searchParams.clientUserId) }
@@ -265,6 +272,7 @@ export async function fetchLogsByCategory(
       searchParams,
       columnFilters,
       isAdmin,
+      isRoot: config.isRoot,
     })
     return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
   }

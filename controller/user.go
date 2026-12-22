@@ -532,7 +532,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 	userSetting := user.GetSetting()
 	permissions := calculateUserPermissions(user.Role)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
-	return map[string]any{
+	data := map[string]any{
 		"id":                user.Id,
 		"username":          user.Username,
 		"uid":               user.Uid,         // 账号自身的 uid(client_user_id)
@@ -566,6 +566,13 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"org_code": user.OrgCode,
 		"org_role": user.OrgRole,
 	}
+	if user.Role == common.RoleChannelProvider {
+		for _, key := range []string{"uid", "related_uids", "group", "quota", "used_quota", "request_count", "aff_code", "aff_count", "aff_quota", "aff_history_quota", "inviter_id", "stripe_customer", "sidebar_modules", "org_code", "org_role", "toio_registered"} {
+			delete(data, key)
+		}
+		data["setting"] = common.GetJsonString(map[string]any{"language": userSetting.Language})
+	}
+	return data
 }
 
 // 计算用户权限的辅助函数
@@ -576,6 +583,9 @@ func calculateUserPermissions(userRole int) map[string]any {
 	// sidebar_settings 控制「左侧边栏个人设置」入口：仅 root 可见可改。
 	// 其余角色拿到 false，前端据此隐藏入口，并跳过用户层 sidebar_modules
 	// 叠加——既然改不了，历史值就不应继续生效。
+	if userRole == common.RoleChannelProvider {
+		return map[string]any{"sidebar_settings": false}
+	}
 	if userRole == common.RoleRootUser {
 		// 超级管理员不需要边栏设置功能
 		permissions["sidebar_settings"] = false
@@ -920,6 +930,10 @@ func UpdateSelf(c *gin.Context) {
 	}
 	// 检查是否是用户设置更新请求 (sidebar_modules 或 language)
 	if sidebarModules, sidebarExists := requestData["sidebar_modules"]; sidebarExists && !passwordRequested {
+		if c.GetInt("role") == common.RoleChannelProvider {
+			common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+			return
+		}
 		userId := c.GetInt("id")
 		user, err := model.GetUserById(userId, false)
 		if err != nil {
@@ -1199,7 +1213,11 @@ func CreateUser(c *gin.Context) {
 	}
 	auditParams := map[string]any{"role": user.Role}
 	// Creating an administrator grants privilege just like promoting one.
-	if user.Role >= common.RoleAdminUser {
+	if user.Role == common.RoleChannelProvider && myRole != common.RoleRootUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	if user.Role >= common.RoleAdminUser || user.Role == common.RoleChannelProvider {
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserCreate, service.AdminUserCreateContext{Role: user.Role})
 		if authorization == nil {
 			return
@@ -1311,6 +1329,10 @@ func ManageUser(c *gin.Context) {
 	myRole := c.GetInt("role")
 	if !canManageTargetRole(myRole, user.Role) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
+		return
+	}
+	if user.Role == common.RoleChannelProvider && (req.Action == "promote" || req.Action == "demote") {
+		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
 	switch req.Action {

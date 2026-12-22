@@ -29,6 +29,8 @@ var (
 	RequestUploadTotalLimit  time.Duration
 )
 
+const defaultHTTP2MaxTransports = 4096
+
 const (
 	RelayRequestGzipEnabledKey    = "RELAY_REQUEST_GZIP_ENABLED"
 	RelayRequestGzipChannelIDsKey = "RELAY_REQUEST_GZIP_CHANNEL_IDS"
@@ -36,8 +38,11 @@ const (
 )
 
 // The startup policy is immutable. Invalid canary input must never expand the rollout.
-var RelayHTTP2IsolationMode = "enforce"
-var RelayHTTP2IsolationChannels map[int]bool
+var (
+	RelayHTTP2MaxTransports     = defaultHTTP2MaxTransports
+	RelayHTTP2IsolationMode     = "enforce"
+	RelayHTTP2IsolationChannels map[int]bool
+)
 
 func ParseHTTP2Isolation(mode, channels string) (string, map[int]bool) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
@@ -221,6 +226,10 @@ func InitEnv() {
 	RelayIdleConnTimeout = GetEnvOrDefault("RELAY_IDLE_CONN_TIMEOUT", 90)
 	RelayHTTP2PingIdleTimeout = GetEnvOrDefault("RELAY_HTTP2_PING_IDLE_TIMEOUT", 0)
 	RelayHTTP2PingTimeout = GetEnvOrDefault("RELAY_HTTP2_PING_TIMEOUT", 15)
+	RelayHTTP2MaxTransports = GetEnvOrDefault("RELAY_HTTP2_MAX_TRANSPORTS", defaultHTTP2MaxTransports)
+	if RelayHTTP2MaxTransports <= 0 {
+		RelayHTTP2MaxTransports = defaultHTTP2MaxTransports
+	}
 	RelayHTTP2IsolationMode, RelayHTTP2IsolationChannels = ParseHTTP2Isolation(
 		GetEnvOrDefaultString("RELAY_HTTP2_ISOLATION_MODE", "enforce"), os.Getenv("RELAY_HTTP2_ISOLATION_CHANNEL_IDS"))
 
@@ -253,8 +262,6 @@ func InitEnv() {
 
 	DeleteErrorLogsEnabled = GetEnvOrDefaultBool("DELETE_ERROR_LOGS_ENABLED", false)
 	ErrorLogBatchSize = GetEnvOrDefault("ERROR_LOG_BATCH_SIZE", 1)
-	SaveErrorLog = GetEnvOrDefaultBool("SAVE_ERROR_LOG", false)
-	SaveRequestHeaders = GetEnvOrDefaultBool("SAVE_REQUEST_HEADERS", true)
 	GlobalStaticRateLimitEnable = GetEnvOrDefaultBool("GLOBAL_STATIC_RATE_LIMIT_ENABLE", false)
 	GlobalStaticRateLimitNum = GetEnvOrDefault("GLOBAL_STATIC_RATE_LIMIT", 1000)
 	GlobalStaticRateLimitDuration = int64(GetEnvOrDefault("GLOBAL_STATIC_RATE_LIMIT_DURATION", 180))

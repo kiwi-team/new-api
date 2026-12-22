@@ -119,7 +119,12 @@ func openWorldTransport(ctx context.Context, info *relaycommon.RelayInfo) (*worl
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/v1beta/interactions/live"
 	addr := u.String()
-	if proxy := info.ChannelSetting.Proxy; proxy != "" {
+	if info.ChannelSetting.PublicHTTPSOnly {
+		if u.Scheme != "wss" {
+			return nil, errors.New("supplier request requires TLS")
+		}
+		d.NetDialContext = service.DialSupplier
+	} else if proxy := info.ChannelSetting.Proxy; proxy != "" {
 		p, err := url.Parse(proxy)
 		if err != nil {
 			return nil, err

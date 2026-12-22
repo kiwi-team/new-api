@@ -366,12 +366,7 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 			request.Host = headers.Get(name)
 		}
 	}
-	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return nil, err
-	}
-	return client.Do(request)
+	return service.ChannelManagementRequest(channel, request)
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
@@ -392,7 +387,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	if channel.Type == constant.ChannelTypeOllama {
 		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
-		models, err := ollama.FetchOllamaModels(baseURL, key)
+		models, err := ollama.FetchOllamaModels(baseURL, key, channel)
 		if err != nil {
 			return nil, err
 		}
@@ -572,12 +567,7 @@ func pluginKeyIndex(channel *model.Channel, key string) int {
 // sendChannelRequest sends a channel management request through the
 // channel's proxy and TLS setting. The caller closes the response body.
 func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Response, error) {
-	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return nil, err
-	}
-	return client.Do(request)
+	return service.ChannelManagementRequest(channel, request)
 }
 
 func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {

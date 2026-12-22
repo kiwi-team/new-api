@@ -1,19 +1,26 @@
 package relay
 
 import (
+	"encoding/base64"
+	"encoding/binary"
+	"image"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gen2brain/vpx/vp8"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtp"
@@ -44,7 +51,7 @@ func TestOpenAIRealtimeConsumeLogBodies(t *testing.T) {
 			require.NoError(t, mainDB.Create(&channel).Error)
 			for _, save := range []string{"true", "false"} {
 				t.Run("save="+save, func(t *testing.T) {
-					t.Setenv("SAVE_REQUEST_RESPONSE", save)
+					testutil.SetLogOption(t, common.SaveRequestResponse, save == "true")
 					runRealtimeLogSession(t, user.Id, channel.Id, requests, responses)
 
 					var entry model.Log
@@ -175,7 +182,31 @@ func TestReactorVideoRTP(t *testing.T) {
 			got = frame.appendPacket(p, lost)
 			require.NotNil(t, got)
 			assert.Equal(t, []byte{3}, got.Data)
+			next := frame.appendPacket(&rtp.Packet{Header: rtp.Header{Timestamp: 22000, Marker: true}, Payload: []byte{tc.head | tc.tail, 4}}, 1)
+			require.NotNil(t, next)
+			assert.False(t, frame.needsKeyframe)
 		})
+	}
+}
+
+func TestReactorRetransmission(t *testing.T) {
+	var q reactorRTPQueue
+	start := time.Now()
+	q.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 40}})
+	q.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 42}})
+	p, _ := q.pop(start, false)
+	require.NotNil(t, p)
+	p, _ = q.pop(start, false)
+	require.Nil(t, p)
+	afterRTT := start.Add(350 * time.Millisecond)
+	p, _ = q.pop(afterRTT, false)
+	require.Nil(t, p)
+	q.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 41}})
+	for _, want := range []uint16{41, 42} {
+		p, lost := q.pop(afterRTT, false)
+		require.NotNil(t, p)
+		assert.Equal(t, want, p.SequenceNumber)
+		assert.Zero(t, lost)
 	}
 }
 
@@ -195,6 +226,8 @@ func TestReactorRTPGap(t *testing.T) {
 	require.NotNil(t, p)
 	assert.Equal(t, uint16(2), lost)
 	assert.Nil(t, frame.appendPacket(p, lost))
+	assert.True(t, frame.needsKeyframe)
+	assert.EqualValues(t, 1, frame.damaged)
 	q.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 102}})
 	q.push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 104}})
 	p, lost = q.pop(now.Add(time.Second), false)
@@ -205,6 +238,240 @@ func TestReactorRTPGap(t *testing.T) {
 	assert.Equal(t, []byte{14}, got.Data)
 	p, _ = q.pop(now, true)
 	assert.Nil(t, p)
+}
+
+// Simulate a blocked socket deterministically. The reader can still observe
+// the model's terminal response before the client accepts the first JPEG.
+type stalledWorldClient struct {
+	failure   error
+	writing   chan struct{}
+	resume    chan struct{}
+	sequences []uint32
+	payloads  []byte
+}
+
+func (c *stalledWorldClient) SetWriteDeadline(time.Time) error { return nil }
+func (c *stalledWorldClient) Close() error                     { return nil }
+func (c *stalledWorldClient) WriteMessage(_ int, data []byte) error {
+	if len(c.sequences) == 0 {
+		close(c.writing)
+		<-c.resume
+		if c.failure != nil {
+			return c.failure
+		}
+	}
+	c.sequences = append(c.sequences, binary.BigEndian.Uint32(data[4:8]))
+	c.payloads = append(c.payloads, data[16])
+	return nil
+}
+
+func TestReactorSlowDownload(t *testing.T) {
+	r, err := newReactorWorld(t.Context(), &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "http://127.0.0.1"}})
+	require.NoError(t, err)
+	defer r.cancel()
+	r.setLive(true)
+	client := &stalledWorldClient{writing: make(chan struct{}), resume: make(chan struct{})}
+	w := newWorldWriter(client, r, "test", "binary")
+	w.spool.dir = t.TempDir()
+	start := time.Now()
+	// A full 120-second backlog must fit even when the socket stalls.
+	// The payload marker also catches incorrect file offsets.
+	const frames = 120 * 24
+	for i := range frames {
+		packet := []byte{byte(i)}
+		r.emitMedia("video", &media.Sample{Timestamp: start.Add(time.Duration(i) * time.Second / 24), PacketTimestamp: uint32(i * 3750)}, packet)
+		require.Zero(t, r.video.dropped.Load())
+		frame, err := r.receive()
+		require.NoError(t, err)
+		require.NoError(t, w.send(worldWrite{kind: 1, data: frame.Data, seq: frame.mediaSequence, started: start}))
+		if i == 0 {
+			<-client.writing
+		}
+	}
+	r.end(worldProviderEvent{Type: "ended", Reason: "max_duration"})
+	terminal, err := r.receive()
+	require.NoError(t, err)
+	assert.Equal(t, "ended", terminal.Type)
+	assert.Zero(t, r.video.dropped.Load())
+	close(client.resume)
+	var stats worldMediaStats
+	require.NoError(t, w.finish(&stats, false))
+	assert.EqualValues(t, frames, stats.VideoFrames)
+	assert.Positive(t, stats.SpooledBytes)
+	assert.Zero(t, stats.DroppedVideo)
+	assert.Zero(t, r.queuedBytes.Load())
+	require.Len(t, client.sequences, frames)
+	for i, v := range client.sequences {
+		require.EqualValues(t, i, v)
+		require.Equal(t, byte(i), client.payloads[i])
+	}
+	files, err := os.ReadDir(w.spool.dir)
+	require.NoError(t, err)
+	assert.Empty(t, files)
+}
+
+func TestReactorSpoolFailures(t *testing.T) {
+	for _, scenario := range []string{"unwritable", "read error", "disconnect", "limit"} {
+		t.Run(scenario, func(t *testing.T) {
+			r, err := newReactorWorld(t.Context(), &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "http://127.0.0.1"}})
+			require.NoError(t, err)
+			defer r.cancel()
+			r.setLive(true)
+			client := &stalledWorldClient{writing: make(chan struct{}), resume: make(chan struct{})}
+			w := newWorldWriter(client, r, "test", "binary")
+			dir := t.TempDir()
+			w.spool.dir = filepath.Join(dir, "cache")
+			if scenario == "unwritable" {
+				require.NoError(t, os.WriteFile(w.spool.dir, []byte("keep"), 0600))
+			}
+			if scenario == "limit" {
+				w.spool.size = worldSpoolLimit
+			}
+			start := time.Now()
+			// Reuse immutable media, exceeding the memory budget by bytes,
+			// long before reaching the packet count limit.
+			packet := make([]byte, 1<<20)
+			submitted := 0
+			for i := range 65 {
+				r.emitMedia("video", &media.Sample{Timestamp: start.Add(time.Duration(i) * time.Second / 24), PacketTimestamp: uint32(i * 3750)}, packet)
+				require.Zero(t, r.video.dropped.Load())
+				e, err := r.receive()
+				require.NoError(t, err)
+				submitted++
+				if err = w.send(worldWrite{kind: 1, data: e.Data, seq: e.mediaSequence, started: start}); err != nil {
+					require.ErrorIs(t, err, errWorldSpool)
+					break
+				}
+				if i == 0 {
+					<-client.writing
+				}
+			}
+			file := w.spool.file
+			if scenario == "read error" {
+				require.NotNil(t, file)
+				require.NoError(t, file.Truncate(0))
+			}
+			if scenario == "disconnect" {
+				require.NotNil(t, file)
+				client.failure = os.ErrDeadlineExceeded
+			}
+			close(client.resume)
+			var stats worldMediaStats
+			err = w.finish(&stats, false)
+			if scenario == "disconnect" {
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+				assert.Equal(t, "write_timeout", stats.WriteError)
+			} else {
+				require.ErrorIs(t, err, errWorldSpool)
+				assert.Equal(t, "media_cache_failed", stats.WriteError)
+			}
+			assert.EqualValues(t, submitted, uint64(stats.VideoFrames)+stats.DroppedVideo)
+			assert.Positive(t, stats.DroppedVideo)
+			assert.Zero(t, r.queuedBytes.Load())
+			if file != nil {
+				_, err = file.Stat()
+				assert.ErrorIs(t, err, os.ErrClosed)
+				assert.NoFileExists(t, file.Name())
+			}
+		})
+	}
+}
+
+func TestWorldSpoolIsolationAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	a, b := worldSpool{dir: dir}, worldSpool{dir: dir}
+	defer b.close()
+	require.NoError(t, a.store(&worldWrite{data: []byte("first")}))
+	require.NoError(t, b.store(&worldWrite{data: []byte("second")}))
+	assert.NotEqual(t, a.file.Name(), b.file.Name())
+	a.close()
+	stale := filepath.Join(dir, ".world-media-123.tmp")
+	recent := filepath.Join(dir, ".world-media-456.tmp")
+	log := filepath.Join(dir, "oneapi.log")
+	for _, path := range []string{stale, recent, log} {
+		require.NoError(t, os.WriteFile(path, []byte("x"), 0600))
+	}
+	now := time.Now()
+	for _, path := range []string{stale, log} {
+		require.NoError(t, os.Chtimes(path, now.Add(-2*time.Hour), now.Add(-2*time.Hour)))
+	}
+	cleanWorldSpools(dir, now)
+	assert.NoFileExists(t, stale)
+	assert.FileExists(t, recent)
+	assert.FileExists(t, log)
+	data := make([]byte, 6)
+	_, err := b.file.ReadAt(data, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "second", string(data))
+}
+
+func TestReactorWriteTimeout(t *testing.T) {
+	r, err := newReactorWorld(t.Context(), &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "http://127.0.0.1"}})
+	require.NoError(t, err)
+	defer r.cancel()
+	r.setLive(true)
+	client := &stalledWorldClient{writing: make(chan struct{}), resume: make(chan struct{}), failure: os.ErrDeadlineExceeded}
+	w := newWorldWriter(client, r, "test", "binary")
+	start := time.Now()
+	for i, name := range []string{"video", "audio"} {
+		r.emitMedia(name, &media.Sample{Timestamp: start}, []byte{1})
+		frame, err := r.receive()
+		require.NoError(t, err)
+		require.NoError(t, w.send(worldWrite{kind: byte(i + 1), data: frame.Data, started: start}))
+	}
+	<-client.writing
+	close(client.resume)
+	var stats worldMediaStats
+	require.ErrorIs(t, w.finish(&stats, false), os.ErrDeadlineExceeded)
+	assert.Equal(t, "write_timeout", stats.WriteError)
+	assert.Zero(t, stats.VideoFrames)
+	assert.Zero(t, stats.AudioChunks)
+	assert.EqualValues(t, 1, stats.DroppedVideo)
+	assert.EqualValues(t, 1, stats.DroppedAudio)
+}
+
+func TestReactorPredictionRecovery(t *testing.T) {
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer pc.Close()
+	im := image.NewYCbCr(image.Rect(0, 0, 832, 480), image.YCbCrSubsampleRatio420)
+	enc := vp8.Encoder{}
+	key8, err := enc.Encode(&vp8.Picture{Width: 832, Height: 480, YStride: im.YStride, UVStride: im.CStride, Y: im.Y, U: im.Cb, V: im.Cr}, vp8.EncodeOptions{Quality: 40})
+	require.NoError(t, err)
+	// One 832x480 neutral VP9 picture and its inter frame from libvpx.
+	key9, err := base64.StdEncoding.DecodeString("gkmDQgAz8B32ADgkHBhKEABQYfI7JoBc0e4AAAAAABUTuBuSSg6I8iPIjx48ePH2vRHmvAATuBuSO/MNESRHjx48eHHjx53OO0VDIA==")
+	require.NoError(t, err)
+	inter9, err := base64.StdEncoding.DecodeString("hgBAkpwAUAEAA4AmrKI3mgAAAAAABVkLEs0AWQsJ1lA=")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		codec      string
+		key, inter []byte
+	}{
+		{webrtc.MimeTypeVP8, key8, []byte{1, 0, 0}},
+		{webrtc.MimeTypeVP9, key9, inter9},
+	} {
+		t.Run(tc.codec, func(t *testing.T) {
+			r := &reactorWorld{ctx: t.Context(), events: make(chan worldProviderEvent, 10), coordinator: reactorCoordinator{model: constant.ReactorHaloModel}}
+			r.setLive(true)
+			start := time.Now()
+			frames := make(chan reactorPicture, 8)
+			// First lose a reference in assembly. After recovering, inject
+			// a decoder failure and verify that predictions are gated again.
+			for i, b := range [][]byte{tc.key, tc.inter, tc.key, {0xff}, tc.inter, tc.key} {
+				frames <- reactorPicture{brokenReference: i == 1, sample: &media.Sample{Timestamp: start.Add(time.Duration(i) * time.Second / 24), PacketTimestamp: uint32(i * 3750), Data: b}}
+			}
+			close(frames)
+			r.decodeVideo(pc, 1, tc.codec, frames)
+			require.Len(t, r.events, 3)
+			for _, want := range []uint64{0, 83333, 208333} {
+				e := <-r.events
+				assert.Equal(t, want, e.mediaTimeUS)
+			}
+			assert.EqualValues(t, 2, r.videoRecovered.Load())
+			assert.EqualValues(t, 2, r.videoSkipped.Load())
+			assert.EqualValues(t, 1, r.videoErrors.Load())
+		})
+	}
 }
 
 func TestReactorDurationDrain(t *testing.T) {
@@ -290,12 +557,12 @@ func TestReactorMediaBackpressure(t *testing.T) {
 	t.Cleanup(r.cancel)
 	r.setLive(true)
 	start := time.Now()
-	// A stalled consumer can recover two full seconds of both tracks. Only
+	// A stalled consumer can recover ten full seconds of both tracks. Only
 	// the extra half second should overflow, with room left for control events.
-	for i := range 60 {
+	for i := range 252 {
 		r.emitMedia("video", &media.Sample{PacketTimestamp: uint32(i * 3750), Timestamp: start.Add(time.Duration(i) * time.Second / 24)}, []byte{1})
 	}
-	for i := range 125 {
+	for i := range 525 {
 		r.emitMedia("audio", &media.Sample{PacketTimestamp: uint32(i * 960), Timestamp: start.Add(time.Duration(i) * 20 * time.Millisecond)}, []byte{2})
 	}
 	r.emit(worldProviderEvent{Type: "chunk_complete"})
@@ -307,27 +574,29 @@ func TestReactorMediaBackpressure(t *testing.T) {
 			break
 		}
 		if e.Type == "video" {
+			r.releaseMedia(1, len(e.Data))
 			assert.Equal(t, video, e.mediaSequence)
 			video++
 		} else {
+			r.releaseMedia(2, len(e.Data))
 			assert.Equal(t, audio, e.mediaSequence)
 			audio++
 		}
 	}
-	assert.Equal(t, uint32(48), video)
-	assert.Equal(t, uint32(100), audio)
+	assert.Equal(t, uint32(240), video)
+	assert.Equal(t, uint32(500), audio)
 	assert.Equal(t, uint64(12), r.video.dropped.Load())
 	assert.Equal(t, uint64(25), r.audio.dropped.Load())
-	resumed := start.Add(2500 * time.Millisecond)
-	r.emitMedia("video", &media.Sample{PacketTimestamp: 225000, Timestamp: resumed}, []byte{1})
-	r.emitMedia("audio", &media.Sample{PacketTimestamp: 120000, Timestamp: resumed}, []byte{2})
+	resumed := start.Add(10500 * time.Millisecond)
+	r.emitMedia("video", &media.Sample{PacketTimestamp: 945000, Timestamp: resumed}, []byte{1})
+	r.emitMedia("audio", &media.Sample{PacketTimestamp: 504000, Timestamp: resumed}, []byte{2})
 	r.emit(worldProviderEvent{Type: "ended"})
 	close(r.done)
-	for _, want := range []uint32{60, 125} {
+	for _, want := range []uint32{252, 525} {
 		e, err := r.receive()
 		require.NoError(t, err)
 		assert.Equal(t, want, e.mediaSequence)
-		assert.Equal(t, uint64(2_500_000), e.mediaTimeUS)
+		assert.Equal(t, uint64(10_500_000), e.mediaTimeUS)
 	}
 	end, err := r.receive()
 	require.NoError(t, err)

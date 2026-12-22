@@ -25,6 +25,7 @@ import { deleteClientUserQuota } from '../api'
 import { ClientUserQuotaMutateDialog } from './client-user-quota-mutate-dialog'
 import { useClientUserQuota } from './client-user-quota-provider'
 import { ProjectBudgetDialog } from './project-budget-dialog'
+import { UIDRefundDialog } from './uid-refund-dialog'
 
 export function ClientUserQuotaDialogs() {
   const { t } = useTranslation()
@@ -72,6 +73,13 @@ export function ClientUserQuotaDialogs() {
         />
       )}
 
+      {open === 'refund' && currentRow && (
+        <UIDRefundDialog
+          uid={currentRow.client_user_id}
+          onSaved={closeDialog}
+          onClose={closeDialog}
+        />
+      )}
       {open === 'project-budget' && currentRow && (
         <ProjectBudgetDialog
           open

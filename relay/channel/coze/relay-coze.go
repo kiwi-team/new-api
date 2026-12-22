@@ -56,7 +56,7 @@ func cozeChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	var response dto.TextResponse
 	var cozeResponse CozeChatDetailResponse
 	response.Model = info.UpstreamModelName
-	err = json.Unmarshal(responseBody, &cozeResponse)
+	err = common.Unmarshal(responseBody, &cozeResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -72,12 +72,15 @@ func cozeChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Res
 	response.Id = helper.GetResponseID(c)
 
 	var responseContent json.RawMessage
+	var messageID string
 	for _, data := range cozeResponse.Data {
 		if data.Type == "answer" {
+			messageID = data.Id
 			responseContent = data.Content
 			response.Created = data.CreatedAt
 		}
 	}
+	common.RecordUpstreamMessageID(c, messageID)
 	// 添加 response.Choices
 	response.Choices = []dto.OpenAITextResponseChoice{
 		{
@@ -171,12 +174,13 @@ func handleCozeEvent(c *gin.Context, event string, data string, responseText *st
 	case "conversation.message.delta":
 		// 将 data 解析为 CozeChatV3MessageDetail
 		var messageData CozeChatV3MessageDetail
-		err := json.Unmarshal([]byte(data), &messageData)
+		err := common.UnmarshalJsonStr(data, &messageData)
 		if err != nil {
 			common.SysLog(common.LogText("error_unmarshalling_stream_response: %s", err.Error()))
 			return
 		}
 
+		common.RecordUpstreamMessageID(c, messageData.Id)
 		var content string
 		err = json.Unmarshal(messageData.Content, &content)
 		if err != nil {

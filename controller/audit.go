@@ -55,6 +55,7 @@ var auditContentTemplates = map[string]string{
 	"option.passkey_domains_blocked":   "Passkey domain change blocked: ${domains}; affected ${known}; unknown ${unknown}",
 	"option.passkey_domains_failed":    "Passkey domain update failed",
 
+	"uid.refund":              "Refunded UID ${uid} consumption (refund ${refund_no})",
 	"usage.adjustment_create": "Created usage adjustment ${adjustment_id} for key ${token_id}, model ${model_name}, date ${date}",
 	"usage.adjustment_revert": "Reverted usage adjustment ${adjustment_id} for key ${token_id}, model ${model_name}, date ${date}",
 

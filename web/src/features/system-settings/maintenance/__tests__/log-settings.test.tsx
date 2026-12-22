@@ -43,6 +43,9 @@ function Fixture() {
           defaultValues={{
             UserLogQueryLimitDays: 14,
             LogConsumeEnabled: true,
+            SAVE_ERROR_LOG: false,
+            SAVE_REQUEST_RESPONSE: true,
+            SAVE_REQUEST_HEADERS: false,
             'log_setting.user_export_enabled': true,
             'log_setting.max_range_days': 30,
             'system_task_setting.retention_days': 30,
@@ -93,7 +96,7 @@ test('the page shows the log modules in order, each with its own controls', asyn
     'Server Log Management',
   ])
   const recording = screen.getByRole('group', { name: 'Log recording' })
-  expect(within(recording).getAllByRole('switch')).toHaveLength(1)
+  expect(within(recording).getAllByRole('switch')).toHaveLength(4)
   expect(
     within(recording).getByRole('switch', { name: 'Record quota usage' })
   ).toBeVisible()
@@ -157,6 +160,41 @@ test('confirming a history cleanup starts the task and shows its progress in tha
   expect(
     within(cleanup).getByRole('button', { name: 'Cleaning...' })
   ).toBeDisabled()
+})
+
+test('the three capture switches save independently without changing quota logging', async () => {
+  const user = userEvent.setup()
+  await renderSettings()
+  const recording = within(screen.getByRole('group', { name: 'Log recording' }))
+  const errors = recording.getByRole('switch', { name: 'Save error logs' })
+  const bodies = recording.getByRole('switch', {
+    name: 'Save request and response bodies',
+  })
+  const headers = recording.getByRole('switch', {
+    name: 'Save request headers',
+  })
+  expect(errors).not.toBeChecked()
+  expect(bodies).toBeChecked()
+  expect(headers).not.toBeChecked()
+
+  await user.click(errors)
+  await user.click(bodies)
+  await user.click(headers)
+  await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(3))
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'SAVE_ERROR_LOG',
+    value: true,
+  })
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'SAVE_REQUEST_RESPONSE',
+    value: false,
+  })
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    key: 'SAVE_REQUEST_HEADERS',
+    value: true,
+  })
 })
 
 test('saving sends only the log export settings that changed', async () => {

@@ -111,6 +111,31 @@ export function ChannelsPrimaryButtons() {
     setBatchMode(checked)
   }
 
+  const createButton = (
+    <Tooltip>
+      <TooltipTrigger render={<span className='inline-flex' />}>
+        <Button
+          onClick={() => {
+            if (!canEditSensitive) return
+            setCurrentRow(null)
+            setOpen('create-channel')
+          }}
+          disabled={!canEditSensitive}
+        >
+          <Plus className='h-4 w-4' />
+          <span className='max-sm:hidden'>{t('Create Channel')}</span>
+          <span className='sm:hidden'>{t('Create')}</span>
+        </Button>
+      </TooltipTrigger>
+      {!canEditSensitive && (
+        <TooltipContent>
+          {t('No permission to perform this action')}
+        </TooltipContent>
+      )}
+    </Tooltip>
+  )
+  if (currentUser?.role === ROLE.CHANNEL_PROVIDER) return createButton
+
   return (
     <>
       <div className='flex flex-wrap items-center gap-2'>
@@ -163,28 +188,7 @@ export function ChannelsPrimaryButtons() {
           }}
         />
 
-        {/* Create Channel */}
-        <Tooltip>
-          <TooltipTrigger render={<span className='inline-flex' />}>
-            <Button
-              onClick={() => {
-                if (!canEditSensitive) return
-                setCurrentRow(null)
-                setOpen('create-channel')
-              }}
-              disabled={!canEditSensitive}
-            >
-              <Plus className='h-4 w-4' />
-              <span className='max-sm:hidden'>{t('Create Channel')}</span>
-              <span className='sm:hidden'>{t('Create')}</span>
-            </Button>
-          </TooltipTrigger>
-          {!canEditSensitive && (
-            <TooltipContent>
-              {t('No permission to perform this action')}
-            </TooltipContent>
-          )}
-        </Tooltip>
+        {createButton}
 
         {/* More Actions */}
         <DropdownMenu>

@@ -175,6 +175,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       const result = await fetchLogsByCategory({
         logCategory,
         isAdmin,
+        isRoot,
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,

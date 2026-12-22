@@ -42,7 +42,8 @@ import {
 import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
 import { LogFilterCombobox } from '@/features/usage-logs/components/log-filter-combobox'
 import { useDebounce } from '@/hooks/use-debounce'
-import { formatTimestampToDate } from '@/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatRequestBodySize, formatTimestampToDate } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -61,7 +62,8 @@ const route = getRouteApi('/_authenticated/error-logs/')
 const PAGE_SIZE = 20
 
 export function ErrorLogsPage() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const search = route.useSearch()
   const navigate = route.useNavigate()
@@ -81,6 +83,9 @@ export function ErrorLogsPage() {
   )
   const [modelName, setModelName] = useState('')
   const [requestId, setRequestId] = useState('')
+  const [messageId, setMessageId] = useState('')
+  const [upstreamRequestId, setUpstreamRequestId] = useState('')
+  const [upstreamMessageId, setUpstreamMessageId] = useState('')
   const [logId, setLogId] = useState('')
   const [ip, setIp] = useState('')
   const [channelId, setChannelId] = useState('')
@@ -147,6 +152,11 @@ export function ErrorLogsPage() {
       : undefined,
     model_name: modelName.trim(),
     request_id: requestId.trim(),
+    message_id: messageId.trim(),
+    ...(isRoot && {
+      upstream_request_id: upstreamRequestId.trim(),
+      upstream_message_id: upstreamMessageId.trim(),
+    }),
     id: logId.trim(),
     ip: ip.trim(),
     channel: Number.parseInt(channelId, 10) || undefined,
@@ -260,6 +270,45 @@ export function ErrorLogsPage() {
                   onChange={(event) => setRequestId(event.target.value)}
                 />
               </div>
+              <div className='grid gap-1.5'>
+                <Label htmlFor='el-message'>{t('Message ID')}</Label>
+                <Input
+                  id='el-message'
+                  className='w-48'
+                  value={messageId}
+                  onChange={(event) => setMessageId(event.target.value)}
+                />
+              </div>
+              {isRoot && (
+                <>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-upstream-request'>
+                      {t('Upstream Request ID')}
+                    </Label>
+                    <Input
+                      id='el-upstream-request'
+                      className='w-48'
+                      value={upstreamRequestId}
+                      onChange={(event) =>
+                        setUpstreamRequestId(event.target.value)
+                      }
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-upstream-message'>
+                      {t('Upstream Message ID')}
+                    </Label>
+                    <Input
+                      id='el-upstream-message'
+                      className='w-48'
+                      value={upstreamMessageId}
+                      onChange={(event) =>
+                        setUpstreamMessageId(event.target.value)
+                      }
+                    />
+                  </div>
+                </>
+              )}
               <div className='grid w-48 gap-1.5'>
                 <Label htmlFor='el-channel'>{t('Channel ID')}</Label>
                 <LogFilterCombobox
@@ -410,6 +459,12 @@ export function ErrorLogsPage() {
                     id: 'latency',
                     header: t('Latency'),
                     cell: (log) => formatUseTime(log.use_time_ms),
+                  },
+                  {
+                    id: 'request-body-size',
+                    header: t('Request body size'),
+                    cell: (log) =>
+                      formatRequestBodySize(log.request_body_size, locale),
                   },
                   {
                     id: 'client-uid',

@@ -43,6 +43,11 @@ func TestRaceResponseWriterWaitsForMeaningfulSSEData(t *testing.T) {
 	assert.Equal(t, 11, winner.channelId)
 	assert.Equal(t, "winner", child.GetString(common.KeyChannelRaceResult))
 	assert.Contains(t, recorder.Body.String(), `data: {"ok":true}`)
+	for _, part := range []string{"event: message_start\nda", "ta: {\"type\":\"message_start\",", `"message":{"id":"msg-1"}}`, "\n\n"} {
+		_, err = writer.WriteString(part)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, "msg-1", common.GetResponseIDs(child).MessageID)
 }
 
 func TestRaceBufferedHeartbeatBeforeUpstreamRejection(t *testing.T) {
@@ -75,14 +80,16 @@ func TestRaceResponseWriterOnlyForwardsOneWinner(t *testing.T) {
 	secondContext := parent.Copy()
 	second := newRaceResponseWriter(parent.Writer, coordinator, state, "req-1", raceWinner{index: 1, channelId: 12, done: make(chan struct{})}, secondContext)
 
-	_, err := first.WriteString(`{"channel":11}`)
+	_, err := first.WriteString(`{"channel":11,"id":"chat-11"}`)
 	require.NoError(t, err)
-	_, err = second.WriteString(`{"channel":12}`)
+	_, err = second.WriteString(`{"channel":12,"id":"chat-12"}`)
 	require.NoError(t, err)
 
-	assert.JSONEq(t, `{"channel":11}`, recorder.Body.String())
+	assert.JSONEq(t, `{"channel":11,"id":"chat-11"}`, recorder.Body.String())
 	assert.Equal(t, "winner", firstContext.GetString(common.KeyChannelRaceResult))
 	assert.Equal(t, "loser", secondContext.GetString(common.KeyChannelRaceResult))
+	assert.Equal(t, "chat-11", common.GetResponseIDs(firstContext).MessageID)
+	assert.Empty(t, common.GetResponseIDs(secondContext).MessageID)
 }
 
 func TestModelOutputMappingResponseWriterRewritesAllResponseFormats(t *testing.T) {

@@ -76,6 +76,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
   const filter =
     !props.canBindPlugin && selectedFilter === 'plugin' ? 'all' : selectedFilter
   const keyword = search.trim().toLocaleLowerCase()
+  const language = i18n.language
   const options = useMemo(() => {
     const availablePlugins =
       props.canBindPlugin && !props.loading && !props.failed
@@ -126,10 +127,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
             label: plugin.name,
             target: { kind: 'plugin', key: plugin.key },
             plugin,
-            description: resolveLocalizedText(
-              plugin.description,
-              i18n.language
-            ),
+            description: resolveLocalizedText(plugin.description, language),
             searchText: `${plugin.name} ${plugin.key} ${pluginAliases.get(plugin.key) ?? ''}`,
           })
         }
@@ -153,10 +151,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
         )
         const extensionSummary = extensions
           .map((plugin) =>
-            [
-              plugin.name,
-              resolveLocalizedText(plugin.description, i18n.language),
-            ]
+            [plugin.name, resolveLocalizedText(plugin.description, language)]
               .filter(Boolean)
               .join(' · ')
           )
@@ -183,7 +178,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
     )
   }, [
     filter,
-    i18n.language,
+    language,
     keyword,
     props.isCreating,
     props.canBindPlugin,

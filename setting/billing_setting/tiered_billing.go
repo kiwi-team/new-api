@@ -240,6 +240,7 @@ func SmokeTestModelExpr(modelName, exprStr string) error {
 	}
 	return SmokeTestTaskExpr(exprStr, map[string]jsplugin.UsageFieldSchema{
 		"price_scope":        {Type: "string", Enum: []string{"international", "global"}},
+		"region":             {Type: "string", Enum: []string{"cn-beijing", "ap-southeast-1", "us-east-1", "custom"}},
 		"world_creations":    {Type: "number", Unit: "count"},
 		"experience_seconds": {Type: "number", Unit: "second"},
 	})

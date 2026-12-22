@@ -33,18 +33,20 @@ type Log struct {
 	UseTime          int    `json:"use_time" gorm:"default:0"`
 	// FirstTokenMs 首字延迟（毫秒），来源于 other.frt，仅流式请求有意义（非流式为 0）。
 	// 单独成列以便监控面板做跨库聚合/分位数，避免解析 other JSON。
-	FirstTokenMs int    `json:"first_token_ms" gorm:"default:0"`
-	IsStream     bool   `json:"is_stream"`
-	ChannelId    int    `json:"channel" gorm:"index"`
-	ChannelName  string `json:"channel_name" gorm:"->"`
-	TokenId      int    `json:"token_id" gorm:"default:0;index"`
-	Group        string `json:"group" gorm:"index"`
-	Ip           string `json:"ip" gorm:"index;default:''"`
-	RequestId    string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
-	RaceResult   string `json:"race_result,omitempty" gorm:"type:varchar(10);default:''"`
-	// UpstreamRequestId 记录上游返回的 request id，便于按上游工单追踪。
+	FirstTokenMs      int      `json:"first_token_ms" gorm:"default:0"`
+	IsStream          bool     `json:"is_stream"`
+	ChannelId         int      `json:"channel" gorm:"index"`
+	ChannelName       string   `json:"channel_name" gorm:"->"`
+	TokenId           int      `json:"token_id" gorm:"default:0;index"`
+	Group             string   `json:"group" gorm:"index"`
+	Ip                string   `json:"ip" gorm:"index;default:''"`
+	RequestId         string   `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
+	RaceResult        string   `json:"race_result,omitempty" gorm:"type:varchar(10);default:''"`
+	MessageId         string   `json:"message_id,omitempty" gorm:"type:varchar(191);index:idx_logs_message_id;default:''"`
+	UpstreamMessageId string   `json:"upstream_message_id,omitempty" gorm:"type:varchar(191);index:idx_logs_upstream_message_id;default:''"`
 	UpstreamRequestId string   `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other             string   `json:"other"`
+	RequestBodySize   *int64   `json:"request_body_size"`
 	Request           string   `json:"request"` // Infer MySQL longtext and PostgreSQL/SQLite text for full payloads.
 	Response          string   `json:"response"`
 	ClientUserId      string   `json:"client_user_id" gorm:"index:idx_client_user_id,default:''"`
@@ -403,13 +405,19 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 	}
 }
 
+func requestLogHeaders(c *gin.Context) *LogJSON {
+	if !common.SaveRequestHeaders.Enabled() {
+		return nil
+	}
+	return normalizeJsonbString(common.GetContextKeyString(c, constant.ContextKeyHeader))
+}
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
-	isStream bool, group string, upstreamRequestId string, other *LogOther) {
+	isStream bool, group string, ids common.ResponseIDs, other *LogOther) {
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	extra := common.GetContextKeyString(c, constant.ContextKeyExtra)
-	header := common.GetContextKeyString(c, constant.ContextKeyHeader)
 	sessionId := common.GetContextKeyString(c, constant.ContextKeyClaudeSessionId)
 	otherStr := other.JSONString()
 	log := &Log{
@@ -430,11 +438,14 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		Group:             group,
 		Ip:                c.ClientIP(),
 		RequestId:         requestId,
+		RequestBodySize:   common.RequestBodySize(c),
 		Other:             otherStr,
 		SessionId:         sessionId,
-		UpstreamRequestId: upstreamRequestId,
+		UpstreamRequestId: ids.UpstreamRequestID,
+		MessageId:         ids.MessageID,
+		UpstreamMessageId: ids.UpstreamMessageID,
 		Extra:             normalizeJsonbString(extra),
-		Header:            normalizeJsonbString(header),
+		Header:            requestLogHeaders(c),
 	}
 	err := createLog(log)
 	if err != nil {
@@ -477,8 +488,11 @@ type RecordConsumeLogParams struct {
 }
 
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
+	// A long-running stream may have started before capture was turned off.
 	response := strings.TrimSpace(params.Response)
-	if clientResponse, ok := common.GetContextKeyType[fmt.Stringer](c, constant.ContextKeyClientResponseForLog); ok {
+	if !common.SaveRequestResponse.Enabled() {
+		params.Request, params.Response, response = "", "", ""
+	} else if clientResponse, ok := common.GetContextKeyType[fmt.Stringer](c, constant.ContextKeyClientResponseForLog); ok {
 		// Preserve SSE framing. SDK channels can supply a fallback when no HTTP bytes were written.
 		if body := clientResponse.String(); body != "" {
 			params.Response, response = body, body
@@ -498,7 +512,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	if requestId == "" {
 		requestId = c.GetString(common.RequestIdKey)
 	}
-	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+	ids := common.GetResponseIDs(c)
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	content := other.setContent(params.Content)
@@ -522,7 +536,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		if other != nil {
 			cacheWrites, _ = other.public["cache_creation_tokens"].(int)
 		}
-		LogQuotaData(&LogQuotaDataCache{
+		recordSettledQuotaData(&LogQuotaDataCache{
 			EventID:                     quotaEventID,
 			UserId:                      userId,
 			Username:                    username,
@@ -553,7 +567,6 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		return
 	}
 	extra := common.GetContextKeyString(c, constant.ContextKeyExtra)
-	header := common.GetContextKeyString(c, constant.ContextKeyHeader)
 	log := &Log{
 		UserId:            userId,
 		Username:          username,
@@ -573,6 +586,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		Group:             params.Group,
 		Ip:                c.ClientIP(),
 		Other:             otherStr,
+		RequestBodySize:   common.RequestBodySize(c),
 		Request:           sanitizeLogBody(params.Request),
 		Response:          sanitizeForPGText(response),
 		ClientUserId:      params.ClientUserId,
@@ -584,8 +598,10 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		PlanId:            params.PlanId,
 		Usage:             params.Usage,
 		Extra:             normalizeJsonbString(extra),
-		Header:            normalizeJsonbString(header),
-		UpstreamRequestId: upstreamRequestId,
+		Header:            requestLogHeaders(c),
+		UpstreamRequestId: ids.UpstreamRequestID,
+		MessageId:         ids.MessageID,
+		UpstreamMessageId: ids.UpstreamMessageID,
 	}
 	if err := createLog(log); err != nil {
 		logger.LogError(c, "failed to record consume log: "+err.Error())
@@ -639,7 +655,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		if nodeName == "" {
 			nodeName = common.NodeName
 		}
-		LogQuotaData(&LogQuotaDataCache{
+		recordSettledQuotaData(&LogQuotaDataCache{
 			EventID:        params.EventID,
 			UserId:         params.UserId,
 			Username:       username,
@@ -703,6 +719,8 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+	MessageId         string
+	UpstreamMessageId string
 	ClientUserId      string
 	MtSessionId       string
 	TraceId           string
@@ -710,6 +728,24 @@ type LogFilter struct {
 	SessionId         string
 	ScopeUIDs         []string // Server-derived authorized UID scope, never read from query parameters.
 	Export            bool     // Legacy root-only raw export.
+}
+
+func applyMessageIDFilters(tx *gorm.DB, messageID, upstreamMessageID string) *gorm.DB {
+	for _, field := range []struct{ column, id string }{
+		{"message_id", messageID},
+		{"upstream_message_id", upstreamMessageID},
+	} {
+		if field.id == "" {
+			continue
+		}
+		tx = tx.Where(field.column+" = ?", field.id)
+		if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+			// Retain the indexed lookup and check the exact bytes even with
+			// a case-insensitive default collation.
+			tx = tx.Where("CAST("+field.column+" AS BINARY) = ?", field.id)
+		}
+	}
+	return tx
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -735,6 +771,7 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.UpstreamRequestId != "" {
 		tx = tx.Where("logs.upstream_request_id = ?", f.UpstreamRequestId)
 	}
+	tx = applyMessageIDFilters(tx, f.MessageId, f.UpstreamMessageId)
 	if f.StartTimestamp != 0 {
 		tx = tx.Where("logs.created_at >= ?", f.StartTimestamp)
 	}
@@ -848,8 +885,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 }
 
 // GetLogsForExport 导出日志专用查询：按筛选条件返回日志（不分页），且不携带 request/response/usage 大字段。
-func GetLogsForExport(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, clientUserId string, requestId string, mtSessionId string, traceId string, trajId string, sessionId string) (logs []*Log, err error) {
-	filter := LogFilter{Type: logType, StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ModelName: modelName, Username: username, TokenName: tokenName, Channel: channel, Group: group, ClientUserId: clientUserId, RequestId: requestId, MtSessionId: mtSessionId, TraceId: traceId, TrajId: trajId, SessionId: sessionId}
+func GetLogsForExport(filter LogFilter) (logs []*Log, err error) {
 	tx, err := filter.apply(LOG_DB)
 	if err != nil {
 		return nil, err

@@ -21,6 +21,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/channel/task/seedworld"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -217,6 +218,16 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
+	// The winner writes directly to its own MessageIDWriter in race mode.
+	if !websocketRelay && !c.GetBool(common.KeyChannelRaceAttempt) {
+		switch relayFormat {
+		case types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatGemini, types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+			originalWriter := c.Writer
+			c.Writer = &helper.MessageIDWriter{ResponseWriter: originalWriter, Context: c}
+			defer func() { c.Writer = originalWriter }()
+		}
+	}
+
 	clientResponse, restoreWriter := helper.RecordChatStreamResponse(c, relayInfo)
 	defer restoreWriter()
 
@@ -264,10 +275,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 	type pendingError struct {
-		channelError      types.ChannelError
-		apiError          *types.NewAPIError
-		useTimeMs         int64
-		upstreamRequestId string
+		channelError types.ChannelError
+		apiError     *types.NewAPIError
+		useTimeMs    int64
+		ids          common.ResponseIDs
 	}
 	pendingErrors := make([]pendingError, 0, retryPlan.MaxRetries+1)
 
@@ -276,7 +287,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = service.DownstreamCanceledError(err)
 			break
 		}
-		c.Set(common.UpstreamRequestIdKey, "")
+		common.ResetResponseIDs(c)
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.AlertUpstreamErrorStatus = 0
@@ -310,7 +321,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
-		if retryErr := service.CommitHTTP2Retry(c, channel.Id); retryErr != nil {
+		if retryErr := service.CheckHTTP2Retry(c, channel.Id); retryErr != nil {
 			newAPIError = retryErr
 			break
 		}
@@ -397,7 +408,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		timingAttempt.End()
 		c.Writer = originalWriter
 		attemptUseTimeMs := max(time.Since(attemptStart).Milliseconds(), 1)
-		attemptUpstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
+		attemptIDs := common.GetResponseIDs(c)
 		addUsedChannelTime(c, attemptUseTimeMs)
 		relayInfo.ChannelAttemptStartTime = time.Time{}
 
@@ -405,7 +416,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			for _, pending := range pendingErrors {
-				processChannelError(c, pending.channelError, pending.apiError, relayInfo, pending.useTimeMs, pending.upstreamRequestId, false, false)
+				processChannelError(c, pending.channelError, pending.apiError, relayInfo, pending.useTimeMs, pending.ids, false, false)
 			}
 			return
 		}
@@ -413,10 +424,10 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 		pendingErrors = append(pendingErrors, pendingError{
-			channelError:      *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-			apiError:          newAPIError,
-			useTimeMs:         attemptUseTimeMs,
-			upstreamRequestId: attemptUpstreamRequestId,
+			channelError: *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
+			apiError:     newAPIError,
+			useTimeMs:    attemptUseTimeMs,
+			ids:          attemptIDs,
 		})
 
 		decision := service.DecideRelayRetry(c, newAPIError, retryPlan.MaxRetries-retryParam.GetRetry())
@@ -428,7 +439,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	for i, pending := range pendingErrors {
 		finalFailure := i == len(pendingErrors)-1
-		processChannelError(c, pending.channelError, pending.apiError, relayInfo, pending.useTimeMs, pending.upstreamRequestId, finalFailure, finalFailure)
+		processChannelError(c, pending.channelError, pending.apiError, relayInfo, pending.useTimeMs, pending.ids, finalFailure, finalFailure)
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
@@ -549,13 +560,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	return channel, nil
 }
 
-func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, useTimeMs int64, upstreamRequestId string, includeBody bool, notifySlowError bool) {
-	recordRelayErrorLog(c, channelError, err, useTimeMs, includeBody, upstreamRequestId)
-	service.ProcessChannelError(c, channelError, err, relayInfo, upstreamRequestId, useTimeMs, notifySlowError)
+func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, useTimeMs int64, ids common.ResponseIDs, includeBody bool, notifySlowError bool) {
+	recordRelayErrorLog(c, channelError, err, useTimeMs, includeBody, ids)
+	service.ProcessChannelError(c, channelError, err, relayInfo, ids, useTimeMs, notifySlowError)
 }
 
-func recordRelayErrorLog(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, useTimeMs int64, includeBody bool, upstreamRequestId string) {
-	if !common.SaveErrorLog || err == nil {
+func recordRelayErrorLog(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, useTimeMs int64, includeBody bool, ids common.ResponseIDs) {
+	if !common.SaveErrorLog.Enabled() || err == nil {
 		return
 	}
 
@@ -567,7 +578,7 @@ func recordRelayErrorLog(c *gin.Context, channelError types.ChannelError, err *t
 		}
 	}
 
-	service.RecordChannelErrorLog(c, channelError, err, useTimeMs, includeBody, upstreamRequestId)
+	service.RecordChannelErrorLog(c, channelError, err, useTimeMs, includeBody, ids)
 }
 
 func RelayMidjourney(c *gin.Context) {
@@ -890,7 +901,7 @@ func executeTaskSubmissionWith(
 
 		stage = "select_channel"
 		relayInfo.AlertUpstreamErrorStatus = 0
-		c.Set(common.UpstreamRequestIdKey, "")
+		common.ResetResponseIDs(c)
 		if requestErr := c.Request.Context().Err(); requestErr != nil {
 			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
 			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
@@ -982,7 +993,7 @@ func executeTaskSubmissionWith(
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				taskAPIError,
-				relayInfo, 0, c.GetString(common.UpstreamRequestIdKey), false, false)
+				relayInfo, 0, common.GetResponseIDs(c), false, false)
 		} else if requestplugin.Stopped(taskErr) {
 			// A request plugin stopped the attempt; its error log shows what
 			// the plugins did.
@@ -1042,6 +1053,9 @@ func executeTaskSubmissionWith(
 
 	stage = "insert"
 	task := model.InitTask(result.Platform, relayInfo)
+	if result.Platform == constant.TaskPlatformSeedWorld {
+		task.PrivateData.CredentialAccount = seedworld.AccountID(relayInfo.ChannelBaseUrl, relayInfo.ApiKey)
+	}
 	// Polling has no request context; keep the submission's billing attribution.
 	task.Properties.TokenId = relayInfo.TokenId
 	task.Properties.TokenName = c.GetString("token_name")
@@ -1149,6 +1163,12 @@ func executeTaskSubmissionWith(
 }
 
 func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
+	if outcome.Task.Platform == constant.TaskPlatformSeedWorld {
+		// The short-lived SDK credential exists only on this response.
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, outcome.Result.ClientResponse)
+		return
+	}
 	diagnostics := newTaskPluginSubmitDiagnostics(c)
 	// A native route that relayed the vendor's event stream has answered.
 	if c.Writer.Written() {

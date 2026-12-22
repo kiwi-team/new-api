@@ -142,8 +142,8 @@ func testQuotaDataSpoolRecovery(t *testing.T) {
 			require.NoError(t, err)
 			assert.Len(t, afterFailure, 3)
 			restore()
-			// Model an XADD whose successful reply was lost: this same event has
-			// already been consumed by a different instance before local recovery.
+			// The same SQL-mode delivery was accepted before the reply was lost.
+			require.NoError(t, enqueueQuotaDataEvent(events[0]))
 			require.NoError(t, applyQuotaDataEvents(t.Context(), events[:1]))
 			for range 2 {
 				require.NoError(t, SaveQuotaDataCache())
@@ -171,6 +171,7 @@ func testQuotaDataSpoolRecovery(t *testing.T) {
 }
 
 func TestQuotaDataSpoolFailureBoundaries(t *testing.T) {
+	t.Cleanup(func() { resetQuotaDataState(t) })
 	resetQuotaDataState(t)
 	dir := t.TempDir()
 	t.Setenv("QUOTA_DATA_SPOOL_DIR", dir)
@@ -184,17 +185,17 @@ func TestQuotaDataSpoolFailureBoundaries(t *testing.T) {
 	params.Quota++
 	conflict, err := newQuotaDataEvent(&params)
 	require.NoError(t, err)
-	assert.ErrorIs(t, deliverQuotaDataEvent(conflict, nil, ""), errInvalidQuotaDataEvent)
+	assert.ErrorIs(t, enqueueQuotaDataEvent(conflict), errInvalidQuotaDataEvent)
 	encoded, err = common.Marshal(conflict)
 	require.NoError(t, err)
-	require.NoError(t, spoolQuotaDataEvent(encoded))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "malformed.json"), []byte("broken"), 0600))
+	require.NoError(t, spoolQuotaDataEvent(encoded, time.Now(), false))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "v2-sql-malformed.json"), []byte("broken"), 0600))
 	params.EventID = uuid.NewString()
 	valid, err := newQuotaDataEvent(&params)
 	require.NoError(t, err)
 	encoded, err = common.Marshal(valid)
 	require.NoError(t, err)
-	require.NoError(t, spoolQuotaDataEvent(encoded))
+	require.NoError(t, spoolQuotaDataEvent(encoded, time.Now(), false))
 	require.NoError(t, SaveQuotaDataCache())
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -246,6 +247,7 @@ func TestQuotaDataSpoolProcessRecovery(t *testing.T) {
 		return
 	}
 	resetQuotaDataState(t)
+	t.Cleanup(func() { resetQuotaDataState(t) })
 	dir := t.TempDir()
 	t.Setenv("QUOTA_DATA_SPOOL_DIR", dir)
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestQuotaDataSpoolProcessRecovery$", "-test.timeout=30s")
@@ -264,7 +266,7 @@ func TestQuotaDataSpoolProcessRecovery(t *testing.T) {
 	defer func() { cancel(); <-done }()
 	require.Eventually(t, func() bool {
 		var applied int64
-		return DB.Model(&QuotaDataAppliedEvent{}).Count(&applied).Error == nil && applied == 2
+		return DB.Model(&QuotaDataEventRecord{}).Where("state = ?", "applied").Count(&applied).Error == nil && applied == 2
 	}, 5*time.Second, 10*time.Millisecond, "startup workers must recover the previous process's files")
 	cancel()
 	<-done

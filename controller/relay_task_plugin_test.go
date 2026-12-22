@@ -707,7 +707,7 @@ func TestTaskBillingAttributionDatabase(t *testing.T) {
 	// never replay their unrelated user IDs into its accounting database.
 	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Task{}, &model.Log{},
-		&model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.QuotaDataAppliedEvent{}, &model.CliendUserQuota{}, &model.ProjectAllocation{})
+		&model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.CliendUserQuota{}, &model.ProjectAllocation{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
@@ -810,6 +810,9 @@ func TestTaskBillingAttributionDatabase(t *testing.T) {
 			require.NoError(t, db.First(&user, user.Id).Error)
 			assert.Equal(t, initial-tc.actual, user.Quota)
 			assert.Equal(t, tc.actual, user.UsedQuota)
+			var billedChannel model.Channel
+			require.NoError(t, db.Select("used_quota").First(&billedChannel, channel.Id).Error)
+			assert.EqualValues(t, tc.actual, billedChannel.UsedQuota, "repeated settlement preserves channel spend")
 			assert.Equal(t, 1, user.RequestCount)
 			require.NoError(t, db.First(&token, token.Id).Error)
 			assert.Equal(t, initial-tc.actual, token.RemainQuota)

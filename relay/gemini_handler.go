@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -97,7 +96,7 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 	}
 
-	saveRequestResponse := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveRequestResponse := common.SaveRequestResponse.Enabled()
 	requestStr := ""
 	responseStr := ""
 	var requestBody io.Reader
@@ -214,7 +213,7 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			if filePlan != nil && filePlan.HasRemoteFiles() {
 				return service.GeminiFileUpstreamError(c, httpResp)
 			}
-			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			newAPIError = service.RelayMessageError(c, httpResp)
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError

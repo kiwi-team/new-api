@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useLocation } from '@tanstack/react-router'
+import { Radio, User, ShieldCheck } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -81,6 +82,28 @@ export function useSidebarView(): ResolvedSidebarView {
       })
       .filter((group) => group.items.length > 0)
   }, [allowedPages, configFilteredRoot, isPrivileged, userRole])
+
+  if (userRole === ROLE.CHANNEL_PROVIDER) {
+    return {
+      key: ROOT_VIEW_KEY,
+      view: null,
+      navGroups: [
+        {
+          id: 'general',
+          title: t('General'),
+          items: [
+            { title: t('My Channels'), url: '/channels', icon: Radio },
+            { title: t('Profile'), url: '/profile', icon: User },
+            {
+              title: t('Security & Access'),
+              url: '/security',
+              icon: ShieldCheck,
+            },
+          ],
+        },
+      ],
+    }
+  }
 
   const view = resolveSidebarView(pathname)
 

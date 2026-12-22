@@ -32,6 +32,7 @@ export const CHANNEL_TYPE_CODEX = 68
 export const CHANNEL_TYPE_ADVANCED_CUSTOM = 74
 export const CHANNEL_TYPE_SUB2API = 75
 export const CHANNEL_TYPE_NEW_API = 76
+
 export const CHANNEL_TYPE_TASK_PLUGIN = 78
 export const CHANNEL_TYPE_VLLM = 79
 export const CHANNEL_TYPE_SGLANG = 80
@@ -621,6 +622,7 @@ export const TYPE_TO_KEY_PROMPT: Record<number, string> = {
   57: 'Paste Codex OAuth JSON credential (access_token / refresh_token / account_id)',
   59: 'Enter API key for this channel',
   60: 'Enter API key for this channel',
+  [CHANNEL_TYPE_HAPPY_OYSTER]: 'HappyOyster workspace API key',
   [CHANNEL_TYPE_VLLM]: 'vLLM API key, or EMPTY if authentication is disabled',
   [CHANNEL_TYPE_SGLANG]:
     'SGLang API key, or EMPTY if authentication is disabled',

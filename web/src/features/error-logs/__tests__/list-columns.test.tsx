@@ -70,9 +70,8 @@ const {
 // route to be mounted. Re-parenting the file route onto a bare root keeps its
 // `/_authenticated/error-logs/` id — the same trick routeTree.gen.ts uses —
 // without dragging in the whole authenticated app shell.
-const { Route: errorLogsRoute } = await import(
-  '@/routes/_authenticated/error-logs/index'
-)
+const { Route: errorLogsRoute } =
+  await import('@/routes/_authenticated/error-logs/index')
 const { api } = await import('@/lib/http-client')
 const { useAuthStore } = await import('@/stores/auth-store')
 
@@ -134,6 +133,7 @@ async function renderList() {
             request_id: REQUEST_ID,
             status_code: 502,
             use_time_ms: 1200,
+            request_body_size: 1_572_864,
             ip: '10.0.0.1',
             client_user_id: 'uid-1',
             client_scenairo: 'PersonalExperiment',
@@ -211,6 +211,16 @@ async function renderList() {
 
 describe('error log list columns', () => {
   after(() => domWindow.close())
+
+  test('lists the request body size in MB', async () => {
+    const rendered = await renderList()
+    try {
+      assert.ok(rendered.headers.includes('Request body size'))
+      assert.ok(rendered.bodyText.includes('1.50 MB'))
+    } finally {
+      await rendered.cleanup()
+    }
+  })
 
   test('lists the request id instead of the session id', async () => {
     const rendered = await renderList()

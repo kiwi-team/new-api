@@ -197,6 +197,7 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 
 **Documentation files:**
 
+- When writing or updating documentation, use `https://api.toiotech.com` as the default gateway base URL in instructions and request examples unless the user specifies another address. Use `api.toiotech.com` for host-only fields and `wss://api.toiotech.com` for WebSocket examples. Keep provider-specific upstream URLs unchanged.
 - Do NOT add new files under `docs/` or any of its subdirectories unless the user explicitly requests it.
 - Do NOT create or generate documentation files in this repository's plugin directories under `plugins/`, including `plugins/tasks/<plugin>/` and their subdirectories. This includes README files, changelogs, usage guides, and other documentation files, regardless of format.
 

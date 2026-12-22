@@ -1,13 +1,20 @@
 package authz
 
-import "slices"
+import (
+	"slices"
 
-import "github.com/casbin/casbin/v2"
+	"github.com/QuantumNous/new-api/common"
+	"github.com/casbin/casbin/v2"
+)
 
 // Can reports whether the subject may perform the permission. A superuser role
 // short-circuits to allow. Otherwise a per-user override wins, then the union of
 // the subject's role baselines applies.
 func Can(userID int, systemRole int, permission Permission) bool {
+	// A provider can act only through a channel route with ownership checks.
+	if systemRole == common.RoleChannelProvider {
+		return false
+	}
 	roles := resolveSubjectRoles(userID, systemRole)
 	if len(roles) == 0 {
 		return false
@@ -36,6 +43,9 @@ func Can(userID int, systemRole int, permission Permission) bool {
 
 // Capabilities returns the full resource/action matrix the subject is allowed.
 func Capabilities(userID int, systemRole int) PermissionsMap {
+	if systemRole == common.RoleChannelProvider {
+		return PermissionsMap{ResourceChannel: {ActionRead: true, ActionWrite: true, ActionOperate: true, ActionSensitiveWrite: true}}
+	}
 	result := make(PermissionsMap, len(registry))
 	for _, resource := range registry {
 		actions := make(map[string]bool, len(resource.Actions))

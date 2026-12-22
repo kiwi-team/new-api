@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
@@ -192,7 +193,7 @@ func setupGeminiRouteTest(t *testing.T) *gorm.DB {
 	require.NoError(t, db.AutoMigrate(&model.SettlementConfig{}))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gemini-route-test":0}`))
 	require.NoError(t, db.Create(&model.User{Id: 7, Username: "route-test", Group: "default"}).Error)
-	previousConsume, previousError, previousSave := common.LogConsumeEnabled, constant.ErrorLogEnabled, common.SaveErrorLog
+	previousConsume, previousError := common.LogConsumeEnabled, constant.ErrorLogEnabled
 	previousExport, previousBatch := common.DataExportEnabled, common.BatchUpdateEnabled
 	previousRetry, previousCount := common.RetryTimes, constant.CountToken
 	previousAffinity := *operation_setting.GetChannelAffinitySetting()
@@ -200,7 +201,7 @@ func setupGeminiRouteTest(t *testing.T) *gorm.DB {
 	previousTLS := common.TLSInsecureSkipVerify
 	previousFreePreConsume := operation_setting.GetQuotaSetting().EnableFreeModelPreConsume
 	t.Cleanup(func() {
-		common.LogConsumeEnabled, constant.ErrorLogEnabled, common.SaveErrorLog = previousConsume, previousError, previousSave
+		common.LogConsumeEnabled, constant.ErrorLogEnabled = previousConsume, previousError
 		common.DataExportEnabled, common.BatchUpdateEnabled = previousExport, previousBatch
 		common.RetryTimes, constant.CountToken = previousRetry, previousCount
 		*operation_setting.GetChannelAffinitySetting() = previousAffinity
@@ -208,7 +209,8 @@ func setupGeminiRouteTest(t *testing.T) *gorm.DB {
 		common.TLSInsecureSkipVerify = previousTLS
 		operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = previousFreePreConsume
 	})
-	common.LogConsumeEnabled, constant.ErrorLogEnabled, common.SaveErrorLog = false, false, false
+	common.LogConsumeEnabled, constant.ErrorLogEnabled = false, false
+	testutil.SetLogOption(t, common.SaveErrorLog, false)
 	common.DataExportEnabled, common.BatchUpdateEnabled = false, false
 	common.RetryTimes, constant.CountToken = 0, false
 	operation_setting.GetChannelAffinitySetting().Enabled = false

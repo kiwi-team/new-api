@@ -2,7 +2,6 @@ package openai
 
 import (
 	"fmt"
-	"os"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -34,7 +33,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	errChan := make(chan error, 2)
 
 	var logMu sync.Mutex
-	saveBodies := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveBodies := common.SaveRequestResponse.Enabled()
 	record := func(messageType int, messages *[]string, prefix string, payload []byte) {
 		if messageType != websocket.TextMessage {
 			return

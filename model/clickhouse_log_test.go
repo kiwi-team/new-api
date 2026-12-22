@@ -179,7 +179,12 @@ func TestClickHouseErrorTimingMigration(t *testing.T) {
 	require.NoError(t, db.Set("gorm:table_options", "ENGINE = MergeTree() ORDER BY id").AutoMigrate(&ErrorLog{}))
 	require.NoError(t, db.Exec("ALTER TABLE error_logs DROP COLUMN timing").Error)
 	require.NoError(t, db.Exec("ALTER TABLE error_logs DROP COLUMN upstream_request_id").Error)
+	for _, field := range []string{"message_id", "upstream_message_id"} {
+		require.NoError(t, db.Exec("ALTER TABLE error_logs DROP INDEX IF EXISTS idx_error_logs_"+field).Error)
+		require.NoError(t, db.Exec("ALTER TABLE error_logs DROP COLUMN "+field).Error)
+	}
 	require.NoError(t, db.Exec("ALTER TABLE error_logs DROP COLUMN request_path").Error)
+	require.NoError(t, db.Exec("ALTER TABLE error_logs DROP COLUMN request_body_size").Error)
 	require.NoError(t, db.Model(&ErrorLog{}).Create(map[string]any{"id": 1, "request_id": "legacy", "message": "legacy error"}).Error)
 	for range 2 {
 		require.NoError(t, migrateClickHouseLogDB())
@@ -189,8 +194,23 @@ func TestClickHouseErrorTimingMigration(t *testing.T) {
 	assert.Nil(t, legacy.Timing)
 	assert.Equal(t, "legacy error", legacy.Message)
 	assert.Empty(t, legacy.UpstreamRequestId)
+	assert.Empty(t, legacy.MessageId)
+	assert.Empty(t, legacy.UpstreamMessageId)
+	for _, table := range []string{"logs", "error_logs"} {
+		for _, column := range []string{"message_id", "upstream_message_id"} {
+			var count int
+			require.NoError(t, db.Raw("SELECT count() FROM system.data_skipping_indices WHERE database = currentDatabase() AND table = ? AND name = ? AND type = 'bloom_filter'", table, "idx_"+table+"_"+column).Scan(&count).Error)
+			assert.Equal(t, 1, count, "%s.%s", table, column)
+		}
+	}
 	assert.Empty(t, legacy.RequestPath)
-	row := ErrorLog{Id: 2, RequestId: "timed", RequestPath: "/v1/messages", UpstreamRequestId: "clickhouse-upstream-id", Timing: common.GetPointer(LogJSON(`{"schema_version":1,"phase":"error_log"}`))}
+	assert.Nil(t, legacy.RequestBodySize)
+	row := ErrorLog{
+		Id: 2, RequestId: "timed", RequestPath: "/v1/messages",
+		RequestBodySize: new(int64(4096)), UpstreamRequestId: "clickhouse-upstream-id",
+		MessageId: "chat-clickhouse", UpstreamMessageId: "msg-clickhouse",
+		Timing: common.GetPointer(LogJSON(`{"schema_version":1,"phase":"error_log"}`)),
+	}
 	require.NoError(t, db.Create(&row).Error)
 	text, err := GetErrorLogTiming(2)
 	require.NoError(t, err)
@@ -198,5 +218,8 @@ func TestClickHouseErrorTimingMigration(t *testing.T) {
 	var stored ErrorLog
 	require.NoError(t, db.Where("id = ?", 2).First(&stored).Error)
 	assert.Equal(t, "clickhouse-upstream-id", stored.UpstreamRequestId)
+	assert.Equal(t, row.MessageId, stored.MessageId)
+	assert.Equal(t, row.UpstreamMessageId, stored.UpstreamMessageId)
 	assert.Equal(t, "/v1/messages", stored.RequestPath)
+	assert.Equal(t, row.RequestBodySize, stored.RequestBodySize)
 }

@@ -865,3 +865,31 @@ test('an empty plugin filter reports that no plugins can be bound', async () => 
   expect(screen.getByText('No plugins available for binding')).toBeVisible()
   expect(screen.queryByRole('option')).not.toBeInTheDocument()
 })
+
+test('the picker accepts an uncatalogued positive type ID alongside built-ins and plugins', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  render(
+    <ChannelProviderPicker
+      isCreating
+      plugins={[extensionPlugin]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  await user.click(screen.getByRole('option', { name: /#3$/ }))
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 3 })
+  await user.click(
+    screen.getByRole('option', { name: 'Sora Video Plugin sora' })
+  )
+  expect(select).toHaveBeenLastCalledWith({ kind: 'plugin', key: 'sora' })
+  await user.type(screen.getByRole('combobox'), '9999')
+  await user.click(
+    screen.getByRole('option', { name: 'Use channel type 9999' })
+  )
+  expect(select).toHaveBeenLastCalledWith({ kind: 'builtin', type: 9999 })
+})

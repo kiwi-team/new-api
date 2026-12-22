@@ -251,6 +251,126 @@ it.each([false, true])(
   }
 )
 
+it('shows skipped prices before syncing only saved model and plugin expressions', async () => {
+  const expression = 'tier("request", fixed(0))'
+  const base = {
+    'billing_setting.billing_mode': 'tiered_expr',
+    'billing_setting.billing_expr': expression,
+  }
+  const plugin = {
+    'billing_setting.plugin_billing_expr': { video: 'u("seconds") * 0.1' },
+  }
+  await renderEditor({
+    billingMode: '{"free":"tiered_expr","gpt-4.1-mini":"tiered_expr"}',
+    billingExpr: JSON.stringify({
+      free: expression,
+      'gpt-4.1-mini': expression,
+    }),
+    pluginBillingExpr: JSON.stringify({ 'video::clip': 'u("seconds") * 0.1' }),
+    pricingConfig: {
+      entries: [
+        {
+          model_name: 'free',
+          version: 'v1',
+          configured: base,
+          effective: base,
+        },
+        {
+          model_name: 'gpt-4.1-mini',
+          version: 'empty',
+          configured: {},
+          effective: base,
+        },
+        {
+          model_name: 'clip',
+          version: 'v2',
+          configured: plugin,
+          effective: plugin,
+        },
+        {
+          model_name: 'claude-sonnet',
+          version: 'v3',
+          configured: { ModelRatio: 1.5 },
+          effective: { ModelRatio: 1.5 },
+        },
+      ],
+      options: pricingOptions({}),
+      empty_version: 'empty',
+    },
+  })
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('checkbox', { name: 'Select all' }))
+  await user.click(screen.getByRole('button', { name: 'Sync selected prices' }))
+
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Confirm price changes',
+  })
+  expect(dialog).toHaveAccessibleDescription('clip, free')
+  const skipped = within(dialog).getByRole('alert')
+  expect(skipped).toHaveTextContent('claude-sonnet')
+  expect(skipped).toHaveTextContent('gpt-4.1-mini')
+  expect(skipped).toHaveTextContent(/Save a model or plugin pricing expression/)
+  expect(api.post).not.toHaveBeenCalled()
+  await user.click(
+    within(dialog).getByRole('button', { name: /Save and sync/ })
+  )
+  expect(await screen.findByText('Sync results')).toBeVisible()
+  expect(api.post).toHaveBeenCalledWith('/api/sync/price-publications', {
+    changes: [
+      { model_name: 'clip', expected_version: 'v2' },
+      { model_name: 'free', expected_version: 'v1' },
+    ],
+    publish: { request_id: expect.any(String), environment_ids: [8, 9] },
+  })
+  await user.keyboard('{Escape}')
+  const selected = screen.getAllByRole('checkbox', {
+    name: 'Select row',
+    checked: true,
+  })
+  expect(selected).toHaveLength(2)
+  for (const name of [/claude-sonnet/, /gpt-4\.1-mini/]) {
+    expect(
+      within(screen.getByRole('row', { name })).getByRole('checkbox')
+    ).toBeChecked()
+  }
+})
+
+it('keeps the selection and explains how to sync when no saved expression is active', async () => {
+  const notify = vi.spyOn(toast, 'error').mockReturnValue('pricing-error')
+  await renderEditor({
+    pricingConfig: {
+      entries: [
+        {
+          model_name: 'gpt-4.1-mini',
+          version: 'v1',
+          configured: {
+            'billing_setting.billing_mode': 'ratio',
+            'billing_setting.billing_expr': 'p * 2',
+            'billing_setting.plugin_billing_expr': {},
+            ModelPrice: 0,
+          },
+          effective: { ModelPrice: 0 },
+        },
+      ],
+      options: pricingOptions({}),
+      empty_version: 'empty',
+    },
+  })
+  const user = userEvent.setup()
+  const selectAll = screen.getByRole('checkbox', { name: 'Select all' })
+  await user.click(selectAll)
+  await user.click(screen.getByRole('button', { name: 'Sync selected prices' }))
+
+  await waitFor(() =>
+    expect(notify).toHaveBeenCalledWith(
+      expect.stringMatching(/Save a model or plugin pricing expression/)
+    )
+  )
+  expect(api.get).not.toHaveBeenCalledWith('/api/sync/pricing-targets')
+  expect(api.post).not.toHaveBeenCalled()
+  expect(selectAll).toBeChecked()
+})
+
 // A drag-select ends with mousedown/mouseup inside the row and the browser
 // then fires `click` on the row. Only that final `click` is dispatched here so
 // the text selection created by the drag is still active when the row opens

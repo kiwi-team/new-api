@@ -305,32 +305,56 @@ func happyOysterRelayInfo(c *gin.Context) (*relaycommon.RelayInfo, error) {
 	return info, nil
 }
 
-func happyOysterPriceScope(configured, baseURL string) (string, error) {
-	scope := strings.ToLower(strings.TrimSpace(configured))
-	if scope == "" {
-		parsed, err := url.Parse(baseURL)
-		if err != nil {
-			return "", err
+type happyOysterWorkspace struct {
+	region     string
+	priceScope string
+}
+
+// Keep price_scope compatible with administrator expressions that price
+// Beijing and Virginia as "global". Model access is configured per channel.
+func resolveHappyOysterWorkspace(configured, baseURL string) (happyOysterWorkspace, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		return happyOysterWorkspace{}, common.NewMessage("Base URL is required for this channel type")
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || strings.ContainsAny(baseURL, "?#") ||
+		(parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return happyOysterWorkspace{}, common.NewMessage("Invalid upstream URL")
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	region := "custom"
+	if prefix, official := strings.CutSuffix(host, ".maas.aliyuncs.com"); official {
+		workspace, name, ok := strings.Cut(prefix, ".")
+		if !ok || workspace == "" || name == "" || strings.Contains(name, ".") || parsed.Scheme != "https" ||
+			(parsed.EscapedPath() != "" && parsed.EscapedPath() != "/") {
+			return happyOysterWorkspace{}, common.NewMessage("Invalid upstream URL")
 		}
-		host := strings.ToLower(parsed.Hostname())
-		switch {
-		case strings.HasSuffix(host, ".ap-southeast-1.maas.aliyuncs.com"):
-			return "international", nil
-		case strings.HasSuffix(host, ".cn-beijing.maas.aliyuncs.com"), strings.HasSuffix(host, ".us-east-1.maas.aliyuncs.com"):
-			return "global", nil
-		default:
-			return "", fmt.Errorf("channel Other must specify international or global when the API host region cannot be inferred")
+		region = name
+	}
+	scope := strings.ToLower(strings.TrimSpace(configured))
+	if scope == "cn-beijing" && (region == "custom" || region == "cn-beijing") {
+		region, scope = "cn-beijing", "global"
+	}
+	if scope == "" {
+		switch region {
+		case "ap-southeast-1":
+			scope = "international"
+		case "cn-beijing", "us-east-1":
+			scope = "global"
 		}
 	}
 	if scope != "international" && scope != "global" {
-		return "", fmt.Errorf("channel Other must be either international or global")
+		return happyOysterWorkspace{}, common.NewMessage("Set the HappyOyster pricing region to cn-beijing, international or global")
 	}
-	return scope, nil
+	if region == "cn-beijing" && parsed.Scheme != "https" {
+		return happyOysterWorkspace{}, common.NewMessage("Invalid upstream URL")
+	}
+	return happyOysterWorkspace{region: region, priceScope: scope}, nil
 }
 
 func happyOysterPrice(c *gin.Context, info *relaycommon.RelayInfo, configuredScope, baseURL string, worlds, seconds int) (int, error) {
 	happyOysterModel := happyOysterRequestModel(c)
-	scope, err := happyOysterPriceScope(configuredScope, baseURL)
+	workspace, err := resolveHappyOysterWorkspace(configuredScope, baseURL)
 	if err != nil {
 		return 0, err
 	}
@@ -338,11 +362,11 @@ func happyOysterPrice(c *gin.Context, info *relaycommon.RelayInfo, configuredSco
 	if !ok {
 		return 0, fmt.Errorf("HappyOyster billing expression is not configured")
 	}
-	facts := map[string]any{"price_scope": scope, "world_creations": worlds, "experience_seconds": seconds}
+	facts := map[string]any{"region": workspace.region, "world_creations": worlds, "experience_seconds": seconds}
 	if happyOysterModel == constant.HappyOysterDirecting {
 		facts = happyOysterDirectingUsage(c.GetString("happyoyster_resolution"), c.GetBool("happyoyster_reference"), worlds, seconds, c.GetInt("happyoyster_instructions"))
-		facts["price_scope"] = scope
 	}
+	facts["price_scope"] = workspace.priceScope
 	cost, trace, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
 	if err != nil || cost < 0 {
 		if err == nil {
@@ -457,6 +481,10 @@ func HappyOysterCreateWorld(c *gin.Context) {
 			return
 		}
 	} else {
+		if req.Mode != nil && *req.Mode != 1 {
+			happyOysterBusinessError(c, 400000, "mode must be 1 for Adventure")
+			return
+		}
 		if req.Perspective != "first_person" && req.Perspective != "third_person" {
 			happyOysterBusinessError(c, 400000, "perspective must be first_person or third_person")
 			return
@@ -533,8 +561,12 @@ func HappyOysterCreateWorld(c *gin.Context) {
 		return
 	}
 	status, payload, envelope, err := happyOysterProxy(c, channel, key, http.MethodPost, "/worlds", nil, body)
+	var logPayload happyOysterLogPayload
+	if common.SaveRequestResponse.Enabled() {
+		logPayload = happyOysterLogPayload{Request: string(body), Response: string(payload)}
+	}
 	if happyOysterRequestModel(c) == constant.HappyOysterDirecting && (err != nil || status >= 500) {
-		_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation outcome unknown; reconciliation required", "", "", happyOysterLogPayload{Request: string(body), Response: string(payload)})
+		_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation outcome unknown; reconciliation required", "", "", logPayload)
 		happyOysterError(c, 502, "world creation outcome unknown; reconciliation required before retry")
 		return
 	}
@@ -554,7 +586,7 @@ func HappyOysterCreateWorld(c *gin.Context) {
 		_ = service.SettleBilling(c, info, quota)
 		dataType := common.GetJsonType(envelope.Data)
 		logger.LogWarn(c, "HappyOyster create-world success response is missing data.encryptedWorldId: data_type=%s data_bytes=%d", dataType, len(envelope.Data))
-		_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation returned invalid routing data", "", "", happyOysterLogPayload{Request: string(body), Response: string(payload)})
+		_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation returned invalid routing data", "", "", logPayload)
 		happyOysterError(c, 502, "upstream success response is missing data.encryptedWorldId")
 		return
 	}
@@ -568,12 +600,12 @@ func HappyOysterCreateWorld(c *gin.Context) {
 		Model: happyOysterRequestModel(c), Resolution: req.Resolution, HasReferenceImage: req.hasReferenceImage()}
 	if err := model.DB.Create(&world).Error; err != nil {
 		_ = service.SettleBilling(c, info, quota)
-		_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation routing persistence failure", data.EncryptedWorldId, "", happyOysterLogPayload{Request: string(body), Response: string(payload)})
+		_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation routing persistence failure", data.EncryptedWorldId, "", logPayload)
 		happyOysterError(c, 500, "failed to persist world routing")
 		return
 	}
 	_ = service.SettleBilling(c, info, quota)
-	_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation", data.EncryptedWorldId, "", happyOysterLogPayload{Request: string(body), Response: string(payload)})
+	_, _ = happyOysterLog(c, info, quota, "HappyOyster world creation", data.EncryptedWorldId, "", logPayload)
 	c.Data(status, "application/json", payload)
 }
 
@@ -1186,6 +1218,10 @@ func HappyOysterIssueTemporaryAPIKey(c *gin.Context) {
 	}
 	key := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	baseURL := common.GetContextKeyString(c, constant.ContextKeyChannelBaseUrl)
+	if _, err := resolveHappyOysterWorkspace(channel.Other, baseURL); err != nil {
+		happyOysterError(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	status, payload, err := happyoyster.GenerateTemporaryAPIKey(c.Request, baseURL, key, channel.GetSetting().Proxy, channel.GetSetting(), expireIn)
 	if err != nil {
 		happyOysterError(c, http.StatusBadGateway, err.Error())

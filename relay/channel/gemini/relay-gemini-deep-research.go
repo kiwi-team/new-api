@@ -85,6 +85,9 @@ func DeepResearchStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		event.Event = eventType
+		if event.Interaction != nil {
+			common.RecordUpstreamMessageID(c, event.Interaction.ID)
+		}
 
 		switch eventType {
 		case "content.delta":

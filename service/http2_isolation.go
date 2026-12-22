@@ -33,7 +33,6 @@ var h2Pools = struct {
 }{pools: make(map[h2PoolKey]*h2Pool)}
 
 const (
-	maxH2Transports    = 4096
 	maxH2Waiters       = 128
 	h2AdmissionTimeout = 3 * time.Second
 	h2DrainGrace       = 120 * time.Second
@@ -64,7 +63,7 @@ type h2Pool struct {
 // never mutates the transport used by disabled or unrelated channels.
 func GetChannelHTTPClient(id int, settings dto.ChannelSettings) (*http.Client, error) {
 	base, err := GetHttpClientWithProxySettings(settings.Proxy, settings)
-	if err != nil || id <= 0 || base == http.DefaultClient {
+	if err != nil || settings.PublicHTTPSOnly || id <= 0 || base == http.DefaultClient {
 		return base, err
 	}
 	mode := common.RelayHTTP2IsolationMode
@@ -246,24 +245,41 @@ func (g *h2Group) releaseLocked(gen *h2Generation) {
 	g.signalLocked()
 }
 
-func (g *h2Group) rebuildLocked(now time.Time) {
-	for idx := range g.slots {
-		s := &g.slots[idx]
-		if s.current != nil || now.Before(s.retryAt) || len(g.live) >= 2*len(g.slots) {
-			continue
-		}
-		if g.pool.key.mode == "enforce" && h2TransportCount.Add(1) > maxH2Transports {
-			h2TransportCount.Add(-1)
-			return
-		}
-		s.generation++
-		gen := &h2Generation{slot: idx, number: s.generation, trial: s.generation > 1, conns: make(map[string]*h2Watch)}
-		// Reserve the slot and budget now. The first admitted request builds
-		// the transport outside the lock; concurrent users share the result.
-		gen.build = sync.OnceValue(func() http.RoundTripper { return g.pool.factory(idx) })
-		s.current = gen
-		g.live[gen] = true
+// Regular allocations leave one slot in sixteen for replacing a failed
+// shard while its old streams drain. Both kinds count against the hard cap.
+func h2TransportLimit(replacement bool) int64 {
+	limit := int64(common.RelayHTTP2MaxTransports)
+	if !replacement {
+		limit -= limit / 16
 	}
+	return limit
+}
+
+// Allocate only the slot selected by the cursor. Concurrent admissions see
+// the same generation and build it once, outside the group lock.
+func (g *h2Group) allocateLocked(idx int) *h2Generation {
+	slot := &g.slots[idx]
+	if len(g.live) >= 2*len(g.slots) {
+		return nil
+	}
+	if g.pool.key.mode == "enforce" {
+		limit := h2TransportLimit(slot.generation > 0)
+		for {
+			used := h2TransportCount.Load()
+			if used >= limit {
+				return nil
+			}
+			if h2TransportCount.CompareAndSwap(used, used+1) {
+				break
+			}
+		}
+	}
+	slot.generation++
+	gen := &h2Generation{slot: idx, number: slot.generation, trial: slot.generation > 1, conns: make(map[string]*h2Watch)}
+	gen.build = sync.OnceValue(func() http.RoundTripper { return g.pool.factory(idx) })
+	slot.current = gen
+	g.live[gen] = true
+	return gen
 }
 
 func (g *h2Group) retireLocked(gen *h2Generation, now time.Time, cause string) {
@@ -281,7 +297,6 @@ func (g *h2Group) retireLocked(gen *h2Generation, now time.Time, cause string) {
 		s.retryAt = now.Add(delay + time.Duration(rand.Int64N(int64(delay/5))))
 		s.failures++
 	}
-	g.rebuildLocked(now)
 	g.signalLocked()
 }
 
@@ -295,7 +310,6 @@ func (gen *h2Generation) suspect() bool {
 }
 
 func (g *h2Group) pickLocked(now time.Time) *h2Send {
-	g.rebuildLocked(now)
 	probes := 0
 	for _, s := range g.slots {
 		if s.current != nil && s.current.probing {
@@ -305,7 +319,11 @@ func (g *h2Group) pickLocked(now time.Time) *h2Send {
 	for _, fallback := range []bool{false, true} {
 		for offset := range g.slots {
 			i := (g.cursor + offset) % len(g.slots)
-			gen := g.slots[i].current
+			slot := &g.slots[i]
+			gen := slot.current
+			if gen == nil && !fallback && !now.Before(slot.retryAt) && (slot.generation == 0 || probes < 2) {
+				gen = g.allocateLocked(i)
+			}
 			if gen == nil || gen.suspect() != fallback || gen.probing || (gen.trial && probes >= 2) || (fallback && gen.extra) {
 				continue
 			}
@@ -375,7 +393,7 @@ func (p *h2Pool) acquire(ctx context.Context, origin string) (*h2Send, error) {
 		}
 		wake := g.changed
 		g.mu.Unlock()
-		if h2TransportCount.Load() >= maxH2Transports {
+		if h2TransportCount.Load() >= h2TransportLimit(false) {
 			pruneH2Pools(nil, time.Second)
 		}
 		timer := time.NewTimer(min(time.Until(until), 100*time.Millisecond))
@@ -393,6 +411,10 @@ func (p *h2Pool) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme != "https" {
 		return p.key.base.Transport.RoundTrip(req)
 	}
+	return p.roundTrip(req, nil)
+}
+
+func (p *h2Pool) roundTrip(req *http.Request, beforeSend func(*http.Request) error) (*http.Response, error) {
 	port := req.URL.Port()
 	if port == "" {
 		port = "443"
@@ -411,7 +433,7 @@ func (p *h2Pool) RoundTrip(req *http.Request) (*http.Response, error) {
 			_ = req.Body.Close()
 		}
 		if errors.Is(err, errH2Capacity) {
-			common.RecordShardTiming(req.Context(), map[string]any{"shard_wait_ms": time.Since(started).Milliseconds(), "isolation_reason": "unavailable", "shard_state": "not_dispatched"})
+			common.RecordShardTiming(req.Context(), map[string]any{"shard_wait_ms": time.Since(started).Milliseconds(), "isolation_reason": "unavailable", "shard_state": "not_dispatched", "isolation_transports": h2TransportCount.Load(), "isolation_transport_limit": h2TransportLimit(true)})
 			a, _ := req.Context().Value(h2AttemptKey{}).(*h2Attempt)
 			return nil, &h2Failure{kind: errH2Capacity, attempt: a}
 		}
@@ -430,14 +452,26 @@ func (p *h2Pool) RoundTrip(req *http.Request) (*http.Response, error) {
 	send.cancel = cancel
 	send.parent = req.Context()
 	send.attempt, _ = ctx.Value(h2AttemptKey{}).(*h2Attempt)
-	resp, err := common.TimedRoundTrip(gen.transport, send.trace(req, ctx))
+	traced := send.trace(req, ctx)
+	if beforeSend != nil {
+		if err := beforeSend(traced); err != nil {
+			send.finish(err)
+			return nil, err
+		}
+	}
+	resp, err := common.TimedRoundTrip(gen.transport, traced)
 	if resp != nil {
 		send.progress(true)
 	}
 	if err != nil || resp == nil || resp.Body == nil {
 		send.finish(err)
 		if req.Context().Err() == nil && errors.Is(context.Cause(ctx), errH2Stalled) {
-			common.RecordShardTiming(req.Context(), map[string]any{"isolation_cancel_cause": "send_stalled", "isolation_cancel_exit_ms": time.Since(send.canceledAt).Milliseconds(), "request_headers_complete": send.headers.Load(), "isolation_write_complete": send.written.Load(), "isolation_response_seen": send.response.Load()})
+			state := send.state.Load()
+			common.RecordShardTiming(req.Context(), map[string]any{
+				"isolation_cancel_cause": "send_stalled", "isolation_cancel_exit_ms": time.Since(send.canceledAt).Milliseconds(),
+				"request_headers_complete": send.headers.Load(), "isolation_write_complete": state&h2Written != 0, "isolation_response_seen": state&h2ResponseSeen != 0,
+				"isolation_send_stage": send.cancelStage, "isolation_reason": send.cancelReason, "isolation_grace_ms": send.cancelGrace.Milliseconds(),
+			})
 			return nil, &h2Failure{kind: errH2Stalled, send: send, attempt: send.attempt}
 		}
 		return resp, err
@@ -456,7 +490,10 @@ func (send *h2Send) trace(req *http.Request, ctx context.Context) *http.Request 
 				send.progress(false)
 			}
 		},
-		GotFirstResponseByte: func() { send.progress(true) },
+		// The first HEADERS can be 100/103. Keep sampling the upload until
+		// WroteRequest succeeds or RoundTrip returns a final response.
+		// Any response evidence still vetoes cancellation and replay.
+		GotFirstResponseByte: func() { send.state.Or(h2ResponseSeen) },
 	}
 	return req.WithContext(httptrace.WithClientTrace(ctx, trace))
 }

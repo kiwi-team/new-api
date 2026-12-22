@@ -57,6 +57,8 @@ export interface CommonLogFilters extends CommonFilters {
   username?: string
   requestId?: string
   upstreamRequestId?: string
+  messageId?: string
+  upstreamMessageId?: string
   /** Downstream caller id recorded on each request */
   clientUserId?: string
   /** Correlation ids stored inside the log's `extra` blob */
@@ -208,6 +210,7 @@ export type RequestPluginAdminStep = {
 }
 
 export interface LogOtherData {
+  uid_refund?: boolean
   admin_info?: {
     /** Lifecycle snapshot captured when this consumption/settlement log was written. */
     timing?: Record<string, unknown> | null
@@ -557,6 +560,8 @@ export interface GetLogsParams {
   group?: string
   request_id?: string
   upstream_request_id?: string
+  message_id?: string
+  upstream_message_id?: string
   client_user_id?: string
   mt_session_id?: string
   trace_id?: string
@@ -630,6 +635,7 @@ export interface GetTaskLogsParams {
 export interface FetchLogsConfig {
   logCategory: LogCategory
   isAdmin: boolean
+  isRoot?: boolean
   page: number
   pageSize: number
   searchParams: Record<string, unknown>

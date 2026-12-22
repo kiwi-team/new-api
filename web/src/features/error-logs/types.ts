@@ -34,8 +34,11 @@ export type ErrorLog = {
   request_id: string
   request_path?: string
   upstream_request_id?: string
+  message_id?: string
+  upstream_message_id?: string
   status_code: number
   use_time_ms: number
+  request_body_size?: number | null
   ip: string
   client_user_id: string
   client_scenairo: string
@@ -47,12 +50,15 @@ export type ErrorLog = {
 }
 
 export type ErrorLogFilters = {
+  upstream_request_id?: string
   id?: string
   ip?: string
   start_timestamp?: number
   end_timestamp?: number
   model_name?: string
   request_id?: string
+  message_id?: string
+  upstream_message_id?: string
   channel?: number
   token_id?: number
   client_user_id?: string

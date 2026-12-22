@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -41,6 +42,58 @@ func speechContext(input *dto.AudioRequest) (*gin.Context, *httptest.ResponseRec
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(common.JsonStringify(input)))
 	ctx.Request.Header.Set("Content-Type", "application/json")
 	return ctx, recorder
+}
+
+type speechUploadTransport struct{ path string }
+
+func (s *speechUploadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	defer req.Body.Close()
+	if req.Method != http.MethodPut || !strings.HasPrefix(req.URL.Path, "/audios/") {
+		return nil, fmt.Errorf("unexpected upload: %s %s", req.Method, req.URL.Path)
+	}
+	s.path = req.URL.Path
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+}
+
+func TestElevenLabsV3SpeechResponse(t *testing.T) {
+	db := setupRelayBillingDatabase(t, "sqlite")
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	oldOptions, oldTLS := common.OptionMap, common.TLSInsecureSkipVerify
+	common.TLSInsecureSkipVerify = false
+	common.OptionMap = map[string]string{
+		"S3Region": "us-east-1", "S3Bucket": "speech", "S3Endpoint": "storage.example",
+		"S3AK": "test-id", "S3SK": "test-secret",
+	}
+	t.Cleanup(func() { common.OptionMap, common.TLSInsecureSkipVerify = oldOptions, oldTLS })
+	if service.GetHttpClient() == nil {
+		service.InitHttpClient()
+	}
+	client := service.GetHttpClient()
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+
+	for _, estimate := range []int{3, 0} {
+		t.Run(fmt.Sprintf("estimate_%d", estimate), func(t *testing.T) {
+			upload := &speechUploadTransport{}
+			client.Transport = upload
+			request := &dto.AudioRequest{Model: "eleven_v3", Input: "果果a", Voice: "Rachel"}
+			ctx, recorder := speechContext(request)
+			info := relaycommon.GenRelayInfoOpenAIAudio(ctx, request)
+			info.SetEstimatePromptTokens(estimate)
+			resp := &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"audio/mpeg"}},
+				Body: io.NopCloser(strings.NewReader("ID3")), ContentLength: 3,
+			}
+			usage, apiErr := GetAdaptor(constant.APITypeElevenLabs).DoResponse(ctx, resp, info)
+			require.Nil(t, apiErr)
+			assert.Equal(t, &dto.Usage{PromptTokens: estimate, TotalTokens: estimate}, usage)
+			require.NotEmpty(t, upload.path)
+			audioURL := "https://speech.storage.example" + upload.path
+			assert.Equal(t, audioURL, common.GetContextKeyString(ctx, constant.ContextKeyAudioUrl))
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.JSONEq(t, fmt.Sprintf(`{"success":true,"message":"","data":{"audio_url":%q}}`, audioURL), recorder.Body.String())
+		})
+	}
 }
 
 func TestNativeSpeechRequestContract(t *testing.T) {
@@ -436,7 +489,7 @@ func TestNativeSpeechBillingDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := setupRelayBillingDatabase(t, dialect)
-			extra := []any{&model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.QuotaDataAppliedEvent{}, &model.CliendUserQuota{}, &model.ProjectAllocation{}}
+			extra := []any{&model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.CliendUserQuota{}, &model.ProjectAllocation{}}
 			require.NoError(t, db.AutoMigrate(extra...))
 			oldExport, oldCount := common.DataExportEnabled, constant.CountToken
 			common.DataExportEnabled, constant.CountToken = true, false

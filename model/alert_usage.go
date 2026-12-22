@@ -54,22 +54,85 @@ func AlertStatisticsReady(ctx context.Context, since int64) (bool, error) {
 			return false, e
 		}
 	}
-	var pending []string
-	if err := DB.WithContext(ctx).Model(&QuotaDataEventRecord{}).Where("state IN ?", []string{"pending", "quarantined"}).Limit(1).Pluck("event_id", &pending).Error; err != nil || len(pending) > 0 {
-		return false, err
+	if !LocalAlertStatisticsReady() {
+		return false, nil
 	}
-	if common.RedisEnabled && common.RDB != nil {
-		n, err := common.RDB.XLen(ctx, quotaDataStream).Result()
-		if err != nil || n > 0 {
+	// A rolling upgrade can leave v1 consumers working alongside v2.
+	// Read their progress only for authoritative decisions. Never acknowledge
+	// old messages or let a legacy backlog prevent the API from starting.
+	db := DB.WithContext(ctx)
+	if quotaQueue == nil || db.Migrator().HasTable(&QuotaDataEventRecord{}) {
+		var pending []string
+		err := db.Model(&QuotaDataEventRecord{}).
+			Where("state IN ? OR (state = ? AND (source = ? OR created_at >= ? OR created_at IS NULL OR created_at = 0))",
+				[]string{"pending", quotaSQLPending}, "quarantined", quotaSQLSource, since/1000).
+			Limit(1).Pluck("event_id", &pending).Error
+		if err != nil || len(pending) != 0 {
 			return false, err
 		}
 	}
-	return LocalAlertStatisticsReady(), nil
+	if common.RedisEnabled && common.RDB != nil {
+		const oldStream = "quota_data:v1:events"
+		n, err := common.RDB.XLen(ctx, oldStream).Result()
+		if err != nil || n != 0 {
+			return false, err
+		}
+		group, err := common.RDB.XPending(ctx, oldStream, "quota-data-writers-v1").Result()
+		if err != nil && !strings.HasPrefix(err.Error(), "NOGROUP") {
+			return false, err
+		}
+		if err == nil && group.Count != 0 {
+			return false, nil
+		}
+	}
+	if q := quotaQueue; q != nil {
+		// Capture once, so newly arriving traffic cannot move the target.
+		var through [quotaPartitions]int64
+		for i := range through {
+			_, last, err := q.freeze(ctx, i+1, true)
+			if err != nil {
+				return false, err
+			}
+			through[i] = last
+		}
+		wait, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			var rows []QuotaDataBatchCheckpoint
+			if err := DB.WithContext(wait).Where("epoch = ?", q.epoch).Order("partition_id").Find(&rows).Error; err != nil {
+				return false, err
+			}
+			if len(rows) != quotaPartitions {
+				return false, nil
+			}
+			ready := true
+			for i, row := range rows {
+				if row.PartitionID != i+1 || row.LastSeq < through[i] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				return true, nil
+			}
+			select {
+			case <-wait.Done():
+				return false, ctx.Err()
+			case <-tick.C:
+			}
+		}
+	}
+	return true, nil
 }
 
 const alertStatisticsBoundary = "AlertStatisticsBoundary"
 
 func LocalAlertStatisticsReady() bool {
+	if quotaInitializing.Load() || quotaSpoolFailed.Load() {
+		return false
+	}
 	f, err := os.Open(quotaDataSpoolDir())
 	if errors.Is(err, os.ErrNotExist) {
 		return true
@@ -83,7 +146,7 @@ func LocalAlertStatisticsReady() bool {
 		return false
 	}
 	for _, entry := range entries {
-		if (entry.IsDir() && entry.Name() == "quarantine") || strings.HasSuffix(entry.Name(), ".json") || strings.HasSuffix(entry.Name(), ".quarantined") {
+		if (entry.IsDir() && entry.Name() == "quarantine") || strings.HasPrefix(entry.Name(), ".pending-") || strings.HasSuffix(entry.Name(), ".json") || strings.HasSuffix(entry.Name(), quotaSpoolSuffix) || strings.HasSuffix(entry.Name(), ".quarantined") {
 			return false
 		}
 	}

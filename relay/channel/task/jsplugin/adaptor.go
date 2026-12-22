@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -586,7 +585,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		responseBody, stopped, err = a.readSubmitEvents(c.Request.Context(), resp, a.submitContext(c, info), submitEventStream{client: client, frameLimit: replyLimit})
 		relayed = client != nil && c.Writer.Written()
 		a.keepReservation = stopped
-		if err == nil && os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+		if err == nil && common.SaveRequestResponse.Enabled() {
 			// The plugin has assembled the bounded SSE result; log that JSON
 			// snapshot before parseSubmitResponse can compact its taskData.
 			logBody, _ = common.Marshal(responseBody)
@@ -601,7 +600,7 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 			err = fmt.Errorf("task submit response exceeds size limit")
 		}
 		responseBody = string(body)
-		if err == nil && os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+		if err == nil && common.SaveRequestResponse.Enabled() {
 			logBody = body
 		}
 		var decoded any

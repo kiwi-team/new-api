@@ -25,6 +25,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -235,6 +236,60 @@ var volatileReplyFields = regexp.MustCompile(`"(id|created|created_at|response_i
 
 func normalizedReply(text string) string {
 	return volatileReplyFields.ReplaceAllString(text, `"$1":0`)
+}
+
+func TestRelayLogOptionsTakeEffectWithoutRestart(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.ErrorLog{}, &model.SystemTask{}, &model.SettlementConfig{}, &model.QuotaDataEventRecord{}))
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "sk-static"))
+	for _, option := range []common.LogOption{common.SaveErrorLog, common.SaveRequestResponse, common.SaveRequestHeaders} {
+		testutil.SetLogOption(t, option, false)
+	}
+	h.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		if gjson.Get(request.Body, "input").Str == "reject" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"invalid input","type":"invalid_request_error"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"model":"m","usage":{"prompt_tokens":500,"total_tokens":500}}`)
+	}
+
+	for _, tc := range []struct {
+		bodies, headers, failures bool
+		wantErrors                int64
+	}{
+		{bodies: true},
+		{headers: true, failures: true, wantErrors: 1},
+		{wantErrors: 1},
+	} {
+		require.NoError(t, model.UpdateOptionsBulk(map[string]string{
+			"SAVE_REQUEST_RESPONSE": strconv.FormatBool(tc.bodies),
+			"SAVE_REQUEST_HEADERS":  strconv.FormatBool(tc.headers),
+			"SAVE_ERROR_LOG":        strconv.FormatBool(tc.failures),
+		}))
+		out := h.post(t, "/v1/embeddings", `{"model":"`+relayTestModel+`","input":"hello"}`)
+		require.Equal(t, http.StatusOK, out.status, out.body)
+		assert.Equal(t, 500, out.log.PromptTokens)
+		if tc.bodies {
+			assert.Equal(t, "hello", gjson.Get(out.log.Request, "input").Str)
+		} else {
+			assert.Empty(t, out.log.Request)
+		}
+		if tc.headers {
+			require.NotNil(t, out.log.Header)
+			assert.Contains(t, string(*out.log.Header), "trace-1")
+			assert.NotContains(t, string(*out.log.Header), relayTestToken)
+		} else {
+			assert.Nil(t, out.log.Header)
+		}
+
+		failed := h.post(t, "/v1/embeddings", `{"model":"`+relayTestModel+`","input":"reject"}`)
+		require.Equal(t, http.StatusBadRequest, failed.status, failed.body)
+		var count int64
+		require.NoError(t, model.LOG_DB.Model(&model.ErrorLog{}).Count(&count).Error)
+		assert.Equal(t, tc.wantErrors, count)
+	}
 }
 
 func TestRelayReturnsGatewayResponseHeaders(t *testing.T) {
@@ -2374,7 +2429,7 @@ export function egress(ctx, req) {
 // masked text, the request is billed from the upstream usage, a stop ends a
 // stream and its upstream request, and the logs show what the checks did.
 func TestReplyChecksThroughTheRelay(t *testing.T) {
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	harness := newRelayHarness(t)
 	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-reply-relay", name: "Reply", version: "1.0.0", author: {name: "Test"}};
 export function reply(ctx, res) {

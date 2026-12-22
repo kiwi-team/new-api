@@ -132,6 +132,7 @@ export function CommonLogMobileCard<TData>(props: {
   const metadata: FieldName[] = ['id', 'user', 'channel', 'token', 'group']
   const visibleMetadata = metadata.filter((id) => fields[id].visible)
   const costCell = props.cells.get('quota')
+  const bodySizeCell = props.cells.get('request_body_size')
   const contentCell = props.cells.get('content')
   const channelCell = props.cells.get('channel')
   const cacheRead = other?.cache_tokens || 0
@@ -224,6 +225,17 @@ export function CommonLogMobileCard<TData>(props: {
             </div>
           )}
       </div>
+      {timing && bodySizeCell && (
+        <div className='flex flex-wrap justify-between gap-x-2 text-xs'>
+          <span className='text-muted-foreground'>
+            {t('Request body size')}
+          </span>
+          {flexRender(
+            bodySizeCell.column.columnDef.cell,
+            bodySizeCell.getContext()
+          )}
+        </div>
+      )}
       {visibleMetadata.length > 0 && (
         <div className='grid min-w-0 grid-cols-2 gap-x-4 gap-y-0.5'>
           {visibleMetadata.map((id) => {

@@ -51,6 +51,7 @@ func GetInactiveChannelIDs(ctx context.Context, ids []int) ([]int, error) {
 }
 
 type Channel struct {
+	OwnerUserID        int     `json:"owner_user_id" gorm:"index;default:0;<-:create"`
 	Id                 int     `json:"id"`
 	Type               int     `json:"type" gorm:"default:0"`
 	Key                string  `json:"key" gorm:"not null"`
@@ -93,6 +94,8 @@ type Channel struct {
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
 }
+
+const ChannelStatusReasonSupplier = "Disabled by channel provider"
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
 
@@ -563,6 +566,10 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 }
 
 func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	return SearchChannelsInScope(DB.Model(&Channel{}), keyword, group, model, idSort, sortOptions...)
+}
+
+func SearchChannelsInScope(query *gorm.DB, keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	modelsCol := "`models`"
 
@@ -580,7 +587,7 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	order := resolveChannelSortOptions(idSort, sortOptions)
 
 	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
+	baseQuery := query.Omit("key")
 
 	// 构造WHERE子句
 	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
@@ -1222,7 +1229,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	pollingLock.Lock()
 	defer pollingLock.Unlock()
 
-	if common.MemoryCacheEnabled {
+	if common.MemoryCacheEnabled && reason != ChannelStatusReasonSupplier {
 		channelCache, _ := CacheGetChannel(channelId)
 		if channelCache == nil {
 			return false
@@ -1243,7 +1250,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			//return true
 		} else {
 			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
+			if channelCache.Status == status && !(status == common.ChannelStatusManuallyDisabled && channelCache.OwnerUserID > 0) {
 				return false
 			}
 			CacheUpdateChannelStatus(channelId, status)
@@ -1267,6 +1274,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
 			return nil, nil
 		}
+		if reason == ChannelStatusReasonSupplier && channel.Status == common.ChannelStatusManuallyDisabled && channel.GetOtherInfo()["status_reason"] != ChannelStatusReasonSupplier {
+			return nil, nil
+		}
 		// The master runs a plugin's scheduled hook when a key is disabled
 		// automatically, so another node's disable reaches it within seconds.
 		if status == common.ChannelStatusAutoDisabled && !common.IsMasterNode && channelPluginHasHook(channel, "scheduled") {
@@ -1274,10 +1284,11 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		}
 		// A manual channel operation must replace the exhaustion reason even
 		// when the status value is already manually disabled.
-		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && usingKey == "" &&
+		priorReason := channel.GetOtherInfo()["status_reason"]
+		overridesDisableReason := usingKey == "" &&
 			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
-			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if channel.Status == status && !overridesKeyExhaustion {
+			(priorReason == ChannelStatusReasonAllKeysDisabled || (reason != ChannelStatusReasonSupplier && priorReason == ChannelStatusReasonSupplier))
+		if channel.Status == status && !overridesDisableReason {
 			return nil, nil
 		}
 
@@ -1592,6 +1603,7 @@ func (channel *Channel) GetSetting() dto.ChannelSettings {
 			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("setting", nil).Error
 		}
 	}
+	setting.PublicHTTPSOnly = channel.OwnerUserID > 0
 	return setting
 }
 

@@ -18,20 +18,25 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 
+import { canAutoRefetch } from '@/lib/query-client'
 import { ROLE } from '@/lib/roles'
+import { getRateLimitDelay } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getNodeSync } from '../api'
-import { NODE_SYNC_QUERY_KEY, registeredSyncTopics } from '../lib/node-sync'
+import {
+  NODE_SYNC_QUERY_KEY,
+  nodeSyncState,
+  registeredSyncTopics,
+} from '../lib/node-sync'
 
 const UPDATING_INTERVAL_MS = 3_000
+const UPDATING_WINDOW_MS = 30_000
 const IDLE_INTERVAL_MS = 30_000
 
 /**
- * Which nodes have loaded the latest change of each topic. Refetches every
- * 3 s while an online node has not loaded a watched topic (every topic
- * without a list), otherwise every 30 s and when the window gets focus.
- * Only the root user can read it.
+ * Poll quickly only for recent changes. A hidden page indicator checks again
+ * on focus or save. The system instances panel watches all topics.
  */
 export function useNodeSync(topics?: string[]) {
   const isRoot = useAuthStore(
@@ -43,14 +48,26 @@ export function useNodeSync(topics?: string[]) {
     enabled: isRoot,
     retry: false,
     meta: { errorToast: false },
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: canAutoRefetch,
     refetchInterval: (query) => {
-      const sync = query.state.data
+      const { data: sync, error, errorUpdatedAt } = query.state
+      if (error) {
+        // A short Retry-After must not make a failed poll run more often.
+        return Math.max(
+          IDLE_INTERVAL_MS,
+          getRateLimitDelay(error, errorUpdatedAt)
+        )
+      }
       if (!sync) return IDLE_INTERVAL_MS
       const watched = registeredSyncTopics(sync, topics)
-      const updating = sync.nodes.some(
-        (node) =>
-          node.online && watched.some((topic) => !node.topics[topic]?.synced)
+      const online = sync.nodes.filter((node) => node.online)
+      if (topics && (online.length < 2 || watched.length === 0)) return false
+      const now = Date.now()
+      const updating = sync.topics.some(
+        ({ topic, updated_at }) =>
+          watched.includes(topic) &&
+          Math.abs(now - updated_at * 1000) < UPDATING_WINDOW_MS &&
+          online.some((node) => nodeSyncState(node, [topic]) === 'updating')
       )
       return updating ? UPDATING_INTERVAL_MS : IDLE_INTERVAL_MS
     },

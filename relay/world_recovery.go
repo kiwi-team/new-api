@@ -23,13 +23,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RecoverWorldSessions scans the node's persistent journal. Only starting and
+// RecoverWorldSessions scans the node's persistent journal. Only uploading, starting, expired deliveries and
 // pending records with a confirmed reservation are eligible for automatic
 // settlement. A crash within a money transfer requires ledger reconciliation.
 func RecoverWorldSessions(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
+		cleanWorldSpools(worldSpoolDir(), time.Now())
 		dir := common.GetEnvOrDefaultString("WORLD_JOURNAL_DIR", "world-journal")
 		files, err := os.ReadDir(dir)
 		if err != nil && !os.IsNotExist(err) {
@@ -81,6 +82,23 @@ func recoverWorld(parent context.Context, path string) error {
 	var j worldJournal
 	if common.Unmarshal(b, &j) != nil || j.WorldID != id {
 		return errors.New("invalid journal")
+	}
+	// A slow download can exceed the five-minute orphan threshold.
+	// A crashed sender leaves a bounded grace period, never a second world.
+	if j.Status == "delivering" && j.Reactor != nil {
+		if j.DeliveryUntil > time.Now().Unix() {
+			return nil
+		}
+		j.Status = "pending"
+		j.DeliveryUntil = 0
+	}
+	// A file-only reservation cannot own a GPU. The serving process must
+	// persist "starting" before it can issue POST /sessions. Never infer
+	// rejection from a missing ID in a starting or legacy journal.
+	if j.Status == "uploading" && j.Reactor != nil && j.ProviderID == "" {
+		j.Status = "pending"
+		j.CreationRejected = true
+		j.Seconds = common.GetPointer(0.)
 	}
 	if j.Snapshot == nil || (j.Status != "starting" && j.Status != "pending") {
 		return errors.New("requires ledger review")

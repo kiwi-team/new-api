@@ -84,25 +84,33 @@ const ChannelsContext = createContext<ChannelsContextType | undefined>(
 // Provider
 // ============================================================================
 
-export function ChannelsProvider({ children }: { children: React.ReactNode }) {
+export function ChannelsProvider({
+  children,
+  supplier = false,
+}: {
+  children: React.ReactNode
+  supplier?: boolean
+}) {
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Channel | null>(null)
   const [currentTag, setCurrentTag] = useState<string | null>(null)
   const [enableTagMode, setEnableTagMode] = useState(() => {
-    return localStorage.getItem('enable-tag-mode') === 'true'
+    return !supplier && localStorage.getItem('enable-tag-mode') === 'true'
   })
   const [sorting, setSorting] = useState<SortingState>(() => [
     {
       id:
-        localStorage.getItem('channels-id-sort') === 'true' ? 'id' : 'priority',
+        supplier || localStorage.getItem('channels-id-sort') === 'true'
+          ? 'id'
+          : 'priority',
       desc: true,
     },
   ])
   const idSort = sorting[0]?.id === 'id'
   useEffect(() => {
     // Retain the existing ID-sort preference for returning users.
-    localStorage.setItem('channels-id-sort', String(idSort))
-  }, [idSort])
+    if (!supplier) localStorage.setItem('channels-id-sort', String(idSort))
+  }, [idSort, supplier])
   const [batchMode, setBatchMode] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
   const [priorityActionContainer, setPriorityActionContainer] =

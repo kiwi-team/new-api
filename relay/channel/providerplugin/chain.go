@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -348,14 +349,20 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 	dialer := *websocket.DefaultDialer
 	dialer.Subprotocols = request.Protocols
 	dialer.HandshakeTimeout = 30 * time.Second
-	if info.ChannelSetting.Proxy != "" {
+	if info.ChannelSetting.PublicHTTPSOnly {
+		if target.Scheme != "wss" || target.User != nil {
+			return nil, errors.New("supplier request requires TLS")
+		}
+		dialer.Proxy = nil
+		dialer.NetDialContext = service.DialSupplier
+	} else if info.ChannelSetting.Proxy != "" {
 		proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
 		if proxyErr != nil {
 			return nil, proxyErr
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
 	}
-	if info.ChannelSetting.TLSInsecureSkipVerify {
+	if !info.ChannelSetting.PublicHTTPSOnly && info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
 	session, resp, err := dialer.DialContext(c.Request.Context(), target.String(), header)

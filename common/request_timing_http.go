@@ -32,6 +32,22 @@ type HTTPDoer interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
+type taskQueryClientKey struct{}
+
+// WithTaskQueryClient carries a mandatory client through legacy task adaptors
+// whose FetchTask API accepts a proxy string but no transport settings.
+func WithTaskQueryClient(ctx context.Context, client *http.Client) context.Context {
+	return context.WithValue(ctx, taskQueryClientKey{}, client)
+}
+
+func taskQueryClient(ctx context.Context) *http.Client {
+	if ctx == nil {
+		return nil
+	}
+	client, _ := ctx.Value(taskQueryClientKey{}).(*http.Client)
+	return client
+}
+
 // TimingHTTPClient also satisfies provider SDK HTTP client interfaces.
 type TimingHTTPClient struct {
 	Client  HTTPDoer
@@ -256,6 +272,11 @@ func (call *TimingCall) snapshotLocked() map[string]any {
 
 // DoTimedHTTP observes the existing request; its cancellation, redirects and client remain unchanged.
 func DoTimedHTTP(source context.Context, client HTTPDoer, req *http.Request, purpose string, primary bool) (*http.Response, error) {
+	if purpose == "task_query" {
+		if required := taskQueryClient(source); required != nil {
+			client = required
+		}
+	}
 	if req == nil {
 		return client.Do(req)
 	}

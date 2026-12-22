@@ -29,7 +29,7 @@ type h2Watch struct {
 type h2Window struct {
 	samples                    [8]common.HTTP2WriteSample
 	count                      int
-	severe, normal             int
+	severe, normal, strong     int
 	suspect                    bool
 	busyPercent                int64
 	ackPerSecond, retransBytes uint64
@@ -37,16 +37,16 @@ type h2Window struct {
 
 // add checks a rolling five-second interval until the first bad window.
 // Subsequent decisions consume disjoint windows. Gaps, counter resets and
-// incomplete TCP_INFO never contribute to the ten-second cutoff.
+// incomplete TCP_INFO never contribute to either isolation threshold.
 func (w *h2Window) add(v common.HTTP2WriteSample, valid bool, oldest time.Time) string {
 	if w.count > 0 {
 		last := w.samples[w.count-1]
 		if v.At.Sub(last.At) > 2*time.Second || !v.At.After(last.At) || v.Busy < last.Busy || v.Sent < last.Sent || v.Acked < last.Acked || v.Retrans < last.Retrans {
-			w.count, w.severe, w.normal = 0, 0, 0
+			w.count, w.severe, w.normal, w.strong = 0, 0, 0, 0
 		}
 	}
 	if !valid {
-		w.count, w.severe, w.normal = 0, 0, 0
+		w.count, w.severe, w.normal, w.strong = 0, 0, 0, 0
 		return ""
 	}
 	if w.count == len(w.samples) {
@@ -76,24 +76,37 @@ func (w *h2Window) add(v common.HTTP2WriteSample, valid bool, oldest time.Time) 
 	reason := ""
 	if !oldest.IsZero() && v.At.Sub(oldest) >= 3*time.Second && v.Busy-first.Busy >= elapsed*4/5 {
 		switch {
-		case sent >= 32<<10 && float64(retrans)/float64(sent) >= 0.05 && small >= 3 && float64(ack)/elapsed.Seconds() < 64<<10:
+		case sent >= 32<<10 && float64(retrans)/float64(sent) >= 0.05 && small >= 3 && w.ackPerSecond < 64<<10:
 			reason = "retransmit"
 		case !v.WritingSince.IsZero() && !v.WritingSince.After(first.At) && queued >= 3 && ack < 1024:
 			reason = "no_ack_progress"
+		case sent > 0 && float64(retrans)/float64(sent) >= 0.10 && small >= 3 && queued >= 3 && w.ackPerSecond < 8<<10:
+			reason = "slow_retransmit"
 		}
 	}
 	if reason != "" {
 		w.severe++
-		w.suspect = true
 		w.normal = 0
+		// A low-volume ratio needs 30s of sustained evidence. Never let
+		// one slow window shorten the two-window fast isolation path.
+		if reason == "slow_retransmit" {
+			w.strong = 0
+		} else {
+			w.strong++
+		}
+		if w.strong > 0 || w.severe >= 6 {
+			w.suspect = true
+		} else {
+			reason = ""
+		}
 	} else {
-		w.severe = 0
+		w.severe, w.strong = 0, 0
 		w.normal++
 		if w.normal >= 2 {
 			w.suspect = false
 		}
 	}
-	if w.suspect {
+	if w.suspect || w.severe > 0 {
 		w.samples[0] = v
 		w.count = 1
 	} else {
@@ -103,20 +116,34 @@ func (w *h2Window) add(v common.HTTP2WriteSample, valid bool, oldest time.Time) 
 	return reason
 }
 
+// The same atomic word orders successful writes, response headers, local
+// cancellation and the single replay handoff. Late trace callbacks still
+// record evidence after cancellation, even after RoundTrip has returned.
+const (
+	h2Written uint32 = 1 << iota
+	h2ResponseSeen
+	h2Canceled
+	h2Replayed
+)
+
 type h2Send struct {
-	group                      *h2Group
-	gen                        *h2Generation
-	trial, extra               bool
-	skipped, channel           int
-	firstHeader                atomic.Bool
-	parent                     context.Context
-	cancel                     context.CancelCauseFunc
-	attempt                    *h2Attempt
-	headers, written, response atomic.Bool
+	group            *h2Group
+	gen              *h2Generation
+	trial, extra     bool
+	skipped, channel int
+	firstHeader      atomic.Bool
+	parent           context.Context
+	cancel           context.CancelCauseFunc
+	attempt          *h2Attempt
+	headers          atomic.Bool
+	state            atomic.Uint32
 	// Protected by group.mu, including late callbacks after RoundTrip returns.
-	watch      *h2Watch
-	finished   bool
-	canceledAt time.Time
+	watch        *h2Watch
+	finished     bool
+	canceledAt   time.Time
+	cancelReason string
+	cancelGrace  time.Duration
+	cancelStage  string
 }
 
 func (s *h2Send) detachLocked() {
@@ -143,7 +170,7 @@ func (s *h2Send) gotConn(info httptrace.GotConnInfo) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	s.detachLocked()
-	if s.finished || g.closed || conn == nil || s.written.Load() || s.response.Load() {
+	if s.finished || g.closed || conn == nil || s.state.Load() != 0 {
 		return
 	}
 	now := time.Now()
@@ -180,7 +207,7 @@ func (g *h2Group) applySampleLocked(gen *h2Generation, w *h2Watch, v common.HTTP
 		}
 	}
 	reason := w.window.add(v, valid, oldest)
-	if reason == "" || w.window.severe < 2 {
+	if reason == "" || (w.window.strong < 2 && w.window.severe < 6) {
 		g.mu.Unlock()
 		return
 	}
@@ -202,15 +229,12 @@ func (g *h2Group) applySampleLocked(gen *h2Generation, w *h2Watch, v common.HTTP
 			})
 		}
 	}
-	var cancels []*h2Send
+	var candidates []*h2Send
 	if enforce && w.isolated && !gen.retiredAt.IsZero() && now.Sub(gen.retiredAt) >= h2DrainGrace && w.window.severe >= 6 {
 		for s, start := range w.sends {
-			if s.attempt == nil || !s.attempt.allowed || s.attempt.calls.Load() != 1 || !s.canceledAt.IsZero() ||
-				s.parent.Err() != nil || s.written.Load() || s.response.Load() || start.After(gen.retiredAt) {
-				continue
+			if s.attempt != nil && s.attempt.allowed && !start.After(gen.retiredAt) {
+				candidates = append(candidates, s)
 			}
-			s.canceledAt = time.Now()
-			cancels = append(cancels, s)
 		}
 	}
 	refs, pending, windows := gen.refs, len(w.sends), w.window.severe
@@ -220,32 +244,54 @@ func (g *h2Group) applySampleLocked(gen *h2Generation, w *h2Watch, v common.HTTP
 		refs = pending
 	}
 	g.mu.Unlock()
-	for _, s := range cancels {
-		if !s.written.Load() && !s.response.Load() {
-			stage := "waiting_for_header_write"
-			if s.headers.Load() {
-				stage = "uploading_body"
-			} else if s.firstHeader.Load() {
-				stage = "writing_headers"
-			}
-			common.RecordShardTiming(s.parent, map[string]any{"isolation_send_stage": stage, "isolation_reason": reason, "isolation_grace_ms": now.Sub(gen.retiredAt).Milliseconds()})
-			s.cancel(errH2Stalled)
+	canceled := 0
+	for _, s := range candidates {
+		if s.cancelStalled(w, now, reason) {
+			canceled++
 		}
 	}
-	if event || len(cancels) > 0 {
-		logger.LogWarn(context.Background(), common.LogText("HTTP/2 isolation mode=%s channel=%d shard=%d generation=%d conn=%s reason=%s windows=%d active=%d pending=%d canceled=%d cwnd=%d queued=%d write_pct=%d ack_bytes_per_sec=%d retrans_bytes=%d transports=%d",
-			g.pool.key.mode, w.channel, w.shard, gen.number, w.id, reason, windows, refs, pending, len(cancels), v.Cwnd, v.NotSent, busy, ack, retrans, live))
+	if event || canceled > 0 {
+		logger.LogWarn(context.Background(), common.LogText("HTTP/2 isolation mode=%s channel=%d shard=%d generation=%d conn=%s reason=%s windows=%d active=%d pending=%d canceled=%d cwnd=%d queued=%d write_pct=%d ack_bytes_per_sec=%d retrans_bytes=%d transports=%d process_transports=%d transport_limit=%d",
+			g.pool.key.mode, w.channel, w.shard, gen.number, w.id, reason, windows, refs, pending, canceled, v.Cwnd, v.NotSent, busy, ack, retrans, live, h2TransportCount.Load(), h2TransportLimit(true)))
 	}
 	if event && enforce {
 		closeIdleConnections(gen.transport)
 	}
 }
 
+// A stream can move to a different socket, finish or receive headers while
+// the sampler is processing other streams. Claim cancellation only at handoff.
+// Never block the pool on timing collection or context cancellation.
+func (s *h2Send) cancelStalled(w *h2Watch, now time.Time, reason string) bool {
+	g := s.group
+	g.mu.Lock()
+	start, attached := w.sends[s]
+	stage := "waiting_for_header_write"
+	if s.headers.Load() {
+		stage = "uploading_body"
+	} else if s.firstHeader.Load() {
+		stage = "writing_headers"
+	}
+	if g.closed || s.finished || !attached || s.watch != w || start.After(s.gen.retiredAt) ||
+		w.window.severe < 6 || s.attempt == nil || !s.attempt.allowed || s.attempt.calls.Load() != 1 || s.parent.Err() != nil ||
+		!s.state.CompareAndSwap(0, h2Canceled) {
+		g.mu.Unlock()
+		return false
+	}
+	s.canceledAt = time.Now()
+	s.cancelReason = reason
+	s.cancelGrace = now.Sub(s.gen.retiredAt)
+	s.cancelStage = stage
+	g.mu.Unlock()
+	s.cancel(errH2Stalled)
+	return true
+}
+
 func (s *h2Send) progress(response bool) {
 	if response {
-		s.response.Store(true)
+		s.state.Or(h2ResponseSeen)
 	} else {
-		s.written.Store(true)
+		s.state.Or(h2Written)
 	}
 	g := s.group
 	g.mu.Lock()

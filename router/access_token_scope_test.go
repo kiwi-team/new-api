@@ -1,12 +1,14 @@
 package router
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,10 +19,15 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/channel/task/suno"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,6 +89,12 @@ var accessTokenExemptRoutes = []string{
 	// API key authentication (TokenAuthReadOnly).
 	"GET /api/usage/token/",
 	"GET /api/log/token",
+
+	// Ark's native API prefix is authenticated by the relay (TokenAuth).
+	"POST /api/v3/seed_world/worlds",
+	"GET /api/v3/seed_world/worlds/:world_id",
+	"POST /api/v3/seed_world/sessions",
+	"GET /api/v3/seed_world/sessions/:session_id",
 }
 
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
@@ -505,6 +518,10 @@ func TestStoredOptionManagement(t *testing.T) {
 	t.Setenv("LOG_SQL_DSN", "")
 	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "records.db"))
 	t.Setenv("NODE_TYPE", "master")
+	logOptions := []common.LogOption{common.SaveErrorLog, common.SaveRequestResponse, common.SaveRequestHeaders}
+	for _, key := range logOptions {
+		t.Setenv(string(key), "true")
+	}
 	common.InitEnv()
 	require.NoError(t, model.InitDB())
 	require.NoError(t, model.InitLogDB())
@@ -572,6 +589,25 @@ func TestStoredOptionManagement(t *testing.T) {
 		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
 		require.Equal(t, success, result.Success, "%s", rec.Body.Bytes())
 		return rec.Body.Bytes()
+	}
+	for _, option := range logOptions {
+		key := string(option)
+		assert.Equal(t, "false", common.OptionMap[key])
+		assert.False(t, option.Enabled(), "legacy environment variable %s must not turn on capture", key)
+		require.NoError(t, model.UpdateOption(key, "true"))
+		assert.True(t, option.Enabled())
+		require.Error(t, model.UpdateOption(key, "invalid"))
+		assert.True(t, option.Enabled())
+		request("PUT", "", fmt.Sprintf(`{"key":%q,"value":"false"}`, key), 200, true)
+		assert.False(t, option.Enabled())
+		// Simulate another node enabling and then deleting the override.
+		require.NoError(t, model.DB.Model(&model.Option{Key: key}).Update("value", "true").Error)
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		assert.True(t, option.Enabled())
+		require.NoError(t, model.DB.Delete(&model.Option{Key: key}).Error)
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		assert.Equal(t, "false", common.OptionMap[key])
+		assert.False(t, option.Enabled())
 	}
 	request("GET", "object_storage", "", 200, true)
 	request("PUT", "object_storage", "{}", 400, false)
@@ -659,4 +695,441 @@ func TestStoredOptionManagement(t *testing.T) {
 	require.NoError(t, model.LoadOptionsFromDatabase())
 	assert.Equal(t, defaultName, common.SystemName)
 	assert.NotContains(t, common.OptionMap, "option/Foo_2")
+}
+
+func TestChannelProviderAccess(t *testing.T) {
+	// Exercise real session verification, PAT resolution and the registered routes.
+	if os.Getenv("TEST_PROVIDER_CHILD") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChannelProviderAccess$")
+		cmd.Env = append(os.Environ(), "TEST_PROVIDER_CHILD=1", "SQL_DSN=local", "LOG_SQL_DSN=", "REDIS_CONN_STRING=")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("NODE_TYPE", "master")
+	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "provider.db"))
+	t.Setenv("GLOBAL_API_RATE_LIMIT", "1000")
+	gin.SetMode(gin.TestMode)
+	common.InitEnv()
+	require.NoError(t, i18n.Init())
+	ratio_setting.InitRatioSettings()
+	require.NoError(t, model.InitDB())
+	model.LOG_DB = model.DB
+	require.NoError(t, authz.Init(model.DB))
+	common.MemoryCacheEnabled = true
+	engine := gin.New()
+	SetApiRouter(engine)
+	account := func(name string, role int) (int, string) {
+		user := model.User{Username: name, Password: "test-password", AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled, AuthVersion: 1}
+		require.NoError(t, model.DB.Create(&user).Error)
+		bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+		require.NoError(t, err)
+		return user.Id, bundle.AccessToken
+	}
+	id, a := account("supplier-a", common.RoleChannelProvider)
+	_, b := account("supplier-b", common.RoleChannelProvider)
+	_, member := account("member", common.RoleCommonUser)
+	_, admin := account("operator", common.RoleAdminUser)
+	_, root := account("owner", common.RoleRootUser)
+	pat := func(scope string) string {
+		scopes, err := service.NormalizeAccessTokenScopes(id, common.RoleChannelProvider, []string{scope})
+		require.NoError(t, err)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := model.UserAccessToken{Name: scope, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+		require.NoError(t, token.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(id, &token, service.AccessTokenMaxPerUser))
+		return raw
+	}
+	read, create := pat("channel:read"), pat("channel:sensitive_write")
+	for _, scope := range []string{"usage:read", "channel:secret_view", "api_key:write", "wallet:read", "user:write"} {
+		_, err := service.NormalizeAccessTokenScopes(id, common.RoleChannelProvider, []string{scope})
+		assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+	}
+	call := func(token, method, path, body string, want int, proofs ...string) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "https://example.org/api/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		if len(proofs) > 0 {
+			req.Header.Set("X-Security-Proof", proofs[0])
+		}
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		require.Equal(t, want, rec.Code, "%s %s: %s", method, path, rec.Body.String())
+		return rec.Body.String()
+	}
+	const createUser = `{"role":2,"username":"new-supplier","password":"Strong-Test-Password9"}`
+	call(admin, "POST", "user/", createUser, 403)
+	assert.Contains(t, call(root, "POST", "user/", createUser, 403), "SECURITY_PROOF_REQUIRED")
+	identity, err := service.ParseAccessToken(root)
+	require.NoError(t, err)
+	binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopeAdminUserCreate, Context: []byte(`{"role":2}`)})
+	require.NoError(t, err)
+	proof, err := service.CompleteSecurityVerification(identity, binding, "password")
+	require.NoError(t, err)
+	assert.Contains(t, call(root, "POST", "user/", createUser, 200, proof.ProofToken), `"success":true`)
+	var newSupplier model.User
+	require.NoError(t, model.DB.Where("username = ?", "new-supplier").First(&newSupplier).Error)
+	assert.Equal(t, common.RoleChannelProvider, newSupplier.Role)
+	assert.Contains(t, call(root, "POST", "user/", createUser, 403, proof.ProofToken), "SECURITY_PROOF_CONSUMED")
+	const body = `{"mode":"single","channel":{"id":99,"type":1,"name":"private-a","models":"gpt-4o-mini","key":"test-key","owner_user_id":999,"group":"vip","status":2,"ratio":8,"priority":999,"weight":77,"balance":90,"used_quota":123,"setting":"{\"proxy\":\"http://localhost\"}","settings":"{}"}}`
+	call(member, "GET", "channel/", "", 403)
+	call(read, "POST", "channel/", body, 403)
+	call(create, "GET", "channel/", "", 403)
+	for _, p := range []string{"log/self", "log/self/export", "token/", "user/models", "user/topup/self", "data/self", "channel/test", "channel/ops", "channel/update_balance", "channel/channel-name-list", "channel/models_enabled", "audit/self", "user/"} {
+		call(a, "GET", p, "", 403)
+	}
+	call(a, "POST", "channel/fix", "{}", 403)
+	call(a, "DELETE", "channel/disabled", "", 403)
+	assert.NotContains(t, call(a, "GET", "user/self", "", 200), `"used_quota"`)
+	assert.Contains(t, call(a, "GET", "user/menu", "", 200), `"channel"`)
+	result := call(create, "POST", "channel/", body, 200)
+	require.Contains(t, result, `"success":true`)
+	var ch model.Channel
+	require.NoError(t, model.DB.Where("name = ?", "private-a").First(&ch).Error)
+	require.Equal(t, id, ch.OwnerUserID)
+	assert.NotEqual(t, 99, ch.Id)
+	assert.Equal(t, "default", ch.Group)
+	assert.EqualValues(t, 100, ch.GetWeight())
+	assert.Zero(t, ch.GetPriority())
+	assert.Zero(t, ch.UsedQuota)
+	assert.Zero(t, ch.Balance)
+	assert.Empty(t, ch.GetSetting().Proxy)
+	chosen, err := model.GetRandomSatisfiedChannel("default", "gpt-4o-mini", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, chosen)
+	assert.Equal(t, ch.Id, chosen.Id)
+	cid := strconv.Itoa(ch.Id)
+	require.NoError(t, model.DB.Model(&ch).Updates(map[string]any{"balance": 55, "used_quota": 666, "priority": 8}).Error)
+	for _, path := range []string{"channel/", "channel/search?keyword=private", "channel/?tag_mode=true&owner_user_id=" + strconv.Itoa(id)} {
+		own := call(read, "GET", path, "", 200)
+		assert.Contains(t, own, "private-a")
+		assert.Contains(t, own, `"balance":55`)
+		assert.Contains(t, own, `"used_quota":666`)
+		assert.NotContains(t, own, "test-key")
+		other := call(b, "GET", path, "", 200)
+		assert.Contains(t, other, `"total":0`)
+		assert.Contains(t, other, `"type_counts":{}`)
+		assert.NotContains(t, other, "private-a")
+	}
+	for _, path := range []string{"channel/", "channel/test/", "channel/update_balance/", "channel/fetch_models/"} {
+		call(b, "GET", path+cid, "", 404)
+	}
+	// Use the real supplier client with a local TLS fixture for the upstream.
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/dashboard/billing/subscription":
+			_, _ = io.WriteString(w, `{"hard_limit_usd":50}`)
+		case "/v1/dashboard/billing/usage":
+			_, _ = io.WriteString(w, `{"total_usage":500}`)
+		case "/suno/fetch":
+			_, _ = io.WriteString(w, "supplier task")
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-4o-mini"}]}`)
+		case "/v1/chat/completions":
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-test","model":"gpt-4o-mini","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+		default:
+			t.Errorf("unexpected upstream path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	client := service.SupplierHTTPClient()
+	oldTransport := client.Transport
+	transport := upstream.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
+	client.Transport = transport
+	defer func() { client.Transport = oldTransport; transport.CloseIdleConnections() }()
+	for _, enabled := range []bool{false, true} {
+		previous := common.RequestTimingEnabled
+		common.RequestTimingEnabled = enabled
+		adaptor := &suno.TaskAdaptor{}
+		service.AttachChannelTaskScope(t.Context(), adaptor, &ch)
+		resp, err := adaptor.FetchTask("https://supplier.invalid", "test-key", nil, "")
+		common.RequestTimingEnabled = previous
+		require.NoError(t, err)
+		result, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "supplier task", string(result))
+	}
+	assert.Contains(t, call(a, "GET", "channel/update_balance/"+cid, "", 200), `"balance":45`)
+	assert.Contains(t, call(a, "GET", "channel/fetch_models/"+cid, "", 200), "gpt-4o-mini")
+	assert.Contains(t, call(a, "GET", "channel/test/"+cid+"?model=gpt-4o-mini", "", 200), `"success":true`)
+	call(b, "POST", "channel/"+cid+"/status", `{"status":2}`, 404)
+	call(b, "POST", "channel/multi_key/manage", `{"channel_id":`+cid+`,"action":"get_key_status"}`, 404)
+	call(b, "DELETE", "channel/"+cid, "", 404)
+	patch := `{"id":` + cid + `,"name":"updated","group":"vip","priority":117,"owner_user_id":987,"used_quota":111}`
+	call(b, "PUT", "channel/", patch, 404)
+	assert.Contains(t, call(a, "PUT", "channel/", patch, 200), `"success":true`)
+	require.NoError(t, model.DB.First(&ch, ch.Id).Error)
+	assert.Equal(t, id, ch.OwnerUserID)
+	assert.Equal(t, "updated", ch.Name)
+	assert.Equal(t, "default", ch.Group)
+	assert.EqualValues(t, 8, ch.GetPriority())
+	assert.EqualValues(t, 666, ch.UsedQuota)
+	assert.Contains(t, call(a, "GET", "channel/test/"+cid+"?model=not-configured", "", 200), `"success":false`)
+	assert.Contains(t, call(a, "POST", "channel/", strings.Replace(body, `"type":1`, `"type":1,"base_url":"https://127.0.0.1"`, 1), 200), `"success":false`)
+	assert.Contains(t, call(a, "PUT", "channel/", `{"id":`+cid+`,"base_url":"https://api.openai.com"}`, 200), `"success":false`)
+	assert.Contains(t, call(a, "PUT", "channel/", `{"id":`+cid+`,"test_model":"missing"}`, 200), `"success":false`)
+	write := pat("channel:write")
+	assert.Contains(t, call(write, "PUT", "channel/", `{"id":`+cid+`,"key":"not-allowed"}`, 200), `"success":false`)
+	assert.Contains(t, call(a, "POST", "channel/"+cid+"/status", `{"status":2}`, 200), `"data":true`)
+	assert.Contains(t, call(a, "POST", "channel/"+cid+"/status", `{"status":1}`, 200), `"data":true`)
+	call(a, "POST", "channel/"+cid+"/status", `{"status":2}`, 200)
+	call(root, "POST", "channel/"+cid+"/status", `{"status":2}`, 200)
+	call(a, "POST", "channel/"+cid+"/status", `{"status":1}`, 200)
+	require.NoError(t, model.DB.First(&ch, ch.Id).Error)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, ch.Status)
+	assert.Contains(t, call(root, "GET", "channel/", "", 200), "updated")
+	call(a, "DELETE", "channel/"+cid, "", 200)
+	call(a, "GET", "channel/"+cid, "", 404)
+	const aws = `{"mode":"single","channel":{"type":33,"name":"cloud","key":"access|secret|us-east-1","models":"claude","group":"default","model_mapping":"{\"claude\":\"example\"}","status":1,"auto_ban":1,"settings":"{}"}}`
+	require.Contains(t, call(create, "POST", "channel/", aws, 200), `"success":true`)
+	assert.Contains(t, call(admin, "GET", "channel/?owner_user_id="+strconv.Itoa(id), "", 200), "cloud")
+	assert.NotContains(t, call(root, "GET", "channel/?owner_user_id=0", "", 200), "cloud")
+	assert.NotContains(t, call(a, "GET", "channel/", "", 200), "secret")
+	const multi = `{"mode":"multi_to_single","multi_key_mode":"polling","channel":{"type":1,"name":"pool","key":"short1\nshort2","models":"demo"}}`
+	require.Contains(t, call(a, "POST", "channel/", multi, 200), `"success":true`)
+	var pool model.Channel
+	require.NoError(t, model.DB.Where("name = ?", "pool").First(&pool).Error)
+	require.Equal(t, id, pool.OwnerUserID)
+	action := `{"channel_id":` + strconv.Itoa(pool.Id) + `,"action":"get_key_status"}`
+	call(b, "POST", "channel/multi_key/manage", action, 404)
+	status := call(a, "POST", "channel/multi_key/manage", action, 200)
+	assert.Contains(t, status, `"total":2`)
+	assert.NotContains(t, status, "short")
+	call(a, "POST", "channel/"+strconv.Itoa(pool.Id)+"/key", "{}", 403)
+
+	// Exercise the registered API for each provider, including types whose
+	// credentials or configuration differ from the OpenAI form.
+	const pluginSource = `
+export const meta = {apiVersion: 1, key: "provider-login", name: "Provider login", version: "1.0.0", author: {name: "Test"},
+  baseUrl: "https://8.8.8.8", relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/chat"}]};
+export function login(ctx, input) {
+  if (input === null) return {type: "fields", session: {}, fields: [{name: "token", label: "Token", type: "password", required: true}]};
+  return {type: "done", credential: {token: input.fields.token}, headers: {Authorization: "Bearer " + input.fields.token}};
+}
+`
+	_, err = jsplugin.DefaultRegistry.Register(pluginSource, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister("provider-login") })
+	options := call(a, "GET", "task_plugin_options", "", 200)
+	require.Contains(t, options, "provider-login")
+	assert.NotContains(t, options, "usageSchema")
+	call(a, "GET", "request_plugin/instances", "", 403)
+	for typ, name := range constant.ChannelTypeNames {
+		if typ == constant.ChannelTypeUnknown {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			upstream := "https://8.8.8.8"
+			in := model.Channel{Type: typ, Name: "type-" + strconv.Itoa(typ), Models: "supplier-model", Key: "private-key", BaseURL: &upstream}
+			switch typ {
+			case constant.ChannelTypeAzure:
+				in.Other, in.OtherSettings = "2024-10-21", `{"azure_responses_version":"2025-04-01-preview"}`
+			case constant.ChannelTypeAws, constant.ChannelTypeAwsV2:
+				in.BaseURL, in.Key, in.OtherSettings = nil, "api-key|us-east-1", `{"aws_key_type":"api_key"}`
+			case constant.ChannelTypeVertexAi:
+				in.BaseURL, in.Other = nil, `{"default":"us-central1"}`
+				in.OtherSettings = `{"vertex_key_type":"api_key","vertex_project_id":"project","vertex_api_version":"v1beta1"}`
+			case constant.ChannelTypeCodex:
+				in.Key = `{"access_token":"test-credential","account_id":"example"}`
+			case constant.ChannelTypeAdvancedCustom:
+				in.OtherSettings = `{"advanced_custom":{"advanced_routes":[{"incoming_path":"/v1/chat/completions","upstream_path":"/chat"}]}}`
+			case constant.ChannelTypeTaskPlugin:
+				in.BaseURL, in.Key = nil, ""
+				in.Setting = common.GetPointer(`{"task_plugin_key":"provider-login"}`)
+			}
+			payload, err := common.Marshal(gin.H{"mode": "single", "channel": in})
+			require.NoError(t, err)
+			require.Contains(t, call(create, "POST", "channel/", string(payload), 200), `"success":true`)
+			var saved model.Channel
+			require.NoError(t, model.DB.Where("name = ?", in.Name).First(&saved).Error)
+			assert.Equal(t, typ, saved.Type)
+			assert.Equal(t, id, saved.OwnerUserID)
+			assert.Equal(t, in.Other, saved.Other)
+			if in.OtherSettings != "" {
+				assert.JSONEq(t, in.OtherSettings, saved.OtherSettings)
+			}
+			path := "channel/" + strconv.Itoa(saved.Id)
+			info := call(read, "GET", path, "", 200)
+			assert.NotContains(t, info, "private-key")
+			if typ == constant.ChannelTypeAzure {
+				assert.Contains(t, info, "2025-04-01-preview")
+				for _, edit := range []string{`"other":"changed"`, `"settings":"{}"`} {
+					assert.Contains(t, call(write, "PUT", "channel/", `{"id":`+strconv.Itoa(saved.Id)+","+edit+"}", 200), `"success":false`)
+				}
+			}
+			if typ == constant.ChannelTypeTaskPlugin {
+				assert.Equal(t, "provider-login", saved.GetSetting().TaskPluginKey)
+				assert.Equal(t, upstream, saved.GetBaseURL())
+				assert.Contains(t, call(b, "POST", path+"/plugin_login", "{}", 200), `"success":false`)
+				assert.Equal(t, common.ChannelStatusAutoDisabled, saved.Status)
+				started := call(a, "POST", path+"/plugin_login", "{}", 200)
+				var login struct {
+					Data struct {
+						Flow string `json:"flow"`
+					} `json:"data"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(started, &login))
+				require.NotEmpty(t, login.Data.Flow)
+				step, err := common.Marshal(gin.H{"flow": login.Data.Flow, "input": gin.H{"fields": gin.H{"token": "upstream-credential"}}})
+				require.NoError(t, err)
+				resume := path + "/plugin_login/continue"
+				assert.Contains(t, call(b, "POST", resume, string(step), 200), `"success":false`)
+				result := call(a, "POST", resume, string(step), 200)
+				require.Contains(t, result, `"success":true`)
+				assert.NotContains(t, result, "upstream-credential")
+				assert.Contains(t, call(a, "POST", resume, string(step), 200), `"success":false`)
+				require.NoError(t, model.DB.First(&saved, saved.Id).Error)
+				assert.Equal(t, common.ChannelStatusEnabled, saved.Status)
+				assert.NotContains(t, call(read, "GET", path, "", 200), "upstream-credential")
+			}
+		})
+	}
+	// A provider may be deployed before the console catalog and the channel
+	// name map know its ID. Both accounts use the same API and provider fields.
+	for _, actor := range []struct {
+		name, token string
+		owner       int
+	}{{"root", root, 0}, {"supplier", create, id}} {
+		in := model.Channel{
+			Name: actor.name + "-future", Type: 9999, Models: "future-model", Key: "future-key", Other: "future-region",
+			Setting:       common.GetPointer(`{"future_endpoint_mode":"regional"}`),
+			OtherSettings: `{"future_options":{"revision":"v2"}}`,
+		}
+		payload, err := common.Marshal(gin.H{"mode": "single", "channel": in})
+		require.NoError(t, err)
+		require.Contains(t, call(actor.token, "POST", "channel/", string(payload), 200), `"success":true`)
+		var saved model.Channel
+		require.NoError(t, model.DB.Where("name = ?", in.Name).First(&saved).Error)
+		assert.Equal(t, actor.owner, saved.OwnerUserID)
+		assert.Equal(t, in.Type, saved.Type)
+		assert.Equal(t, in.Other, saved.Other)
+		require.NotNil(t, saved.Setting)
+		assert.JSONEq(t, *in.Setting, *saved.Setting)
+		assert.JSONEq(t, in.OtherSettings, saved.OtherSettings)
+		path := "channel/" + strconv.Itoa(saved.Id)
+		call(b, "GET", path, "", 404)
+		if actor.owner == 0 {
+			call(a, "GET", path, "", 404)
+			continue
+		}
+		assert.Contains(t, call(read, "GET", path, "", 200), "future_endpoint_mode")
+		negative := `{"id":` + strconv.Itoa(saved.Id) + `,"type":-1,"key":"future-key"}`
+		assert.Contains(t, call(a, "PUT", "channel/", negative, 200), `"success":false`)
+		updated := call(a, "PUT", "channel/", `{"id":`+strconv.Itoa(saved.Id)+`,"name":"renamed","settings":"{\"future_options\":{\"revision\":\"v3\"}}"}`, 200)
+		assert.Contains(t, updated, `"success":true`)
+		assert.Contains(t, updated, "future_endpoint_mode")
+		assert.Contains(t, updated, "v3")
+		assert.NotContains(t, updated, "future-key")
+	}
+	for _, fields := range []string{
+		`"type":0`, `"type":-1`, `"type":4`,
+		`"type":3,"base_url":"https://127.0.0.1"`, `"type":79,"base_url":"http://8.8.8.8"`,
+		`"type":74,"base_url":"https://8.8.8.8","settings":"{\"advanced_custom\":{\"advanced_routes\":[{\"incoming_path\":\"/v1/chat/completions\",\"upstream_path\":\"https://127.0.0.1/chat\"}]}}"`,
+	} {
+		request := `{"mode":"single","channel":{"name":"invalid","models":"m","key":"key",` + fields + "}}"
+		assert.Contains(t, call(create, "POST", "channel/", request, 200), `"success":false`, fields)
+	}
+}
+
+func TestUIDRefundRootSession(t *testing.T) {
+	if os.Getenv("TEST_UID_REFUND_CHILD") != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestUIDRefundRootSession$")
+		cmd.Env = append(os.Environ(), "TEST_UID_REFUND_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv("NODE_TYPE", "master")
+	t.Setenv("SQL_DSN", "local")
+	t.Setenv("SQLITE_PATH", filepath.Join(t.TempDir(), "uid.db"))
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	t.Setenv("LOG_SQL_DSN", "")
+	common.InitEnv()
+	require.NoError(t, model.InitDB())
+	model.LOG_DB = model.DB
+	engine := newAccessTokenScopeTestEngine(t)
+	paths := map[string]string{"preview": "POST", "commit": "POST", "history": "GET"}
+	payload := model.RefundRequest{UID: "abc"}
+	var response string
+	call := func(path, token string) int {
+		body, err := common.Marshal(payload)
+		require.NoError(t, err)
+		req := httptest.NewRequest(paths[path], "https://example.org/api/admin/uid-refunds/"+path+"?uid=abc", strings.NewReader(string(body)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		response = rec.Body.String()
+		return rec.Code
+	}
+	for path := range paths {
+		assert.Equal(t, http.StatusUnauthorized, call(path, ""), path)
+	}
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		user := model.User{Username: fmt.Sprintf("refund-%d", role), AffCode: fmt.Sprintf("ref-%d", role), Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+		require.NoError(t, model.DB.Create(&user).Error)
+		auth, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "test")
+		require.NoError(t, err)
+		if role != common.RoleRootUser {
+			for path := range paths {
+				assert.Equal(t, http.StatusForbidden, call(path, auth.AccessToken), path)
+			}
+			continue
+		}
+		assert.Equal(t, http.StatusOK, call("history", auth.AccessToken))
+		assert.Equal(t, http.StatusBadRequest, call("preview", auth.AccessToken))
+		assert.Equal(t, http.StatusConflict, call("commit", auth.AccessToken))
+
+		// Project the result through the same consume log, hourly aggregation,
+		// dashboard endpoints and UID statistics a real user would see.
+		common.LogConsumeEnabled, common.DataExportEnabled = true, true
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		ctx.Set(common.RequestIdKey, "purchase")
+		ctx.Set("username", user.Username)
+		const unit = 500000
+		model.RecordConsumeLog(ctx, user.Id, model.RecordConsumeLogParams{ClientUserId: "abc", ModelName: "model", Quota: 500 * unit, PromptTokens: 25})
+		require.NoError(t, model.SaveQuotaDataCache())
+		payload.CreatedAt = common.GetTimestamp()
+		payload.Reason, payload.AmountUSD = "private credit note", "100"
+		require.Equal(t, http.StatusOK, call("preview", auth.AccessToken), response)
+		var result struct {
+			Data model.RefundPreview `json:"data"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(response, &result))
+		require.EqualValues(t, 400*unit, result.Data.MonthlyUsed-int64(result.Data.Refund.RefundQuota))
+		payload.RefundNo = result.Data.Refund.RefundNo
+		require.Equal(t, http.StatusOK, call("commit", auth.AccessToken), response)
+		require.Equal(t, http.StatusOK, call("history", auth.AccessToken))
+		assert.Contains(t, response, payload.RefundNo)
+		assert.Contains(t, response, payload.Reason)
+		stats, err := model.SumUsedQuota(0, 0, 0, "", "", "", 0, "", []string{"abc"})
+		require.NoError(t, err)
+		assert.Equal(t, 400*unit, stats.Quota)
+		assert.Equal(t, 1, stats.Rpm)
+		assert.Equal(t, 25, stats.Tpm)
+		var after model.User
+		require.NoError(t, model.DB.First(&after, user.Id).Error)
+		assert.Equal(t, user.Quota, after.Quota)
+		raw := model.AccessTokenPrefix + "refund"
+		grant := model.UserAccessToken{UserId: user.Id, Name: "root", TokenHash: model.AccessTokenFingerprint(raw)}
+		require.NoError(t, grant.SetScopes([]string{"option:write", "log:read"}))
+		require.NoError(t, model.DB.Create(&grant).Error)
+		for path := range paths {
+			assert.Equal(t, http.StatusForbidden, call(path, raw), path)
+		}
+	}
 }

@@ -82,10 +82,13 @@ export function useClientUserQuotaColumns({
       accessorKey: 'used_quota',
       header: t('Total used this month'),
       cell: ({ row }) =>
-        formatCurrencyFromUSD(quotaUnitsToDollars(row.original.used_quota ?? 0), {
-          digitsLarge: 6,
-          digitsSmall: 6,
-        }),
+        formatCurrencyFromUSD(
+          quotaUnitsToDollars(row.original.used_quota ?? 0),
+          {
+            digitsLarge: 6,
+            digitsSmall: 6,
+          }
+        ),
       size: 160,
     },
     {
@@ -119,20 +122,26 @@ export function useClientUserQuotaColumns({
                         {project.project_name} / {project.plan_name}
                       </div>
                       <div className='text-muted-foreground'>
-                        {t('Allocated {{allocated}}, used {{used}}, available {{available}}', {
-                          allocated: formatCurrencyFromUSD(
-                            project.allocated_quota,
-                            { digitsLarge: 6, digitsSmall: 6 }
-                          ),
-                          used: formatCurrencyFromUSD(project.used_quota_usd, {
-                            digitsLarge: 6,
-                            digitsSmall: 6,
-                          }),
-                          available: formatCurrencyFromUSD(
-                            project.remaining_quota_usd,
-                            { digitsLarge: 6, digitsSmall: 6 }
-                          ),
-                        })}
+                        {t(
+                          'Allocated {{allocated}}, used {{used}}, available {{available}}',
+                          {
+                            allocated: formatCurrencyFromUSD(
+                              project.allocated_quota,
+                              { digitsLarge: 6, digitsSmall: 6 }
+                            ),
+                            used: formatCurrencyFromUSD(
+                              project.used_quota_usd,
+                              {
+                                digitsLarge: 6,
+                                digitsSmall: 6,
+                              }
+                            ),
+                            available: formatCurrencyFromUSD(
+                              project.remaining_quota_usd,
+                              { digitsLarge: 6, digitsSmall: 6 }
+                            ),
+                          }
+                        )}
                       </div>
                     </div>
                   ))}
@@ -152,7 +161,7 @@ export function useClientUserQuotaColumns({
       enableSorting: false,
       enableHiding: false,
       cell: ({ row }) => <ClientUserQuotaRowActions row={row} />,
-      size: 120,
+      size: 152,
     },
   ]
 }

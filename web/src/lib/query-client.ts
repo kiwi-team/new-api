@@ -16,10 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
+import {
+  MutationCache,
+  QueryCache,
+  QueryClient,
+  type Query,
+} from '@tanstack/react-query'
 
 import { handleServerError } from './handle-server-error'
-import { getServerErrorStatus } from './server-error-message'
+import { getRateLimitDelay, getServerErrorStatus } from './server-error-message'
 
 interface ErrorNotificationMeta extends Record<string, unknown> {
   /** Disable automatic notifications when a caller presents the failure itself. */
@@ -33,6 +38,10 @@ declare module '@tanstack/react-query' {
   }
 }
 
+export function canAutoRefetch(query: Pick<Query, 'state'>): boolean {
+  return getRateLimitDelay(query.state.error, query.state.errorUpdatedAt) === 0
+}
+
 export function createAppQueryClient(
   onInternalServerError?: () => void
 ): QueryClient {
@@ -41,8 +50,11 @@ export function createAppQueryClient(
       queries: {
         retry: (failureCount, error) => {
           if (import.meta.env.DEV || failureCount > 3) return false
-          return ![401, 403].includes(getServerErrorStatus(error) ?? 0)
+          return ![401, 403, 429].includes(getServerErrorStatus(error) ?? 0)
         },
+        retryOnMount: canAutoRefetch,
+        refetchOnMount: canAutoRefetch,
+        refetchOnReconnect: canAutoRefetch,
         refetchOnWindowFocus: false,
         staleTime: 10 * 1000,
       },
@@ -50,7 +62,10 @@ export function createAppQueryClient(
     mutationCache: new MutationCache({
       // A saved change goes out to every node; show its progress at once.
       onSuccess: () => {
-        void client.invalidateQueries({ queryKey: ['node-sync'] })
+        void client.invalidateQueries({
+          queryKey: ['node-sync'],
+          predicate: canAutoRefetch,
+        })
       },
       onError: (error, _variables, _context, mutation) => {
         // A mutation-specific callback owns its fallback or inline error state.

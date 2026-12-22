@@ -83,22 +83,25 @@ type VideoTaskResult struct {
 	ErrCode int    `json:"ErrCode"`
 	ErrMsg  string `json:"ErrMsg"`
 	Resp    struct {
-		ID              int64     `json:"id,omitempty"`
-		Prompt          string    `json:"prompt,omitempty"`
-		NegativePrompt  string    `json:"negative_prompt,omitempty"`
-		ResolutionRatio int       `json:"resolution_ratio,omitempty"`
-		URL             string    `json:"url,omitempty"`
-		Size            int       `json:"size,omitempty"`
-		Seed            int       `json:"seed,omitempty"`
-		Status          int       `json:"status,omitempty"` //video status: Generation succesful = 1; Generating=5; Deleted = 6; Contents moderation failed = 7; Generation failed= 8;
-		Style           string    `json:"style,omitempty"`
-		CreateTime      time.Time `json:"create_time,omitempty"`
-		ModifyTime      time.Time `json:"modify_time,omitempty"`
-		OutputWidth     int       `json:"outputWidth,omitempty"`
-		OutputHeight    int       `json:"outputHeight,omitempty"`
-		HasAudio        bool      `json:"has_audio,omitempty"`
-		Credits         int       `json:"credits,omitempty"`
-		CustomerPaths   struct {
+		ID                  int64     `json:"id,omitempty"`
+		Prompt              string    `json:"prompt,omitempty"`
+		NegativePrompt      string    `json:"negative_prompt,omitempty"`
+		ResolutionRatio     int       `json:"resolution_ratio,omitempty"`
+		URL                 string    `json:"url,omitempty"`
+		Size                int       `json:"size,omitempty"`
+		Seed                int       `json:"seed,omitempty"`
+		Status              int       `json:"status,omitempty"` //video status: Generation succesful = 1; Generating=5; Deleted = 6; Contents moderation failed = 7; Generation failed= 8;
+		Duration            *int      `json:"duration,omitempty"`
+		InputVideoDuration  *int      `json:"input_video_duration,omitempty"`
+		OutputVideoDuration *int      `json:"output_video_duration,omitempty"`
+		Style               string    `json:"style,omitempty"`
+		CreateTime          time.Time `json:"create_time,omitempty"`
+		ModifyTime          time.Time `json:"modify_time,omitempty"`
+		OutputWidth         int       `json:"outputWidth,omitempty"`
+		OutputHeight        int       `json:"outputHeight,omitempty"`
+		HasAudio            bool      `json:"has_audio,omitempty"`
+		Credits             int       `json:"credits,omitempty"`
+		CustomerPaths       struct {
 			ExtInfo        any    `json:"ext_info,omitempty"`
 			AgentInfo      any    `json:"agent_info,omitempty"`
 			CameoIDList    any    `json:"cameo_id_list,omitempty"`

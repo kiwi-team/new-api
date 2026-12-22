@@ -32,6 +32,7 @@ const (
 	/* channel related keys */
 	ContextKeyChannelRatio                      ContextKey = "channel_ratio"
 	ContextKeyChannelId                         ContextKey = "channel_id"
+	ContextKeyChannelOwnerUserID                ContextKey = "channel_owner_user_id"
 	ContextKeyChannelName                       ContextKey = "channel_name"
 	ContextKeyChannelCreateTime                 ContextKey = "channel_create_time"
 	ContextKeyChannelBaseUrl                    ContextKey = "base_url"

@@ -176,13 +176,13 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
-function renderCard() {
+function renderCard(showRecords = true) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <AccessTokensCard />
+      <AccessTokensCard showRecords={showRecords} />
       <Toaster />
     </QueryClientProvider>
   )
@@ -215,6 +215,16 @@ async function openRevoke(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('access tokens card', () => {
+  it('keeps token management available without exposing audit actions', async () => {
+    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    renderCard(false)
+    await userEvent
+      .setup()
+      .click(await screen.findByRole('button', { name: 'Open menu' }))
+    expect(await screen.findByRole('menuitem', { name: 'Edit' })).toBeEnabled()
+    expect(screen.queryByText('Access records')).not.toBeInTheDocument()
+  })
+
   it('lists tokens with their permissions and expiry state', async () => {
     list = {
       items: [

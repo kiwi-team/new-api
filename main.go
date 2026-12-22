@@ -115,6 +115,9 @@ func main() {
 	service.StartAlerting()
 	quotaCtx, stopQuotaWorkers := context.WithCancel(context.Background())
 	quotaWorkersDone := model.StartQuotaDataWorkers(quotaCtx)
+	if common.IsMasterNode {
+		go model.RetryUIDRefundLogs(quotaCtx)
+	}
 	go relay.RecoverWorldSessions(quotaCtx)
 	wsmanager.StartSubscriber(quotaCtx)
 	websocketChecksDone := wsmanager.StartChannelReconciler(quotaCtx, model.GetInactiveChannelIDs)
@@ -331,6 +334,9 @@ func main() {
 	if err := model.SaveQuotaDataCache(); err != nil {
 		common.SysError(common.LogText("failed to flush quota data before shutdown: %s", err.Error()))
 	}
+	if common.BatchUpdateEnabled {
+		model.FlushBatchUpdates()
+	}
 	common.SysLog(common.LogText("server exited"))
 }
 
@@ -408,6 +414,9 @@ func InitResources() error {
 		common.FatalLog(common.LogText("failed to initialize database: %s", err.Error()))
 		return err
 	}
+	// Pin the transport before any producer starts. The quota workers
+	// initialize it independently of API and log database startup.
+	model.InitQuotaDataQueue()
 	// Before the loads below: a write made while they run is reloaded later.
 	service.ReadStartupSyncRevisions()
 	if err = authz.Init(model.DB); err != nil {

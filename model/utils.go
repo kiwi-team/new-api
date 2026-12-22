@@ -35,7 +35,7 @@ func InitBatchUpdater() {
 	gopool.Go(func() {
 		for {
 			time.Sleep(time.Duration(common.BatchUpdateInterval) * time.Second)
-			batchUpdate()
+			FlushBatchUpdates()
 		}
 	})
 }
@@ -71,7 +71,14 @@ func pendingBatchUpdateDelta(type_ int, id int) int {
 	return delta
 }
 
-func batchUpdate() {
+var batchFlushLock sync.Mutex
+
+// FlushBatchUpdates waits for a concurrent periodic flush before collecting
+// the last channel, user and token deltas during graceful shutdown.
+func FlushBatchUpdates() {
+	batchFlushLock.Lock()
+	defer batchFlushLock.Unlock()
+
 	// check if there's any data to update
 	hasData := false
 	for i := range BatchUpdateTypeCount {

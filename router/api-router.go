@@ -316,7 +316,7 @@ func SetApiRouter(router *gin.Engine) {
 			taskPluginRoute.POST("/:key/dryrun", controller.DryRunTaskPlugin)
 			taskPluginRoute.DELETE("/:key/versions/:version", controller.DeleteTaskPluginVersion)
 		}
-		handlePermissionRoute(apiRouter.Group("", middleware.AdminAuth()), http.MethodGet, "/task_plugin_options", authz.TaskPluginBind, controller.GetTaskPluginOptions)
+		handlePermissionRoute(apiRouter.Group("", middleware.ChannelAuth()), http.MethodGet, "/task_plugin_options", authz.TaskPluginBind, controller.GetTaskPluginOptions)
 		// Channel editors read the instances to bind them; changing them is
 		// plugin management, as installing a plugin is.
 		handlePermissionRoute(apiRouter.Group("", middleware.AdminAuth()), http.MethodGet, "/request_plugin/instances", authz.TaskPluginBind, controller.GetRequestPluginInstances)
@@ -591,6 +591,10 @@ func SetApiRouter(router *gin.Engine) {
 		adminRootRoute := apiRouter.Group("/admin")
 		adminRootRoute.Use(middleware.RootAuth())
 		{
+			refunds := adminRootRoute.Group("/uid-refunds", middleware.DisableCache())
+			refunds.GET("/history", controller.GetUIDRefundHistory)
+			refunds.POST("/preview", controller.PreviewUIDRefund)
+			refunds.POST("/commit", middleware.CriticalRateLimit(), controller.CommitUIDRefund)
 			adminRootRoute.GET("/export/users", controller.ExportUsersCSV)
 			adminRootRoute.GET("/export/tokens", controller.ExportTokensCSV)
 			adminRootRoute.GET("/export/channels", controller.ExportChannelsCSV)

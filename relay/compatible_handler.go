@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,7 +59,7 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
 	}
-	saveRequestResponse := preview == nil && os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveRequestResponse := preview == nil && common.SaveRequestResponse.Enabled()
 	var recorder *helper.ClientResponseRecorder
 	if saveRequestResponse {
 		var restore func()
@@ -299,7 +298,7 @@ func textHelper(c *gin.Context, info *relaycommon.RelayInfo, preview *ChatReques
 			if filePlan != nil && filePlan.HasRemoteFiles() {
 				return service.GeminiFileUpstreamError(c, httpResp)
 			}
-			newApiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			newApiErr := service.RelayMessageError(c, httpResp)
 			// reset status code 重置状态码
 			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 			return newApiErr

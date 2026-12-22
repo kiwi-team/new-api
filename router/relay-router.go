@@ -21,6 +21,15 @@ func SetRelayRouter(router *gin.Engine) {
 	router.Use(middleware.DecompressRequestMiddleware())
 	router.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
 	router.Use(middleware.StatsMiddleware())
+	seedWorld := router.Group(constant.SeedWorldPath,
+		middleware.RouteTag("relay"), middleware.SystemPerformanceCheck(),
+		middleware.TokenAuth(), middleware.AlertAuthenticatedRequest(), middleware.RejectFailedRequestBody,
+		middleware.ModelRequestRateLimit(), controller.PrepareSeedWorld, middleware.Distribute())
+	seedWorld.POST("/worlds", controller.RelayTask)
+	seedWorld.GET("/worlds/:world_id", controller.GetSeedWorldResource)
+	seedWorld.POST("/sessions", controller.RelayTask)
+	seedWorld.GET("/sessions/:session_id", controller.GetSeedWorldResource)
+
 	// https://platform.openai.com/docs/api-reference/introduction
 	modelsRouter := router.Group("/v1/models")
 	modelsRouter.Use(middleware.RouteTag("relay"))

@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -216,7 +215,7 @@ func doBufferedStreamResponse(c *gin.Context, resp *http.Response, info *relayco
 	if _, err := originalWriter.Write(writer.body.Bytes()); err != nil {
 		return nil, "", newBufferedStreamError(c, info, err, types.ErrOptionWithSkipRetry())
 	}
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		info.BufferedResponseJSON = writer.body.String()
 	}
 	return usage, info.BufferedResponseJSON, nil
@@ -266,6 +265,7 @@ func aggregateBufferedStream(c *gin.Context, resp *http.Response, info *relaycom
 		if err := common.UnmarshalJsonStr(data, &payload); err != nil || payload == nil {
 			return errors.New("invalid upstream SSE JSON")
 		}
+		common.CaptureUpstreamMessageID(c, common.StringToByteSlice(data))
 		if raw := payload["error"]; len(raw) > 0 && string(raw) != "null" {
 			if info.GetFinalRequestRelayFormat() == types.RelayFormatClaude {
 				var response dto.ClaudeResponse

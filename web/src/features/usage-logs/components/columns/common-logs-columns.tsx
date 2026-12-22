@@ -50,9 +50,14 @@ import {
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { taskUsageUnitLabel } from '@/features/pricing/lib/task-price-display'
 import type { BillingUsageSchema } from '@/features/pricing/types'
+import { toIntlLocale } from '@/i18n/languages'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatRequestBodySize,
+  formatTimestampToDate,
+} from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -81,8 +86,8 @@ import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay } from '../log-cost-display'
 import { ModelBadge } from '../model-badge'
-import { RetryChainDisplay } from '../retry-chain-display'
 import { RequestPluginLogMarker } from '../request-plugin-record'
+import { RetryChainDisplay } from '../retry-chain-display'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
 import { useUsageLogsContext } from '../usage-logs-provider'
 
@@ -151,7 +156,13 @@ function buildTypeDetailSegments(
   }
 
   if (log.type === 6) {
-    return [{ text: t('Async task refund') }]
+    return [
+      {
+        text: other?.uid_refund
+          ? t('UID consumption refund')
+          : t('Async task refund'),
+      },
+    ]
   }
 
   if (log.type !== 2) return []
@@ -368,7 +379,8 @@ export function useCommonLogsColumns(
   isRoot: boolean,
   showBillingSource = false
 ): ColumnDef<UsageLog>[] {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const currency = useSystemConfigStore((state) => state.config.currency)
   const { data: channelNameById } = useQuery({
     queryKey: ['usage-logs', 'filter-options', 'channels'],
@@ -891,6 +903,18 @@ export function useCommonLogsColumns(
       },
 
       {
+        accessorKey: 'request_body_size',
+        header: t('Request body size'),
+        cell: ({ row }) => {
+          if (!isTimingLogType(row.original.type)) return null
+          return (
+            <span className='text-xs whitespace-nowrap tabular-nums'>
+              {formatRequestBodySize(row.original.request_body_size, locale)}
+            </span>
+          )
+        },
+      },
+      {
         accessorKey: 'content',
         header: t('Details'),
         cell: function DetailsCell({ row }) {
@@ -981,5 +1005,5 @@ export function useCommonLogsColumns(
     return columns
     // Log formatters read currency settings from the store.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t, isAdmin, isRoot, showBillingSource, currency, channelNameById])
+  }, [t, locale, isAdmin, isRoot, showBillingSource, currency, channelNameById])
 }

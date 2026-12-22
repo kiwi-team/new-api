@@ -273,6 +273,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	common.ResetResponseIDs(c)
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
 	started := time.Now()
@@ -375,7 +376,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		retryPlan := service.GetChannelRetryPlan(c)
 		retry := &service.RetryParam{Ctx: c, TokenGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), ModelName: modelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0), ChannelIds: retryPlan.ChannelIds}
 		for ; retry.GetRetry() <= retryPlan.MaxRetries; retry.IncreaseRetry() {
-			c.Set(common.UpstreamRequestIdKey, "")
+			common.ResetResponseIDs(c)
 			var channel *appmodel.Channel
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
@@ -427,8 +428,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				info.LastError = apiErr
 				decision := service.DecideRelayRetry(c, apiErr, retryPlan.MaxRetries-retry.GetRetry())
 				service.RecordPolicyFailure(c, channel.Id, apiErr, decision)
-				service.RecordChannelErrorLog(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, 0, false, c.GetString(common.UpstreamRequestIdKey))
-				service.ProcessChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, info, c.GetString(common.UpstreamRequestIdKey), 0, false)
+				service.RecordChannelErrorLog(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, 0, false, common.GetResponseIDs(c))
+				service.ProcessChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, info, common.GetResponseIDs(c), 0, false)
 				if decision.Action == "retry" {
 					continue
 				}
@@ -473,6 +474,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	socket := requestplugin.ResponsesSocket(c, info, func(message []byte) {
 		if err := s.writeClient(websocket.TextMessage, message); err != nil {
 			s.shutdown(websocket.CloseInternalServerErr, "")
+		} else {
+			common.CaptureClientMessageID(c, message)
 		}
 	})
 	// terminalOf is the event that ends the response for the client: the
@@ -487,6 +490,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			stopErr = socket.Stopped()
 		}
 		if stopErr == nil {
+			// The terminal frame is queued here, then written after settlement
+			// releases the request. It may be the only frame with response.id.
+			common.CaptureClientMessageID(c, incoming.body)
 			return &incoming
 		}
 		openAIErr := stopErr.ToOpenAIError(common.UpstreamAddresses(c)...)
@@ -563,7 +569,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						rejected.StatusCode = http.StatusBadRequest
 					}
 					if !terminal {
-						service.RecordChannelErrorLog(c, types.ChannelError{ChannelId: s.lockedChannelID, ChannelName: c.GetString("channel_name")}, rejected, time.Since(started).Milliseconds(), false, c.GetString(common.UpstreamRequestIdKey))
+						service.RecordChannelErrorLog(c, types.ChannelError{ChannelId: s.lockedChannelID, ChannelName: c.GetString("channel_name")}, rejected, time.Since(started).Milliseconds(), false, common.GetResponseIDs(c))
 						incoming.body = rewriteResponsesWSErrorMessage(c, incoming.body)
 						// A stopped response sends nothing more before its error.
 						if stopErr != nil {
@@ -603,6 +609,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					return rejected
 				}
 				if strings.HasPrefix(event.Type, "response.") {
+					common.CaptureUpstreamMessageID(c, incoming.body)
 					if !accepted {
 						// Like HTTP, bind the session only once upstream accepted the request.
 						service.RecordChannelAffinity(c, s.lockedChannelID)
@@ -630,6 +637,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					stopErr = socket.Stopped()
 				} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 					s.shutdown(websocket.CloseInternalServerErr, "")
+				} else {
+					common.CaptureClientMessageID(c, incoming.body)
 				}
 			}
 			if accepted && pendingControl != nil {
@@ -963,7 +972,7 @@ func (s *responsesWSSession) sendError(eventID, streamID string, apiErr *types.N
 	}
 	if s.logContext != nil {
 		ctx := s.logContext.Copy()
-		service.RecordChannelErrorLog(ctx, types.ChannelError{}, apiErr, 0, false, ctx.GetString(common.UpstreamRequestIdKey))
+		service.RecordChannelErrorLog(ctx, types.ChannelError{}, apiErr, 0, false, common.GetResponseIDs(ctx))
 		if common.RewriteErrorMessage(apiErr.Error()) != apiErr.Error() {
 			clientErr := *apiErr
 			clientErr.SetMessage(common.MessageWithRequestId(apiErr.Error(), s.requestID))

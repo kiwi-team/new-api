@@ -31,6 +31,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { TitledCard } from '@/components/ui/titled-card'
 import { useProfile } from '@/features/profile/hooks/use-profile'
+import { ROLE } from '@/lib/roles'
 
 import { AccessTokensCard } from './components/access-tokens-card'
 import { AccountActionCard } from './components/account-action-card'
@@ -105,14 +106,18 @@ export function Security() {
               {t('Sessions & Access')}
             </h3>
             <LoginSessionsCard />
-            <AccessTokensCard />
+            <AccessTokensCard
+              showRecords={profile.role !== ROLE.CHANNEL_PROVIDER}
+            />
           </section>
-          <section aria-labelledby='security-account' className='space-y-4'>
-            <h3 id='security-account' className='text-sm font-semibold'>
-              {t('Account Actions')}
-            </h3>
-            <AccountActionCard action='delete' username={profile.username} />
-          </section>
+          {profile.role !== ROLE.CHANNEL_PROVIDER && (
+            <section aria-labelledby='security-account' className='space-y-4'>
+              <h3 id='security-account' className='text-sm font-semibold'>
+                {t('Account Actions')}
+              </h3>
+              <AccountActionCard action='delete' username={profile.username} />
+            </section>
+          )}
         </div>
         <aside
           aria-labelledby='security-verification'
@@ -125,12 +130,14 @@ export function Security() {
             <PasskeyCard loading={loading} />
             <TwoFACard loading={loading} />
           </div>
-          <section aria-labelledby='security-privacy' className='space-y-4'>
-            <h3 id='security-privacy' className='text-sm font-semibold'>
-              {t('Privacy')}
-            </h3>
-            <PrivacyCard />
-          </section>
+          {profile.role !== ROLE.CHANNEL_PROVIDER && (
+            <section aria-labelledby='security-privacy' className='space-y-4'>
+              <h3 id='security-privacy' className='text-sm font-semibold'>
+                {t('Privacy')}
+              </h3>
+              <PrivacyCard />
+            </section>
+          )}
         </aside>
       </div>
     )

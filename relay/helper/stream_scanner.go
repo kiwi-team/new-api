@@ -393,6 +393,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
+				common.CaptureUpstreamMessageID(c, common.StringToByteSlice(data))
 				dataHandler(data, sr)
 			}()
 			if sr.IsStopped() {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
@@ -457,7 +458,7 @@ func TestAwsHandlersCancelSdkRequestAndSkipRetry(t *testing.T) {
 }
 
 func TestAwsHandlerStoresSdkResponseForConsumeLog(t *testing.T) {
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 
 	responseBody := []byte(`{"id":"msg_test","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`)
 	client := newAwsTestClient(awsHTTPClientFunc(func(request *http.Request) (*http.Response, error) {
@@ -481,10 +482,11 @@ func TestAwsHandlerStoresSdkResponseForConsumeLog(t *testing.T) {
 	stored, exists := c.Get(string(constant.ContextKeySdkResponseStr))
 	require.True(t, exists)
 	assert.JSONEq(t, string(responseBody), stored.(string))
+	assert.Equal(t, "msg_test", common.GetResponseIDs(c).UpstreamMessageID)
 }
 
 func TestAwsStreamHandlerUsesFinalUpstreamUsage(t *testing.T) {
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 
 	originalRelayTimeout := common.RelayTimeout
 	common.RelayTimeout = 0
@@ -520,6 +522,7 @@ func TestAwsStreamHandlerUsesFinalUpstreamUsage(t *testing.T) {
 	require.NotNil(t, usage.BillingUsage.ClaudeUsage)
 	assert.Equal(t, 100, usage.BillingUsage.ClaudeUsage.InputTokens)
 	assert.Equal(t, 423, usage.BillingUsage.ClaudeUsage.OutputTokens)
+	assert.Equal(t, "msg_test", common.GetResponseIDs(c).UpstreamMessageID)
 	assert.Contains(t, recorder.Body.String(), "[DONE]")
 	stored, exists := c.Get(string(constant.ContextKeySdkResponseStr))
 	require.True(t, exists)

@@ -51,10 +51,15 @@ const DEFAULT_MAX_RANGE_DAYS = 365
 export function ExportLogsDialog() {
   const { t } = useTranslation()
   const searchParams = route.useSearch()
-  const { canManageScope, isAdminView } = useLogsViewScope()
+  const { canManageScope, isAdminView, isRootView, viewAccess } =
+    useLogsViewScope()
   const { status } = useStatus()
   const [open, setOpen] = useState(false)
-  const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
+  const [range, setRange] = useState<{
+    start?: Date
+    end?: Date
+    selectedAt: number
+  }>({ selectedAt: 0 })
   const [exportedCount, setExportedCount] = useState<number | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
@@ -67,7 +72,7 @@ export function ExportLogsDialog() {
   if (startMs !== undefined && endMs !== undefined) {
     if (endMs < startMs) {
       rangeError = t('End time must be after start time')
-    } else if (Math.min(endMs, Date.now()) - startMs > maxDays * DAY_MS) {
+    } else if (Math.min(endMs, range.selectedAt) - startMs > maxDays * DAY_MS) {
       rangeError = t('The time range cannot exceed {{days}} days', {
         days: maxDays,
       })
@@ -81,6 +86,7 @@ export function ExportLogsDialog() {
     if (nextOpen) {
       const defaults = getDefaultTimeRange()
       setRange({
+        selectedAt: Date.now(),
         start: searchParams.startTime
           ? new Date(searchParams.startTime)
           : defaults.start,
@@ -98,7 +104,7 @@ export function ExportLogsDialog() {
     if (!range.start || !range.end) return
     const controller = new AbortController()
     abortRef.current = controller
-    const lines = [toCsvLine(getLogCsvHeader(isAdminView, t))]
+    const lines = [toCsvLine(getLogCsvHeader(viewAccess, t))]
     setExportedCount(0)
     try {
       const count = await exportLogs(
@@ -108,6 +114,7 @@ export function ExportLogsDialog() {
             pageSize: 1,
             searchParams,
             isAdmin: isAdminView,
+            isRoot: isRootView,
           }),
           p: undefined,
           page_size: undefined,
@@ -118,7 +125,7 @@ export function ExportLogsDialog() {
         {
           signal: controller.signal,
           onLog: (log) => {
-            lines.push(toCsvLine(getLogCsvRow(log, isAdminView, t)))
+            lines.push(toCsvLine(getLogCsvRow(log, viewAccess, t)))
             if (lines.length % 500 === 0) setExportedCount(lines.length - 1)
           },
         }
@@ -177,7 +184,9 @@ export function ExportLogsDialog() {
         <CompactDateTimeRangePicker
           start={range.start}
           end={range.end}
-          onChange={setRange}
+          onChange={(selection) =>
+            setRange({ ...selection, selectedAt: Date.now() })
+          }
         />
         {rangeError && (
           <p role='alert' className='text-destructive text-sm'>

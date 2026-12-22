@@ -288,13 +288,13 @@ func runScheduledPlugin(ctx context.Context, channel *model.Channel, plugin *jsp
 	}
 	credential, isCredential := jsplugin.ParseCredential(prepared)
 	hookCtx := jsplugin.CredentialContext{BaseURL: current.GetBaseURL(), Config: plugin.ChannelConfigFor(current.GetOtherSettings().PluginConfig)}
-	proxy := current.GetSetting().Proxy
+	channelSetting := current.GetSetting()
 	if isCredential {
 		hookCtx.Credential = credential.Data
 	} else {
 		hookCtx.APIKey = prepared
 		if plugin.HasProviderHook("exchangeKey") {
-			hookCtx.Token, err = PluginKeyToken(ctx, plugin, current.Id, prepared, hookCtx.Config, hookCtx.BaseURL, proxy)
+			hookCtx.Token, err = PluginKeyToken(ctx, plugin, current.Id, prepared, hookCtx.Config, hookCtx.BaseURL, channelSetting)
 			if err != nil {
 				return 0, 0, false, err
 			}
@@ -309,7 +309,7 @@ func runScheduledPlugin(ctx context.Context, channel *model.Channel, plugin *jsp
 			callCtx.DisabledReason, _ = current.GetOtherInfo()["status_reason"].(string)
 		}
 	}
-	result, err := plugin.CallScheduled(PluginCredentialHookContext(ctx, plugin, hookCtx.BaseURL, proxy), callCtx)
+	result, err := plugin.CallScheduled(PluginCredentialHookContext(ctx, plugin, hookCtx.BaseURL, channelSetting), callCtx)
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -339,7 +339,7 @@ func runScheduledPlugin(ctx context.Context, channel *model.Channel, plugin *jsp
 		if keyIndex >= len(lines) {
 			return nil
 		}
-		if lines[keyIndex] != prepared || current.GetBaseURL() != hookCtx.BaseURL || current.GetSetting().Proxy != proxy ||
+		if lines[keyIndex] != prepared || current.GetBaseURL() != hookCtx.BaseURL || current.GetSetting().Proxy != channelSetting.Proxy ||
 			!bytes.Equal(plugin.ChannelConfigFor(current.GetOtherSettings().PluginConfig), hookCtx.Config) {
 			delay = time.Minute
 			return nil

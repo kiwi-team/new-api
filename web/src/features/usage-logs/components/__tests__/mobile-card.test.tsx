@@ -17,16 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import {
-  getCoreRowModel,
-  useReactTable,
-  type VisibilityState,
-} from '@tanstack/react-table'
+import type { VisibilityState } from '@tanstack/react-table'
 import { render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, onTestFinished, vi } from 'vitest'
 
-import { DataTableView } from '@/components/data-table'
+import { DataTableView, useDataTable } from '@/components/data-table'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { usageLogSchema, type UsageLog } from '../../data/schema'
@@ -67,11 +63,12 @@ function Fixture(props: {
 }) {
   const columns = useCommonLogsColumns(props.admin ?? true, false)
   const context = useUsageLogsContext()
-  const table = useReactTable({
+  const { table } = useDataTable({
     data: props.logs ?? [log],
     columns,
-    getCoreRowModel: getCoreRowModel(),
-    state: { columnVisibility: props.visibility ?? {} },
+    columnVisibility: props.visibility ?? {},
+    manualPagination: true,
+    manualFiltering: true,
   })
   return (
     <>
@@ -146,6 +143,23 @@ it('displays the database primary key in the desktop ID column', () => {
   renderLogs({ desktop: true, logs: [{ ...log, id: 401 }] })
   expect(screen.getByRole('columnheader', { name: 'ID' })).toBeVisible()
   expect(screen.getByRole('cell', { name: '401' })).toBeVisible()
+})
+
+it.each([true, false])(
+  'shows the decoded request size in the usage list (desktop=%s)',
+  (desktop) => {
+    renderLogs({
+      desktop,
+      logs: [usageLogSchema.parse({ ...log, request_body_size: 1_572_864 })],
+    })
+    expect(screen.getByText('Request body size')).toBeVisible()
+    expect(screen.getByText('1.50 MB')).toBeVisible()
+  }
+)
+
+it('respects request size column visibility on mobile', () => {
+  renderLogs({ visibility: { request_body_size: false } })
+  expect(screen.queryByText('Request body size')).not.toBeInTheDocument()
 })
 
 it('opens long channel text on tap and copies the complete value', async () => {

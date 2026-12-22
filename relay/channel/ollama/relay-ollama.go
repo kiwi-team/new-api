@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -338,10 +339,8 @@ func ollamaEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *h
 	return usage, nil
 }
 
-func FetchOllamaModels(baseURL, apiKey string) ([]OllamaModel, error) {
+func FetchOllamaModels(baseURL, apiKey string, channel *model.Channel) ([]OllamaModel, error) {
 	url := fmt.Sprintf("%s/api/tags", baseURL)
-
-	client := &http.Client{}
 	request, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
@@ -352,7 +351,7 @@ func FetchOllamaModels(baseURL, apiKey string) ([]OllamaModel, error) {
 		request.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	response, err := common.DoTimedHTTP(common.OutboundTimingContext(request.Context(), "dependency_http"), client, request, "dependency", false)
+	response, err := service.ChannelManagementRequest(channel, request)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %v", err)
 	}

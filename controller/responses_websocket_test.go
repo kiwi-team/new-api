@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
@@ -358,7 +359,8 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 		"group_ratio_setting.group_ratio": `{"default":1}`,
 		"perf_metrics_setting.enabled":    "true",
 	}))
-	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.ModelRouteConfig{}))
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.ModelRouteConfig{}, &model.SettlementConfig{}, &model.QuotaDataEventRecord{}))
 	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
 	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": 100000, "setting": `{"billing_preference":"wallet_only"}`}).Error)
 	require.NoError(t, model.DB.Model(token).Update("remain_quota", 3000).Error)
@@ -489,6 +491,10 @@ func TestResponsesInterruptedStreamHealth(t *testing.T) {
 			}
 			fixture.closeAndWait(t)
 			assertResponsesWSAccounting(t, fixture, []int{1000})
+			var partial model.Log
+			require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).First(&partial).Error)
+			assert.Equal(t, "partial", partial.UpstreamMessageId)
+			assert.Equal(t, "partial", partial.MessageId)
 			if scenario == "sse client cancel" {
 				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
 				require.NoError(t, err)
@@ -614,6 +620,8 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 	for index, expectedQuota := range []int{1000, 2000} {
 		assert.Equal(t, expectedQuota, logs[index].Quota)
 		assert.Equal(t, fmt.Sprintf("responses-ws-billing-ws-%d", index), logs[index].RequestId)
+		assert.Equal(t, fmt.Sprintf("resp_%d", index+1), logs[index].MessageId)
+		assert.Equal(t, logs[index].MessageId, logs[index].UpstreamMessageId)
 		assert.Equal(t, 1000, logs[index].PromptTokens)
 		assert.Equal(t, 10, logs[index].CompletionTokens)
 	}
@@ -972,6 +980,8 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Order("id").Find(&logs).Error)
 				require.Len(t, logs, len(quotas))
 				var other map[string]any
+				assert.Equal(t, "first", logs[0].UpstreamMessageId)
+				assert.Equal(t, "first", logs[0].MessageId)
 				require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
 				stream := other["stream_status"].(map[string]any)
 				if tc.failed {
@@ -1506,7 +1516,7 @@ func TestLiveWebSocketRoutingBillingAndLogs(t *testing.T) {
 		{"Advanced custom missing terminal", constant.ChannelTypeAdvancedCustom, true, false, true, 2083},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("SAVE_REQUEST_RESPONSE", fmt.Sprint(tc.capture))
+			testutil.SetLogOption(t, common.SaveRequestResponse, tc.capture)
 			t.Setenv("LIVE_LOG_MAX_BYTES", "90000")
 			ch.Type = tc.provider
 			if ch.Type == constant.ChannelTypeAdvancedCustom {
@@ -1610,7 +1620,7 @@ func TestLiveWebSocketRoutingBillingAndLogs(t *testing.T) {
 		})
 	}
 	t.Run("upstream refuses startup", func(t *testing.T) {
-		t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+		testutil.SetLogOption(t, common.SaveRequestResponse, true)
 		before := user.Quota
 		client, _, err := websocket.DefaultDialer.Dial(address, headers)
 		require.NoError(t, err)

@@ -32,9 +32,12 @@ type ErrorLog struct {
 	Code              string   `json:"code" gorm:"default:''"`
 	RequestId         string   `json:"request_id" gorm:"default:'';index:idx_error_request_id"`
 	RequestPath       string   `json:"request_path" gorm:"type:text"`
+	MessageId         string   `json:"message_id,omitempty" gorm:"type:varchar(191);index:idx_error_logs_message_id;default:''"`
+	UpstreamMessageId string   `json:"upstream_message_id,omitempty" gorm:"type:varchar(191);index:idx_error_logs_upstream_message_id;default:''"`
 	UpstreamRequestId string   `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);default:''"`
 	StatusCode        int      `json:"status_code" gorm:"default:0"`
 	UseTimeMs         int64    `json:"use_time_ms" gorm:"default:0"`
+	RequestBodySize   *int64   `json:"request_body_size"`
 	Body              string   `json:"body"` // Infer MySQL longtext instead of a default-sized varchar.
 	Ip                string   `json:"ip" gorm:"default:'';index:idx_error_ip"`
 	ClientUserId      string   `json:"client_user_id" gorm:"default:''"`
@@ -116,6 +119,10 @@ func GetAllErrorLog(req *dto.ErrorLogsRequest) ([]*ErrorLog, int64, error) {
 	if req.RequestId != "" {
 		query = query.Where("request_id = ?", req.RequestId)
 	}
+	if req.UpstreamRequestId != "" {
+		query = query.Where("upstream_request_id = ?", req.UpstreamRequestId)
+	}
+	query = applyMessageIDFilters(query, req.MessageId, req.UpstreamMessageId)
 	if req.ModelName != "" {
 		query = query.Where("model_name = ?", req.ModelName)
 	}
@@ -192,6 +199,10 @@ func GetErrorLogsForExport(req *dto.ErrorLogsRequest) ([]*ErrorLog, error) {
 	if req.RequestId != "" {
 		query = query.Where("request_id = ?", req.RequestId)
 	}
+	if req.UpstreamRequestId != "" {
+		query = query.Where("upstream_request_id = ?", req.UpstreamRequestId)
+	}
+	query = applyMessageIDFilters(query, req.MessageId, req.UpstreamMessageId)
 	if req.ModelName != "" {
 		query = query.Where("model_name = ?", req.ModelName)
 	}
@@ -381,15 +392,17 @@ func isBinaryContentType(ct string) bool {
 		strings.HasPrefix(mt, "application/octet-stream")
 }
 
-func SaveErrorLog(userId int, channelId int, channelName string, modelName string, err types.OpenAIError, body string, contentType string, requestPath string, requestId string, upstreamRequestId string, ip string, tokenId int, clientUserId string, clientScenairo string, extra string, header string, sessionId string, useTimeMs int64, includeBody bool, timing ...*LogJSON) error {
-	// 只调用一次 ToOpenAIError() 方法，避免重复调用
-	//openAIError := err.ToOpenAIError()
-
+func SaveErrorLog(
+	userId, channelId int, channelName, modelName string, err types.OpenAIError,
+	body, contentType, requestPath, requestId string, ids common.ResponseIDs, ip string,
+	tokenId int, clientUserId, clientScenairo, extra, header, sessionId string,
+	useTimeMs int64, includeBody bool, requestBodySize *int64, timing *LogJSON,
+) error {
 	bodyToSave := ""
 	if includeBody {
 		bodyToSave = sanitizeRequestBodyForLog(body, contentType)
 	}
-	upstreamRequestId = strings.TrimSpace(upstreamRequestId)
+	upstreamRequestId := strings.TrimSpace(ids.UpstreamRequestID)
 	if len(upstreamRequestId) > 128 {
 		common.SysError(common.LogText("ignored oversized error log upstream request id: length=%d", len(upstreamRequestId)))
 		upstreamRequestId = ""
@@ -406,6 +419,7 @@ func SaveErrorLog(userId int, channelId int, channelName string, modelName strin
 		ModelName:         modelName,
 		Code:              fmt.Sprintf("%v", err.Code),
 		StatusCode:        err.StatusCode,
+		RequestBodySize:   requestBodySize,
 		Body:              sanitizeLogBody(bodyToSave),
 		Ip:                ip,
 		UseTimeMs:         useTimeMs,
@@ -413,14 +427,14 @@ func SaveErrorLog(userId int, channelId int, channelName string, modelName strin
 		RequestId:         requestId,
 		RequestPath:       sanitizeForPGText(requestPath),
 		UpstreamRequestId: upstreamRequestId,
+		MessageId:         ids.MessageID,
+		UpstreamMessageId: ids.UpstreamMessageID,
 		ClientUserId:      clientUserId,
 		ClientScenairo:    clientScenairo,
 		SessionId:         sessionId,
 		Extra:             normalizeJsonbString(extra),
 		Header:            normalizeJsonbString(header),
-	}
-	if len(timing) > 0 {
-		log.Timing = timing[0]
+		Timing:            timing,
 	}
 	return LOG_DB.Create(log).Error
 	// LogList = append(LogList, log)

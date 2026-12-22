@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -215,6 +216,13 @@ func WorldWebSocket(c *gin.Context) {
 		for {
 			kind, p, err := ws.ReadMessage()
 			if err != nil {
+				if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) && ctx.Err() == nil {
+					code := 0
+					if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok {
+						code = closeErr.Code
+					}
+					logger.LogWarn(ctx, common.LogText("World WebSocket read failed type=%T close_code=%d", err, code))
+				}
 				return
 			}
 			var event dto.WorldCommand
@@ -227,6 +235,7 @@ func WorldWebSocket(c *gin.Context) {
 			case <-ctx.Done():
 				return
 			default:
+				_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "world input queue full"), time.Now().Add(time.Second))
 				return
 			}
 		}
@@ -239,7 +248,8 @@ func WorldWebSocket(c *gin.Context) {
 			case <-ctx.Done():
 				return
 			case <-ping.C:
-				if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+				if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(12*time.Second)) != nil {
+					logger.LogWarn(ctx, common.LogText("World WebSocket ping failed"))
 					cancel()
 					return
 				}

@@ -491,6 +491,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.batch_delete': 'Deleted {{deleted}} user(s); skipped {{skipped}}.',
   'user.account_delete': 'Account deletion',
   'user.manage': 'Performed {{action}} on user {{username}} (ID: {{id}})',
+  'uid.refund': 'UID consumption refund',
   'user.quota_add': 'Increased user quota by {{quota}}',
   'user.quota_subtract': 'Decreased user quota by {{quota}}',
   'user.quota_override': 'Overrode user quota from {{from}} to {{to}}',

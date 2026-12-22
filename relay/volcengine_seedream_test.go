@@ -13,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -72,7 +73,7 @@ func TestSeedream55NativeFallbackDatabaseMatrix(t *testing.T) {
 	mode := gin.Mode()
 	gin.SetMode(gin.TestMode)
 	t.Cleanup(func() { gin.SetMode(mode) })
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
 	registry := jsplugin.DefaultRegistry
 	enabled := registry.Enabled()
@@ -90,7 +91,7 @@ func TestSeedream55NativeFallbackDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db, logDB := setupVolcengineMessagesDatabases(t, dialect)
-			metricsModels := []any{&model.SettlementConfig{}, &model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.QuotaDataAppliedEvent{}}
+			metricsModels := []any{&model.SettlementConfig{}, &model.QuotaData{}, &model.QuotaDataEventRecord{}}
 			require.NoError(t, db.AutoMigrate(metricsModels...))
 			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(metricsModels...)) })
 			for index, tc := range []struct {
@@ -214,7 +215,7 @@ func TestSeedream55NativeFallbackDatabaseMatrix(t *testing.T) {
 				{"total alone does not invent input or output", `"total_tokens":99`, true, true, false, 0, 0, 0, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					t.Setenv("SAVE_REQUEST_RESPONSE", fmt.Sprint(tc.record))
+					testutil.SetLogOption(t, common.SaveRequestResponse, tc.record)
 					oldExport, oldAlerting := common.DataExportEnabled, common.AlertingEnabled
 					common.DataExportEnabled, common.AlertingEnabled = true, false
 					t.Cleanup(func() { common.DataExportEnabled, common.AlertingEnabled = oldExport, oldAlerting })

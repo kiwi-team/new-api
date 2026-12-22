@@ -38,6 +38,8 @@ const log: ErrorLog = {
   code: 'bad_gateway',
   request_id: 'ip-error-request',
   upstream_request_id: 'provider-upstream-id',
+  message_id: 'chat-client',
+  upstream_message_id: 'msg-upstream',
   status_code: 502,
   use_time_ms: 100,
   ip: '203.0.113.8',
@@ -78,6 +80,19 @@ function renderDetails(isRoot: boolean, entry: ErrorLog = log): void {
   )
 }
 
+test.each([
+  [null, '—'],
+  [0, '0.00 KB'],
+  [1_048_576, '1.00 MB'],
+] as const)(
+  'shows request size %s even without a saved body',
+  (bytes, expected) => {
+    renderDetails(false, { ...log, request_body_size: bytes })
+    expect(screen.getByText('Request body size')).toBeVisible()
+    expect(screen.getByText(expected)).toBeVisible()
+  }
+)
+
 test.each([false, true])(
   'error details expose the recorded IP only when root access is %s',
   (isRoot) => {
@@ -87,6 +102,7 @@ test.each([false, true])(
       expect(screen.getByText('IP')).toBeVisible()
     } else {
       expect(screen.queryByText('203.0.113.8')).not.toBeInTheDocument()
+      expect(screen.queryByText('msg-upstream')).not.toBeInTheDocument()
       expect(screen.queryByText('IP')).not.toBeInTheDocument()
     }
   }
@@ -97,6 +113,8 @@ test('root error details show the upstream request ID separately from the gatewa
 
   expect(screen.getByText('Upstream Request ID')).toBeVisible()
   expect(screen.getByText('provider-upstream-id')).toBeVisible()
+  expect(screen.getByText('chat-client')).toBeVisible()
+  expect(screen.getByText('msg-upstream')).toBeVisible()
   expect(screen.getByText('ip-error-request')).toBeVisible()
 })
 

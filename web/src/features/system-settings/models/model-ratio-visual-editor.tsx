@@ -979,8 +979,13 @@ const ModelRatioVisualEditorComponent = forwardRef<
                   .getFilteredSelectedRowModel()
                   .rows.map((row) => row.original.name),
                 {
-                  onSuccess: (id) => {
-                    if (id) table.resetRowSelection()
+                  onSuccess: (result) => {
+                    if (!result?.id) return
+                    setRowSelection((current) => {
+                      const next = { ...current }
+                      for (const name of result.models) delete next[name]
+                      return next
+                    })
                   },
                 }
               )

@@ -20,7 +20,7 @@ import { expect, test } from 'vitest'
 
 import { toIntlLocale } from '@/i18n/languages'
 
-import { formatBytes } from '../format'
+import { formatBytes, formatRequestBodySize } from '../format'
 
 test.each([
   ['en', '1.2 MB'],
@@ -39,4 +39,31 @@ test('formatBytes keeps small sizes in bytes and moves up at each thousand', () 
   expect(formatBytes(512)).toBe('512 B')
   expect(formatBytes(800_000)).toBe('800 KB')
   expect(formatBytes(3_000_000_000)).toBe('3 GB')
+})
+
+test.each([
+  ['en', '1.50 MB'],
+  ['zhCN', '1.50 MB'],
+  ['zhTW', '1.50 MB'],
+  ['fr', '1,50 MB'],
+  ['ja', '1.50 MB'],
+  ['ru', '1,50 MB'],
+  ['vi', '1,50 MB'],
+  ['not a language', '1.50 MB'],
+])('request size in %s keeps two decimal places', (language, expected) => {
+  expect(formatRequestBodySize(1_572_864, toIntlLocale(language))).toBe(
+    expected
+  )
+})
+
+test.each([
+  [null, '—'],
+  [undefined, '—'],
+  [0, '0.00 KB'],
+  [512, '0.50 KB'],
+  [12_345, '12.06 KB'],
+  [1_048_576, '1.00 MB'],
+  [67_108_864, '64.00 MB'],
+] as const)('request size for %s bytes shows %s', (bytes, expected) => {
+  expect(formatRequestBodySize(bytes, 'en')).toBe(expected)
 })

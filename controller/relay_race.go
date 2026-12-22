@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -125,7 +126,7 @@ type raceResponseWriter struct {
 
 func newRaceResponseWriter(parent gin.ResponseWriter, coordinator *raceCoordinator, logState *raceLogState, requestId string, attempt raceWinner, ctx *gin.Context) *raceResponseWriter {
 	return &raceResponseWriter{
-		parent:      parent,
+		parent:      &helper.MessageIDWriter{ResponseWriter: parent, Context: ctx},
 		header:      parent.Header().Clone(),
 		status:      http.StatusOK,
 		coordinator: coordinator,

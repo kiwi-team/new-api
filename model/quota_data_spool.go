@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/google/uuid"
@@ -31,10 +33,27 @@ func syncQuotaDataSpoolDir(dir string) error {
 	return errors.Join(f.Sync(), f.Close())
 }
 
-// spoolQuotaDataEvent accepts only an already validated, serialized event. A
-// successful return means both its contents and published filename were synced.
-// Unique filenames avoid overwriting a file another worker is about to delete.
-func spoolQuotaDataEvent(payload []byte) error {
+// v1 scans every *.json file. A different extension keeps old processes
+// from claiming v2 events, even if a spool is reused during a rollout.
+const (
+	quotaUnsentPrefix = "v2-unsent-"
+	quotaSpoolSuffix  = ".qevent"
+)
+
+func quotaSpoolPrefix() string {
+	if quotaQueue != nil {
+		return "v2-" + quotaQueue.epoch + "-"
+	}
+	return "v2-sql-"
+}
+
+// A failure of both the queue and durable storage must never authorize
+// automated spending actions based on potentially incomplete statistics.
+var quotaSpoolFailed atomic.Bool
+
+// A successful return means both the contents and published filename were
+// synced. The deadline starts before sending, even if the reply was lost.
+func spoolQuotaDataEvent(payload []byte, firstAttempt time.Time, quarantine bool) error {
 	dir := quotaDataSpoolDir()
 	// The configured parent must exist on the persistent volume. Creating just
 	// this directory lets us durably sync its parent even on the first write.
@@ -51,6 +70,9 @@ func spoolQuotaDataEvent(payload []byte) error {
 	temporary := f.Name()
 	defer os.Remove(temporary)
 	_, err = f.Write(payload)
+	if err == nil && !quarantine && !firstAttempt.IsZero() {
+		err = os.Chtimes(temporary, firstAttempt, firstAttempt)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -60,16 +82,23 @@ func spoolQuotaDataEvent(payload []byte) error {
 	// CreateTemp only reserves the temporary name, not any derived final name.
 	// Use an independent UUID so a later temporary-name reuse cannot overwrite
 	// an earlier accepted event that has not yet been replayed.
-	published := filepath.Join(dir, uuid.NewString()+".json")
+	prefix := quotaUnsentPrefix
+	if !firstAttempt.IsZero() {
+		prefix = quotaSpoolPrefix()
+	}
+	name := prefix + uuid.NewString() + quotaSpoolSuffix
+	if quarantine {
+		name += ".quarantined"
+	}
+	published := filepath.Join(dir, name)
 	if err := os.Rename(temporary, published); err != nil {
 		return err
 	}
 	return syncQuotaDataSpoolDir(dir)
 }
 
-// replayQuotaDataSpool transfers a bounded batch to the SQL inbox. Removing a
-// file only after SQL confirmation makes crashes and concurrent readers safe:
-// the original event ID and payload are deduplicated by the existing inbox.
+// Only replay files produced by the current transport. Old or ambiguous
+// deliveries are kept for reconciliation instead of being counted twice.
 func replayQuotaDataSpool(ctx context.Context) (int, error) {
 	dir := quotaDataSpoolDir()
 	f, err := os.Open(dir)
@@ -96,10 +125,33 @@ func replayQuotaDataSpool(ctx context.Context) (int, error) {
 			if count == quotaDataBatchSize || bytes >= quotaDataBatchBytes {
 				break
 			}
-			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
+			name := entry.Name()
+			if !entry.Type().IsRegular() || !strings.HasPrefix(name, "v2-") ||
+				(!strings.HasSuffix(name, quotaSpoolSuffix) && !strings.HasSuffix(name, ".json")) {
 				continue
 			}
-			path := filepath.Join(dir, entry.Name())
+			path := filepath.Join(dir, name)
+			if strings.HasPrefix(name, quotaUnsentPrefix) {
+				// Bind the first attempt to a verified destination before I/O.
+				// A crash after the send can now only retry this same epoch.
+				now := time.Now()
+				if err := os.Chtimes(path, now, now); errors.Is(err, os.ErrNotExist) {
+					continue
+				} else if err != nil {
+					return count, err
+				}
+				name = quotaSpoolPrefix() + uuid.NewString() + quotaSpoolSuffix
+				bound := filepath.Join(dir, name)
+				if err := os.Rename(path, bound); errors.Is(err, os.ErrNotExist) {
+					continue
+				} else if err != nil {
+					return count, err
+				}
+				if err := syncQuotaDataSpoolDir(dir); err != nil {
+					return count, err
+				}
+				path = bound
+			}
 			eventFile, err := os.Open(path)
 			if errors.Is(err, os.ErrNotExist) {
 				continue // Another consumer already completed this file.
@@ -121,14 +173,28 @@ func replayQuotaDataSpool(ctx context.Context) (int, error) {
 				err = event.validate()
 			}
 			if err == nil {
-				err = persistQuotaDataEvent(ctx, event, string(payload))
+				info, statErr := os.Stat(path)
+				if errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+				if statErr != nil {
+					return count, statErr
+				}
+				// Leave room for the full delivery attempt before the dedup key expires.
+				if !strings.HasPrefix(name, quotaSpoolPrefix()) || time.Since(info.ModTime()) >= quotaDataWindow-quotaDeliveryTimeout {
+					err = fmt.Errorf("%w: spool source or retry window expired", errInvalidQuotaDataEvent)
+				} else {
+					attempt, cancel := context.WithTimeout(ctx, quotaDeliveryTimeout)
+					err = deliverQuotaDataEvent(attempt, event, payload)
+					cancel()
+				}
 			}
 			if errors.Is(err, errInvalidQuotaDataEvent) {
 				// Keep malformed/conflicting bytes for repair without blocking the queue.
 				if renameErr := os.Rename(path, path+".quarantined"); renameErr != nil && !errors.Is(renameErr, os.ErrNotExist) {
 					return count, renameErr
 				}
-				common.SysError(common.LogText("Quota data spool file quarantined: file=%s", entry.Name()))
+				common.SysError(common.LogText("Quota data spool file quarantined: file=%s", name))
 			} else if err != nil {
 				return count, err
 			} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {

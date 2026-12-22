@@ -76,8 +76,18 @@ func (f *h2Failure) retryBlock() string {
 		return "isolation_submission_unknown"
 	}
 	if f.kind == errH2Stalled {
-		if f.send == nil || f.send.written.Load() || f.send.response.Load() {
+		if f.send == nil {
+			return "isolation_submission_unknown"
+		}
+		state := f.send.state.Load()
+		if state&(h2Written|h2ResponseSeen) != 0 {
 			return "isolation_send_completed"
+		}
+		if state&h2Canceled == 0 {
+			return "isolation_submission_unknown"
+		}
+		if state&h2Replayed != 0 {
+			return "isolation_replay_exhausted"
 		}
 	}
 	return ""
@@ -116,12 +126,16 @@ func PrepareHTTP2Retry(c *gin.Context, id int, err *types.NewAPIError) {
 		return
 	}
 	GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterExcludeChannel, ChannelIDs: []int{id}})
-	c.Set(h2Pending, failure)
+	// If the backup never obtained a shard, preserve the original upload's
+	// veto across the next selection. No risky retry has been used yet.
+	if pending, _ := c.Get(h2Pending); pending == nil {
+		c.Set(h2Pending, failure)
+	}
 }
 
-// Commit only after selection of a different eligible channel and successful
-// body reconstruction. A late successful upload before handoff vetoes replay.
-func CommitHTTP2Retry(c *gin.Context, id int) *types.NewAPIError {
+// CheckHTTP2Retry rejects ineligible routes before rebuilding their payload.
+// It does not authorize a replay or consume the request's duplicate-risk budget.
+func CheckHTTP2Retry(c *gin.Context, id int) *types.NewAPIError {
 	value, _ := c.Get(h2Pending)
 	f, _ := value.(*h2Failure)
 	if f == nil {
@@ -138,13 +152,78 @@ func CommitHTTP2Retry(c *gin.Context, id int) *types.NewAPIError {
 	if f.retryBlock() != "" || relayResponseBlocksRetry(c) {
 		return HTTP2RelayError(f)
 	}
-	if f.kind == errH2Stalled {
-		if c.GetBool(h2RiskUsed) {
-			return HTTP2RelayError(f)
-		}
-		c.Set(h2RiskUsed, true)
-		common.RecordShardTiming(f.send.parent, map[string]any{"isolation_next_channel": id, "isolation_risk": "possible_duplicate"})
+	if f.kind == errH2Stalled && c.GetBool(h2RiskUsed) {
+		return HTTP2RelayError(f)
 	}
-	c.Set(h2Pending, nil)
 	return nil
+}
+
+// HTTP2RetryClient guards only this attempt. Install it directly around the
+// selected transport, inside any request-rewriting layer. SDK and HTTP/1
+// backups need the same last check, even when isolation is disabled there.
+func HTTP2RetryClient(c *gin.Context, id int, client *http.Client) *http.Client {
+	if pending, _ := c.Get(h2Pending); pending == nil {
+		return client
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	guarded := *client
+	guarded.Transport = &h2RetryTransport{base: base, c: c, channel: id}
+	return &guarded
+}
+
+type h2RetryTransport struct {
+	base    http.RoundTripper
+	c       *gin.Context
+	channel int
+}
+
+func (t *h2RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	value, _ := t.c.Get(h2Pending)
+	f, _ := value.(*h2Failure)
+	if f == nil {
+		return t.base.RoundTrip(req)
+	}
+
+	// Both paths call this synchronously just before dispatch. A guarded
+	// pool can also return without calling it if admission fails.
+	dispatched := false
+	beforeSend := func(out *http.Request) error {
+		var err error
+		if blocked := CheckHTTP2Retry(t.c, t.channel); blocked != nil {
+			err = blocked
+		} else if cause := out.Context().Err(); cause != nil {
+			err = cause
+		} else if f.kind == errH2Stalled && !f.send.state.CompareAndSwap(h2Canceled, h2Canceled|h2Replayed) {
+			// A late successful write or response won the handoff.
+			err = f
+		}
+		if err != nil {
+			if out.Body != nil {
+				_ = out.Body.Close()
+			}
+			return err
+		}
+		dispatched = true
+		return nil
+	}
+
+	var resp *http.Response
+	var err error
+	if pool, ok := t.base.(*h2Pool); ok && req.URL.Scheme == "https" && pool.key.mode == "enforce" {
+		resp, err = pool.roundTrip(req, beforeSend)
+	} else if err = beforeSend(req); err == nil {
+		resp, err = t.base.RoundTrip(req)
+	}
+	// Keep context and timing locks out of the gap between CAS and send.
+	if dispatched {
+		if f.kind == errH2Stalled {
+			t.c.Set(h2RiskUsed, true)
+			common.RecordShardTiming(f.send.parent, map[string]any{"isolation_next_channel": t.channel, "isolation_risk": "possible_duplicate"})
+		}
+		t.c.Set(h2Pending, nil)
+	}
+	return resp, err
 }

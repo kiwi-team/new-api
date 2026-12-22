@@ -54,7 +54,11 @@ import { AccessTokenCreateDialog } from './dialogs/access-token-create-dialog'
 import { AccessTokenDialog } from './dialogs/access-token-dialog'
 import { AccessTokenEditDialog } from './dialogs/access-token-edit-dialog'
 
-export function AccessTokensCard() {
+export function AccessTokensCard({
+  showRecords = true,
+}: {
+  showRecords?: boolean
+}) {
   const { t, i18n } = useTranslation()
   const access = useAccessTokens()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -152,13 +156,15 @@ export function AccessTokensCard() {
                 )}
               </p>
               <div className='flex flex-wrap gap-2'>
-                <Button
-                  size='sm'
-                  variant='outline'
-                  onClick={() => setRecords({ tokenRef: legacy.token_ref })}
-                >
-                  {t('Access records')}
-                </Button>
+                {showRecords && (
+                  <Button
+                    size='sm'
+                    variant='outline'
+                    onClick={() => setRecords({ tokenRef: legacy.token_ref })}
+                  >
+                    {t('Access records')}
+                  </Button>
+                )}
                 <Button
                   size='sm'
                   variant='destructive'
@@ -190,8 +196,10 @@ export function AccessTokensCard() {
                   disabled={access.pending}
                   canEdit={!!catalog}
                   onEdit={setEditTarget}
-                  onShowRecords={(target) =>
-                    setRecords({ tokenRef: target.token_ref })
+                  onShowRecords={
+                    showRecords
+                      ? (target) => setRecords({ tokenRef: target.token_ref })
+                      : undefined
                   }
                   onRevoke={setRevokeTarget}
                 />
@@ -214,9 +222,15 @@ export function AccessTokensCard() {
             )}
           </CardDescription>
           <CardAction className='flex flex-wrap justify-end gap-2'>
-            <Button size='sm' variant='outline' onClick={() => setRecords({})}>
-              {t('Access records')}
-            </Button>
+            {showRecords && (
+              <Button
+                size='sm'
+                variant='outline'
+                onClick={() => setRecords({})}
+              >
+                {t('Access records')}
+              </Button>
+            )}
             <Button
               size='sm'
               disabled={!catalog || atLimit || access.pending}
@@ -281,7 +295,7 @@ export function AccessTokensCard() {
         handleConfirm={() => void confirmRevoke()}
       />
       <Sheet
-        open={records !== null}
+        open={showRecords && records !== null}
         onOpenChange={(open) => {
           if (!open) setRecords(null)
         }}
@@ -307,7 +321,7 @@ export function AccessTokensCard() {
             {t('Close')}
           </SheetClose>
           <div className='min-h-0 flex-1 px-4 pb-4'>
-            {records && (
+            {showRecords && records && (
               <AuditLogViewer
                 key={records.tokenRef ?? 'all'}
                 scope='self'

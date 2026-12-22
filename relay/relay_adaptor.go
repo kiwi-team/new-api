@@ -73,6 +73,7 @@ import (
 	taskPPio "github.com/QuantumNous/new-api/relay/channel/task/ppio"
 	taskReplicateTask "github.com/QuantumNous/new-api/relay/channel/task/replicatetask"
 	taskRunwayML "github.com/QuantumNous/new-api/relay/channel/task/runwayml"
+	"github.com/QuantumNous/new-api/relay/channel/task/seedworld"
 	tasksora "github.com/QuantumNous/new-api/relay/channel/task/sora"
 	taskSoraYunwu "github.com/QuantumNous/new-api/relay/channel/task/sora/yunwu"
 	"github.com/QuantumNous/new-api/relay/channel/task/suno"
@@ -262,6 +263,9 @@ func TaskPlatformUnavailableError(platform constant.TaskPlatform) (string, strin
 }
 
 func GetTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
+	if platform == constant.TaskPlatformSeedWorld {
+		return &seedworld.Adaptor{}
+	}
 	plugin, ok := ResolveTaskPluginForPlatform(pluginruntime.DefaultRegistry.Generation(), platform)
 	if ok {
 		adaptor := jspluginadaptor.New(plugin)
@@ -470,7 +474,7 @@ func getLegacyTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 	case constant.ChannelTypeMiniMax:
 		return bridgeLegacyTaskAdaptor(&hailuo.TaskAdaptor{})
 	case constant.ChannelTypePixverse:
-		return bridgeLegacyTaskAdaptor(&taskPixverse.TaskAdaptor{})
+		return &taskPixverse.TaskAdaptor{}
 	case constant.ChannelTypeLtx:
 		return bridgeLegacyTaskAdaptor(&taskLtx.TaskAdaptor{})
 	case constant.ChannelTypeWorldLabs:
@@ -498,6 +502,9 @@ func getLegacyTaskAdaptor(platform constant.TaskPlatform) channel.TaskAdaptor {
 // declarative or shared-endpoint router. Legacy task routes are pinned here
 // from one registry generation before the adaptor is returned.
 func getTaskAdaptorForRequest(c *gin.Context, platform constant.TaskPlatform, upstreamModel string) (constant.TaskPlatform, channel.TaskAdaptor) {
+	if platform == constant.TaskPlatformSeedWorld {
+		return platform, GetTaskAdaptor(platform)
+	}
 	if c != nil {
 		if value, exists := c.Get(pluginruntime.ContextKeyPinnedPlugin); exists {
 			if pinned, ok := value.(pluginruntime.PinnedPlugin); ok && pinned.Plugin != nil {

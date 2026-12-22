@@ -199,7 +199,7 @@ func TestAlertingDatabaseMatrix(t *testing.T) {
 			model.DB = db
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			t.Cleanup(func() { model.DB = old; common.SetMainDatabaseType(oldType); require.NoError(t, connection.Close()) })
-			core := []any{&model.User{}, &model.Token{}, &model.Channel{}, &model.SystemTask{}, &model.SystemTaskLock{}, &model.Ability{}, &model.SystemInstance{}, &model.Project{}, &model.ProjectAllocationPlan{}, &model.ProjectAllocation{}, &model.CliendUserQuota{}, &model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.QuotaDataAppliedEvent{}, &model.UserSubscription{}, &model.Option{}}
+			core := []any{&model.User{}, &model.Token{}, &model.Channel{}, &model.SystemTask{}, &model.SystemTaskLock{}, &model.Ability{}, &model.SystemInstance{}, &model.Project{}, &model.ProjectAllocationPlan{}, &model.ProjectAllocation{}, &model.CliendUserQuota{}, &model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.UserSubscription{}, &model.Option{}}
 			for _, table := range append(core, model.AlertModels()...) {
 				require.False(t, db.Migrator().HasTable(table), "use an empty disposable test database")
 			}

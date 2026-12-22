@@ -14,6 +14,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -229,7 +230,7 @@ func TestGeminiFileRequestLoggingDatabaseMatrix(t *testing.T) {
 						{name: "chat SSE logging disabled", stream: true, disabled: true},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
-							t.Setenv("SAVE_REQUEST_RESPONSE", fmt.Sprint(!tc.disabled))
+							testutil.SetLogOption(t, common.SaveRequestResponse, !tc.disabled)
 							const fileURL = "https://generativelanguage.googleapis.com/v1beta/files/private?signature=original-value"
 							path := "/v1/chat/completions"
 							attachments := `{"type":"image_url","image_url":{"url":"data:image/png;base64,` + imageData + `"}}`
@@ -402,12 +403,12 @@ func setupRelayLogDatabases(t *testing.T, dialect, migration string) (*gorm.DB, 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
 	previousRedis, previousMemory, previousBatch := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled
-	previousConsume, previousError, previousExport := common.LogConsumeEnabled, common.SaveErrorLog, common.DataExportEnabled
+	previousConsume, previousExport := common.LogConsumeEnabled, common.DataExportEnabled
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = previousRedis, previousMemory, previousBatch
-		common.LogConsumeEnabled, common.SaveErrorLog, common.DataExportEnabled = previousConsume, previousError, previousExport
+		common.LogConsumeEnabled, common.DataExportEnabled = previousConsume, previousExport
 	})
 	var databases [2]*gorm.DB
 	for index, suffix := range []string{"_DSN", "_LOG_DSN"} {
@@ -521,6 +522,7 @@ func setupRelayLogDatabases(t *testing.T, dialect, migration string) (*gorm.DB, 
 	model.DB, model.LOG_DB = databases[0], databases[1]
 	common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
 	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = false, false, false
-	common.LogConsumeEnabled, common.SaveErrorLog, common.DataExportEnabled = true, true, false
+	common.LogConsumeEnabled, common.DataExportEnabled = true, false
+	testutil.SetLogOption(t, common.SaveErrorLog, true)
 	return databases[0], databases[1]
 }

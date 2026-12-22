@@ -143,7 +143,9 @@ func resetQuotaDataState(t *testing.T) {
 	require.NoError(t, DB.Exec("DELETE FROM quota_data").Error)
 	require.NoError(t, DB.Exec("DELETE FROM cliend_user_quota").Error)
 	require.NoError(t, DB.Exec("DELETE FROM quota_data_events").Error)
-	require.NoError(t, DB.Exec("DELETE FROM quota_data_applied_events").Error)
+	if quotaQueue == nil {
+		require.NoError(t, DB.Exec("DELETE FROM quota_data_batch_checkpoints").Error)
+	}
 }
 
 func quotaDataTestEvent() LogQuotaDataCache {
@@ -199,7 +201,7 @@ func testQuotaDataCounters(t *testing.T) {
 	event := quotaDataTestEvent()
 	event.CacheCreationTokens = 7
 	for range 2 {
-		LogQuotaData(&event)
+		require.NoError(t, LogQuotaData(&event))
 		require.NoError(t, SaveQuotaDataCache())
 	}
 	var row QuotaData
@@ -218,7 +220,7 @@ func testQuotaDataCounters(t *testing.T) {
 	event.TokenUsed, event.PromptTokens, event.CompletionTokens, event.CachedTokens = 0, 0, 0, 0
 	event.ClaudeCacheCreation5mTokens, event.ClaudeCacheCreation1hTokens = 0, 0
 	event.FirstTokenMs, event.UseTimeSeconds = 0, 0
-	LogQuotaData(&event)
+	require.NoError(t, LogQuotaData(&event))
 	require.NoError(t, SaveQuotaDataCache())
 	require.NoError(t, DB.First(&row).Error)
 	want.Quota = 180
@@ -229,12 +231,28 @@ func testQuotaDataCounters(t *testing.T) {
 }
 
 func testQuotaDataDimensions(t *testing.T) {
-	for _, dimension := range []string{"uid", "scenario", "project", "plan", "hyphens"} {
+	for _, dimension := range []string{"user", "username", "model", "hour", "token", "channel", "group", "node", "uid", "scenario", "project", "plan", "hyphens"} {
 		t.Run(dimension, func(t *testing.T) {
 			resetQuotaDataState(t)
 			a, b := quotaDataTestEvent(), quotaDataTestEvent()
 			a.TokenName, b.TokenName, b.Quota = "a", "b", 200
 			switch dimension {
+			case "user":
+				b.UserId++
+			case "username":
+				b.Username = "other"
+			case "model":
+				b.ModelName = "other"
+			case "hour":
+				b.CreatedAt += 3600
+			case "token":
+				b.TokenId++
+			case "channel":
+				b.ChannelId++
+			case "group":
+				b.UseGroup = "other"
+			case "node":
+				b.NodeName = "other"
 			case "uid":
 				b.ClientUserId = "uid-b"
 			case "scenario":
@@ -247,11 +265,11 @@ func testQuotaDataDimensions(t *testing.T) {
 				a.ClientUserId, a.ClientScenairo = "a-b", "c"
 				b.ClientUserId, b.ClientScenairo = "a", "b-c"
 			}
-			LogQuotaData(&a)
-			LogQuotaData(&b)
+			require.NoError(t, LogQuotaData(&a))
+			require.NoError(t, LogQuotaData(&b))
 			require.NoError(t, SaveQuotaDataCache())
 			a.Quota = 50
-			LogQuotaData(&a)
+			require.NoError(t, LogQuotaData(&a))
 			require.NoError(t, SaveQuotaDataCache())
 			var rows []QuotaData
 			require.NoError(t, DB.Order("token_name").Find(&rows).Error)

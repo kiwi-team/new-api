@@ -292,6 +292,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (_ *TaskSubmit
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
 	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
+	if platform == constant.TaskPlatformSeedWorld && (!exists || !billing_setting.TaskExprCompatible(exprStr, billing_setting.GetBuiltinTaskUsageSchema(constant.SeedWorldModel))) {
+		return nil, service.TaskErrorWrapperLocal(errors.New("configure Seed World usage pricing for world_creations and total_tokens"), "model_price_error", http.StatusBadRequest)
+	}
 	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
 	// A plugin that also relays the model charges its chat requests with the
 	// model-level price. Its tasks share only a per-call price or a usage
@@ -578,7 +581,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 		taskResp = service.TaskErrorWrapper(err, "get_task_failed", http.StatusInternalServerError)
 		return
 	}
-	if !exist || !originTask.ResultRetrievable() {
+	if !exist || originTask.Platform == constant.TaskPlatformSeedWorld || !originTask.ResultRetrievable() {
 		taskResp = service.TaskErrorWrapperLocal(errors.New("task_not_exist"), "task_not_exist", http.StatusBadRequest)
 		return
 	}
@@ -729,7 +732,7 @@ func tryRealtimeFetch(c *gin.Context, task *model.Task, renderInCaller bool) (re
 		HeadersOverride: channelModel.GetHeaderOverride(),
 	}})
 
-	common.AttachTimingScope(adaptor, common.RequestContext(c))
+	service.AttachChannelTaskScope(common.RequestContext(c), adaptor, channelModel)
 	resp, err := adaptor.FetchTask(baseURL, channelModel.Key, task, proxy)
 	if err != nil || resp == nil {
 		return nil, false

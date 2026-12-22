@@ -2,6 +2,8 @@ package pixverse
 
 import (
 	"bytes"
+	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -11,87 +13,116 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/model"
-
-	"github.com/gin-gonic/gin"
-	"github.com/pkg/errors"
-
 	"github.com/QuantumNous/new-api/constant"
 	hostdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
-	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
+	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
-
-// https://docs.platform.pixverse.ai/model-pricing-796039m0
-// ============================
 
 type TaskAdaptor struct {
 	common.TimingScope `json:"-"`
 	taskcommon.BaseBilling
-	ChannelType int
-	apiKey      string
-	baseURL     string
+	baseURL    string
+	generation *generationRequest
 }
 
 func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo) {
-	a.ChannelType = info.ChannelType
-	a.baseURL = info.ChannelBaseUrl
-	a.apiKey = info.ApiKey
+	a.baseURL = strings.TrimRight(info.ChannelBaseUrl, "/")
 }
 
-// ValidateRequestAndSetAction parses body, validates fields and sets default action.
-func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) (taskErr *hostdto.TaskError) {
-	// Use the standard validation method for TaskSubmitReq
-	return relaycommon.ValidateBasicTaskRequest(c, info, constant.TaskActionGenerate)
-}
-
-// BuildRequestURL constructs the upstream URL.
-func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	if strings.Contains(info.UpstreamModelName, "t2v") {
-		//https://app-api.pixverse.ai/openapi/v2/video/text/generate
-		return fmt.Sprintf("%s%s", a.baseURL, "/openapi/v2/video/text/generate"), nil
-	} else if strings.Contains(info.UpstreamModelName, "i2v") {
-		//https://app-api.pixverse.ai/openapi/v2/video/img/generate
-		return fmt.Sprintf("%s%s", a.baseURL, "/openapi/v2/video/img/generate"), nil
-	} else if strings.Contains(info.UpstreamModelName, "transition") {
-		// https://app-api.pixverse.ai/openapi/v2/video/transition/generate
-		return fmt.Sprintf("%s%s", a.baseURL, "/openapi/v2/video/transition/generate"), nil
+func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) *hostdto.TaskError {
+	modelName := cmp.Or(info.UpstreamModelName, info.OriginModelName)
+	a.generation = nil
+	switch modelName {
+	case "pixverse-v7", "pixverse-v7-t2v", "pixverse-v7-i2v", "pixverse-v7-fusion":
+		in, err := decodeVideoInput(c)
+		if err != nil {
+			return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+		}
+		action, err := in.v7Action(modelName)
+		if err != nil {
+			return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+		}
+		info.Action = action
+		a.generation = &in.generationRequest
+		if c.ContentType() == "multipart/form-data" {
+			// The host logs structured form fields instead of the multipart body.
+			req := relaycommon.TaskSubmitReq{
+				Model: info.OriginModelName, Duration: in.Duration, Resolution: in.Quality,
+				Images: in.ImagesList, References: in.References, GenerateAudio: in.Audio,
+			}
+			if in.Prompt != nil {
+				req.Prompt = *in.Prompt
+			}
+			if in.AspectRatio != nil {
+				req.AspectRatio = *in.AspectRatio
+			}
+			c.Set("task_request", req)
+		}
+		return nil
+	default:
+		if strings.HasPrefix(modelName, "pixverse-v7") {
+			return service.TaskErrorWrapperLocal(errors.New("V7 supports text, image and Fusion generation, but no native first and last frame"), "invalid_model", http.StatusBadRequest)
+		}
+		return relaycommon.ValidateBasicTaskRequest(c, info, constant.TaskActionGenerate)
 	}
-	return "", fmt.Errorf("unsupported model: %s", info.UpstreamModelName)
+}
+
+func (a *TaskAdaptor) BuildRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	var operation string
+	switch info.Action {
+	case constant.TaskActionTextGenerate:
+		operation = "text"
+	case constant.TaskActionImageGenerate:
+		operation = "img"
+	case constant.TaskActionReferenceGenerate:
+		operation = "fusion"
+	case constant.TaskActionFirstTailGenerate: // Legacy models only.
+		operation = "transition"
+	default:
+		return "", fmt.Errorf("unsupported PixVerse action: %s", info.Action)
+	}
+	return a.baseURL + "/openapi/v2/video/" + operation + "/generate", nil
 }
 
 // BuildRequestHeader sets required headers.
-func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, info *relaycommon.RelayInfo) error {
+func (*TaskAdaptor) BuildRequestHeader(_ *gin.Context, req *http.Request, info *relaycommon.RelayInfo) error {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("API-KEY", info.ApiKey)
-	traceId := c.GetString(common.RequestIdKey)
-	req.Header.Set("Ai-Trace-Id", traceId)
+	req.Header.Set("Ai-Trace-Id", uuid.NewString())
 	return nil
 }
 
-// BuildRequestBody converts request into Kling specific format.
 func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayInfo) (io.Reader, error) {
-	v, exists := c.Get("task_request")
-	if !exists {
-		return nil, fmt.Errorf("request not found in context")
+	if a.generation != nil {
+		data, err := common.Marshal(a.generation)
+		if err != nil {
+			return nil, err
+		}
+		return bytes.NewReader(data), nil
 	}
-	req := v.(relaycommon.TaskSubmitReq)
-
+	req, err := relaycommon.GetTaskRequest(c)
+	if err != nil {
+		return nil, err
+	}
 	body, err := a.convertToRequestPayload(info, &req)
 	if err != nil {
 		return nil, err
 	}
 
 	if body.ImgID == 0 && len(body.ImgIDS) == 0 && strings.Contains(info.UpstreamModelName, "t2v") {
-		c.Set("action", constant.TaskActionTextGenerate)
+		info.Action = constant.TaskActionTextGenerate
 	} else if body.ImgID > 0 && strings.Contains(info.UpstreamModelName, "i2v") {
-		c.Set("action", constant.TaskActionImageGenerate)
+		info.Action = constant.TaskActionImageGenerate
 	} else if len(body.ImgIDS) == 2 && strings.Contains(info.UpstreamModelName, "transition") {
-		c.Set("action", constant.TaskActionFirstTailGenerate)
+		info.Action = constant.TaskActionFirstTailGenerate
 	} else {
 		return nil, fmt.Errorf("params error for model: %s,image count %v", info.UpstreamModelName, len(body.ImgIDS))
 	}
@@ -104,79 +135,69 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 
 // DoRequest delegates to common helper.
 func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (*http.Response, error) {
-	if action := c.GetString("action"); action != "" {
-		info.Action = action
-	}
 	return channel.DoTaskApiRequest(a, c, info, requestBody)
 }
 
-// DoResponse handles upstream response, returns taskID etc.
-func (a *TaskAdaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (taskID string, taskData []byte, taskErr *hostdto.TaskError) {
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		taskErr = service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
-		return
-	}
+func (a *TaskAdaptor) NonIdempotentSubmit() bool { return a.generation != nil }
 
-	var taskResp ToVideoResponse
-	err = common.Unmarshal(responseBody, &taskResp)
+func (*TaskAdaptor) ParseResponse(_ *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *hostdto.TaskError) {
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		taskErr = service.TaskErrorWrapper(err, "unmarshal_response_failed", http.StatusInternalServerError)
-		return
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway)
 	}
-	if taskResp.ErrCode != 0 {
-		taskErr = service.TaskErrorWrapperLocal(fmt.Errorf("%s", taskResp.ErrMsg), "task_failed", http.StatusBadRequest)
-		return
+	var result ToVideoResponse
+	if err := common.Unmarshal(body, &result); err != nil {
+		return nil, service.TaskErrorWrapper(err, "unmarshal_response_failed", http.StatusBadGateway)
 	}
-	ov := dto.NewOpenAIVideo()
-	videoID := strconv.FormatInt(taskResp.Resp.VideoID, 10)
-	ov.ID = info.PublicTaskID
-	ov.TaskID = info.PublicTaskID
-	ov.CreatedAt = time.Now().Unix()
-	ov.Model = info.OriginModelName
-	c.JSON(http.StatusOK, ov)
-	return videoID, responseBody, nil
+	if result.ErrCode != 0 {
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("PixVerse error %d: %s", result.ErrCode, result.ErrMsg), "task_failed", http.StatusBadRequest)
+	}
+	if result.Resp.VideoID <= 0 {
+		return nil, service.TaskErrorWrapper(errors.New("PixVerse returned no video_id"), "invalid_task_response", http.StatusBadGateway)
+	}
+	video := dto.NewOpenAIVideo()
+	video.ID, video.TaskID = info.PublicTaskID, info.PublicTaskID
+	video.CreatedAt = time.Now().Unix()
+	video.Model = info.OriginModelName
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: strconv.FormatInt(result.Resp.VideoID, 10),
+		TaskData:       body,
+		ClientResponse: video,
+	}, nil
 }
 
-// FetchTask fetch task status
-func (a *TaskAdaptor) FetchTask(baseUrl, key string, body map[string]any, proxy string) (*http.Response, error) {
-	taskID, ok := body["task_id"].(string)
-	if !ok {
-		return nil, fmt.Errorf("invalid task_id")
+func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	id := task.GetUpstreamTaskID()
+	if n, err := strconv.ParseInt(id, 10, 64); err != nil || n <= 0 {
+		return nil, errors.New("invalid PixVerse video_id")
 	}
-	url := fmt.Sprintf("%s%s%s", baseUrl, "/openapi/v2/video/result/", taskID)
-
+	url := strings.TrimRight(baseURL, "/") + "/openapi/v2/video/result/" + id
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("API-KEY", key)
-	req.Header.Set("Ai-Trace-Id", common.GetUUID())
-
-	return common.DoTimedHTTP(common.OutboundTimingContext(a.RequestTimingContext(), "task_query"), service.GetHttpClient(), req, "task_query", true)
+	req.Header.Set("Ai-Trace-Id", uuid.NewString())
+	client, err := service.GetHttpClientWithProxy(proxy)
+	if err != nil {
+		return nil, err
+	}
+	return common.DoTimedHTTP(common.OutboundTimingContext(a.RequestTimingContext(), "task_query"), client, req, "task_query", true)
 }
 
-func (a *TaskAdaptor) GetModelList() []string {
-	return []string{"pixverse-v5.5-t2v", "pixverse-v5.5-i2v", "pixverse-v5.5-transition"}
+func (*TaskAdaptor) GetModelList() []string {
+	return []string{
+		"pixverse-v7", "pixverse-v7-t2v", "pixverse-v7-i2v", "pixverse-v7-fusion",
+		"pixverse-v5.5-t2v", "pixverse-v5.5-i2v", "pixverse-v5.5-transition",
+	}
 }
 
 func (a *TaskAdaptor) GetChannelName() string {
 	return "pixverse"
 }
 
-// ============================
-// helpers
-// ============================
-/*
-curl --location --request POST 'https://app-api.pixverse.ai/openapi/v2/image/upload' \
---header 'API-KEY: your-api-key' \
---header 'Ai-trace-id: {{$string.uuid}}' \
---form 'image=@""' \
---form 'image_url="https://media.pixverse.ai/openapi%2Ff4c512d1-0110-4360-8515-d84d788ca8d1test_image_auto.jpg"'
-*/
-
+// Only legacy models require an upload before video generation.
 func uploadFile(info *relaycommon.RelayInfo, imageUrl string) (int64, error) {
 	//https://app-api.pixverse.ai/openapi/v2/image/upload
 	body := &bytes.Buffer{}
@@ -201,7 +222,7 @@ func uploadFile(info *relaycommon.RelayInfo, imageUrl string) (int64, error) {
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("API-KEY", info.ApiKey)
-	req.Header.Set("Ai-Trace-Id", common.GetUUID())
+	req.Header.Set("Ai-Trace-Id", uuid.NewString())
 
 	client := &http.Client{}
 	resp, err := common.DoTimedHTTP(common.OutboundTimingContext(info.RequestTimingContext(), "file_upload_http"), client, req, "file_upload", false)
@@ -234,11 +255,11 @@ func (a *TaskAdaptor) convertToRequestPayload(info *relaycommon.RelayInfo, req *
 	// pixverse-v5.5-t2v
 	// pixverse-v5.5-i2v
 	// pixverse-v5.5-transition
-	arr := strings.Split(req.Model, "-")
-	if len(arr) != 3 {
-		return nil, fmt.Errorf("invalid model: %s", req.Model)
+	_, versionAndMode, _ := strings.Cut(info.UpstreamModelName, "-")
+	version, _, ok := strings.Cut(versionAndMode, "-")
+	if !ok || version == "" || version == "v7" {
+		return nil, fmt.Errorf("invalid legacy PixVerse model: %s", info.UpstreamModelName)
 	}
-	r.Model = arr[1]
 
 	seconds := common.String2Int(req.Seconds)
 	if seconds <= 0 {
@@ -249,8 +270,7 @@ func (a *TaskAdaptor) convertToRequestPayload(info *relaycommon.RelayInfo, req *
 	}
 	r.Duration = int64(seconds)
 
-	var imgIDs []int64
-	imgIDs = make([]int64, 0)
+	imgIDs := make([]int64, 0, len(req.Images))
 	for _, imgUrl := range req.Images {
 		imgID, err := uploadFile(info, imgUrl)
 		if err != nil {
@@ -264,78 +284,108 @@ func (a *TaskAdaptor) convertToRequestPayload(info *relaycommon.RelayInfo, req *
 		r.ImgIDS = imgIDs
 	}
 
-	metadata := req.Metadata
-	medaBytes, err := common.Marshal(metadata)
-	if err != nil {
-		return nil, errors.Wrap(err, "metadata marshal metadata failed")
+	if err := taskcommon.UnmarshalMetadata(req.Metadata, &r); err != nil {
+		return nil, err
 	}
-	err = common.Unmarshal(medaBytes, &r)
-	if err != nil {
-		return nil, errors.Wrap(err, "unmarshal metadata failed")
-	}
+	r.Model = version
 	return &r, nil
 }
 
-// ============================
-// JWT helpers
-// ============================
-
-func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
-	taskInfo := &relaycommon.TaskInfo{}
-	resPayload := VideoTaskResult{}
-	err := common.Unmarshal(respBody, &resPayload)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to unmarshal response body")
+func (*TaskAdaptor) ParseTaskResult(task *model.Task, response *http.Response, body []byte) (*relaycommon.TaskInfo, error) {
+	if response != nil && response.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("PixVerse query returned HTTP %d", response.StatusCode)
 	}
-	taskInfo.Code = resPayload.ErrCode
-	taskInfo.TaskID = strconv.FormatInt(resPayload.Resp.ID, 10)
-	taskInfo.Reason = resPayload.ErrMsg
-	//任务状态，枚举值：submitted（已提交）、processing（处理中）、succeed（成功）、failed（失败）
-	status := resPayload.Resp.Status
-	switch status {
+	var result VideoTaskResult
+	if err := common.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("invalid PixVerse response: %w", err)
+	}
+	if result.ErrCode != 0 {
+		return nil, fmt.Errorf("PixVerse query error %d: %s", result.ErrCode, result.ErrMsg)
+	}
+	video := result.Resp
+	id := task.GetUpstreamTaskID()
+	if video.ID != 0 && strconv.FormatInt(video.ID, 10) != id {
+		return nil, errors.New("PixVerse returned a different video ID")
+	}
+	info := &relaycommon.TaskInfo{TaskID: id}
+	switch video.Status {
 	case VideoStatusGenerationSuccessful:
-		taskInfo.Status = model.TaskStatusSuccess
-		taskInfo.Url = resPayload.Resp.URL
-		taskInfo.CompletionTokens = resPayload.Resp.Credits
-		taskInfo.TotalTokens = resPayload.Resp.Credits
+		if strings.TrimSpace(video.URL) == "" {
+			return nil, errors.New("PixVerse completed without a video URL")
+		}
+		info.Status, info.Url = model.TaskStatusSuccess, video.URL
+		modelName := cmp.Or(task.Properties.UpstreamModelName, task.Properties.OriginModelName)
+		if !strings.HasPrefix(modelName, "pixverse-v7") {
+			info.CompletionTokens, info.TotalTokens = video.Credits, video.Credits
+			break
+		}
+		bc := task.PrivateData.BillingContext
+		if bc == nil || bc.TieredSnapshot == nil {
+			break
+		}
+		// The input is already rounded once across all reference clips. Never
+		// count duration a second time or substitute credits for seconds.
+		reserved, _ := bc.TieredSnapshot.UsageFacts["input_seconds"].(float64)
+		input := video.InputVideoDuration
+		output := cmp.Or(video.OutputVideoDuration, video.Duration)
+		if input == nil && reserved == 0 {
+			input = new(0)
+		}
+		if input == nil || *input < 0 || *input > maxReferenceSeconds ||
+			(reserved > 0 && *input < minVideoSeconds) || (reserved == 0 && *input != 0) ||
+			output == nil || *output < minVideoSeconds || *output > maxOutputSeconds ||
+			(video.Duration != nil && *output != *video.Duration) {
+			info.BillingPending = true
+			break
+		}
+		info.UsageFacts = map[string]any{"input_seconds": float64(*input), "output_seconds": float64(*output)}
 	case VideoStatusGenerating:
-		taskInfo.Status = model.TaskStatusInProgress
+		info.Status = model.TaskStatusInProgress
+		info.Progress = taskcommon.ProgressInProgress
 	case VideoStatusDeleted:
-		taskInfo.Status = model.TaskStatusDeleted
+		info.Status, info.Reason = model.TaskStatusFailure, "PixVerse video deleted"
 	case VideoStatusContentsModerationFailed:
-		taskInfo.Status = model.TaskStatusFailure
+		info.Status, info.Reason = model.TaskStatusFailure, "PixVerse content moderation failed"
 	case VideoStatusGenerationFailed:
-		taskInfo.Status = model.TaskStatusFailure
+		info.Status, info.Reason = model.TaskStatusFailure, "PixVerse video generation failed"
 	default:
-		return nil, fmt.Errorf("unknown task status: %v", status)
+		return nil, fmt.Errorf("unknown PixVerse status: %d", video.Status)
 	}
-	return taskInfo, nil
+	if info.Status == model.TaskStatusFailure && result.ErrMsg != "" && !strings.EqualFold(result.ErrMsg, "success") {
+		info.Reason = result.ErrMsg
+	}
+	return info, nil
 }
 
-func (a *TaskAdaptor) ConvertToOpenAIVideo(originTask *model.Task) ([]byte, error) {
-	var resp VideoTaskResult
-	if err := common.Unmarshal(originTask.Data, &resp); err != nil {
-		return nil, errors.Wrap(err, "unmarshal kling task data failed")
-	}
-
-	openAIVideo := dto.NewOpenAIVideo()
-	openAIVideo.ID = originTask.TaskID
-	openAIVideo.TaskID = originTask.TaskID
-	openAIVideo.Status = originTask.Status.ToVideoStatus()
-	openAIVideo.SetProgressStr(originTask.Progress)
-	openAIVideo.CreatedAt = resp.Resp.CreateTime.Unix()
-	openAIVideo.CompletedAt = resp.Resp.ModifyTime.Unix()
-
-	if resp.ErrCode != 0 && resp.ErrMsg != "" {
-		openAIVideo.Error = &dto.OpenAIVideoError{
-			Message: resp.ErrMsg,
-			Code:    fmt.Sprintf("%d", resp.ErrCode),
+func (*TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {
+	var result VideoTaskResult
+	if len(task.Data) > 0 {
+		if err := common.Unmarshal(task.Data, &result); err != nil {
+			return nil, fmt.Errorf("invalid PixVerse task data: %w", err)
 		}
 	}
-
-	openAIVideo.SetMetadata("url", resp.Resp.URL)
-	openAIVideo.Seconds = strconv.Itoa(resp.Resp.Size)
-
-	jsonData, _ := common.Marshal(openAIVideo)
-	return jsonData, nil
+	video := dto.NewOpenAIVideo()
+	video.ID, video.TaskID = task.TaskID, task.TaskID
+	video.Model = task.Properties.OriginModelName
+	video.Status = task.Status.ToVideoStatus()
+	video.SetProgressStr(task.Progress)
+	video.CreatedAt, video.CompletedAt = task.SubmitTime, task.FinishTime
+	if task.Status == model.TaskStatusFailure {
+		video.Error = &dto.OpenAIVideoError{
+			Message: cmp.Or(task.FailReason, result.ErrMsg, "PixVerse video generation failed"),
+			Code:    strconv.Itoa(result.Resp.Status),
+		}
+	}
+	if task.Status == model.TaskStatusSuccess {
+		video.VideoUrl = cmp.Or(taskcommon.ExternalResultURL(task), result.Resp.URL)
+		video.Url = video.VideoUrl
+		video.SetMetadata("url", video.VideoUrl)
+		if seconds := cmp.Or(result.Resp.OutputVideoDuration, result.Resp.Duration); seconds != nil && *seconds > 0 {
+			video.Seconds = strconv.Itoa(*seconds)
+		}
+		if w, h := result.Resp.OutputWidth, result.Resp.OutputHeight; w > 0 && h > 0 {
+			video.Size = fmt.Sprintf("%dx%d", w, h)
+		}
+	}
+	return common.Marshal(video)
 }

@@ -55,6 +55,7 @@ import {
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { RequestTimingViewer } from '@/components/request-timing-viewer'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
@@ -76,6 +77,7 @@ import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import {
   formatLogQuota,
   formatNumber,
+  formatRequestBodySize,
   formatTokens,
   formatUseTime,
 } from '@/lib/format'
@@ -753,12 +755,38 @@ export function DetailsDialog(props: DetailsDialogProps) {
               mono
             />
           )}
-          {props.log.upstream_request_id && (
+          {props.isRoot && props.log.upstream_request_id && (
             <DetailRow
               label={t('Upstream Request ID')}
               value={props.log.upstream_request_id}
               mono
             />
+          )}
+
+          {[
+            { label: t('Message ID'), value: props.log.message_id },
+            {
+              label: t('Upstream Message ID'),
+              value: props.isRoot ? props.log.upstream_message_id : undefined,
+            },
+          ].map(({ label, value }) =>
+            value ? (
+              <DetailRow
+                key={label}
+                label={label}
+                mono
+                value={
+                  <span className='inline-flex max-w-full items-center gap-1'>
+                    <span className='min-w-0 break-all'>{value}</span>
+                    <CopyButton
+                      value={value}
+                      className='size-5'
+                      aria-label={label}
+                    />
+                  </span>
+                }
+              />
+            ) : null
           )}
 
           {props.isAdmin && props.log.channel > 0 && (
@@ -812,6 +840,12 @@ export function DetailsDialog(props: DetailsDialogProps) {
             />
           )}
 
+          {showTiming && (
+            <DetailRow
+              label={t('Request body size')}
+              value={formatRequestBodySize(props.log.request_body_size, locale)}
+            />
+          )}
           {showTiming && props.log.use_time > 0 && (
             <DetailRow
               label={t('Response Time')}

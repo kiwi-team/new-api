@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import {
@@ -70,6 +70,7 @@ const consumeLog: UsageLog = {
   prompt_tokens: 0,
   completion_tokens: 0,
   use_time: 3,
+  request_body_size: 512,
   is_stream: true,
   channel: 1567,
   channel_name: 'channel',
@@ -78,7 +79,9 @@ const consumeLog: UsageLog = {
   ip: '',
   other: '',
   request_id: 'req-1',
-  upstream_request_id: '',
+  upstream_request_id: 'req-upstream',
+  message_id: 'chat-client',
+  upstream_message_id: 'msg-upstream',
 }
 let client: QueryClient
 let i18n: ReturnType<typeof createInstance>
@@ -123,6 +126,39 @@ function renderConsumptionDetails(
     </I18nextProvider>
   )
 }
+
+test.each([false, true])(
+  'hides both upstream IDs below root with admin=%s',
+  (isAdmin) => {
+    renderConsumptionDetails(undefined, isAdmin)
+    expect(screen.getByText('chat-client')).toBeVisible()
+    expect(screen.queryByText('msg-upstream')).toBeNull()
+    expect(screen.queryByText('req-upstream')).toBeNull()
+  }
+)
+
+test('shows both message IDs and the upstream request ID for root without a saved response', () => {
+  renderConsumptionDetails(undefined, true, true)
+  expect(screen.getByText('req-upstream')).toBeVisible()
+  expect(screen.getByText('chat-client')).toBeVisible()
+  expect(screen.getByText('msg-upstream')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Message ID' })).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: 'Upstream Message ID' })
+  ).toBeVisible()
+})
+
+test('request size follows the viewer language without a timing snapshot', async () => {
+  i18n.addResourceBundle('fr', 'translation', {
+    'Request body size': 'Taille du corps de la requête',
+  })
+  renderConsumptionDetails(undefined, false)
+  expect(screen.getByText('0.50 KB')).toBeVisible()
+  await act(async () => {
+    await i18n.changeLanguage('fr')
+  })
+  expect(screen.getByText('0,50 KB')).toBeVisible()
+})
 
 test.each(
   [

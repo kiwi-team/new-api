@@ -68,6 +68,7 @@ export function TagBatchEditDialog({
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
     queryKey: ['groups'],
+    enabled: open,
     queryFn: async () => requireServerSuccess(await getGroups()),
   })
 

@@ -21,6 +21,7 @@ const (
 	EndpointTypeOpenAIVideo           EndpointType = "openai-video"
 	EndpointTypeTypeSafe              EndpointType = "typesafe"
 	EndpointTypeWorld                 EndpointType = "world-websocket"
+	EndpointTypeSeedWorld             EndpointType = "seed-world"
 )
 
 // Finish reasons shared by the OpenAI-compatible response formats.

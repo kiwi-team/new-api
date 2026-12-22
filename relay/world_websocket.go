@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -126,6 +125,7 @@ type worldJournal struct {
 	ProviderID            string
 	CredentialFingerprint string
 	Status                string
+	DeliveryUntil         int64 `json:",omitempty"`
 	UserID                int
 	TokenID               int
 	ChannelID             int
@@ -151,14 +151,23 @@ type worldJournal struct {
 }
 
 type worldMediaStats struct {
+	PeakWriteMS        int64  `json:"ws_peak_write_ms"`
+	WriteError         string `json:"ws_write_error,omitempty"`
 	VideoFrames        uint32 `json:"video_frames"`
 	AudioChunks        uint32 `json:"audio_chunks"`
 	MediaBytes         int64  `json:"media_bytes"`
+	SpooledBytes       int64  `json:"spooled_bytes,omitempty"`
 	DroppedVideo       uint64 `json:"gateway_dropped_video"`
 	DroppedAudio       uint64 `json:"gateway_dropped_audio"`
+	VideoRTX           uint64 `json:"video_rtx_received_packets"`
 	VideoRTPDrops      uint64 `json:"video_rtp_dropped_packets"`
 	VideoRTPPadding    uint64 `json:"video_rtp_padding_packets"`
 	VideoAssemblyLagMS int64  `json:"video_assembly_peak_lag_ms"`
+	VideoDamaged       uint64 `json:"video_incomplete_frames"`
+	VideoSkipped       uint64 `json:"video_skipped_until_keyframe"`
+	VideoRecovered     uint64 `json:"video_keyframe_recoveries"`
+	VideoPLI           uint64 `json:"video_pli_requests"`
+	RecoveryPeakMS     int64  `json:"video_recovery_peak_ms"`
 	VideoErrors        uint64 `json:"video_decode_errors"`
 	VideoPeakLagMS     int64  `json:"video_peak_lag_ms"`
 	VideoTailFrames    uint32 `json:"video_tail_frames"`
@@ -232,7 +241,7 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	limit := 120
 	switch info.ChannelType {
 	case constant.ChannelTypeReactor:
-		limit = min(120, max(1, common.GetEnvOrDefault("REACTOR_WORLD_MAX_SECONDS", 60)))
+		limit = min(120, max(1, common.GetEnvOrDefault("REACTOR_WORLD_MAX_SECONDS", 120)))
 		if info.ChannelSetting.Proxy != "" {
 			return worldAPIError(c, 400, i18n.MsgWorldDirectWebrtc)
 		}
@@ -272,7 +281,12 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 	world.MaxDurationSeconds = &seconds
 	info.WorldMaxSeconds = seconds
 	id := "world_" + info.RequestId
-	// Cross-instance admission. Lease lifetime exceeds the bounded startup, generation and drain.
+	// Release on return, with enough headroom for startup, generation and
+	// the bounded download even if a different instance takes new requests.
+	leaseLifetime := 5 * time.Minute
+	if info.ChannelType == constant.ChannelTypeReactor {
+		leaseLifetime += worldDownloadTimeout
+	}
 	for _, bucket := range []struct {
 		key       string
 		id, limit int
@@ -280,7 +294,7 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		acquired := false
 		for i := range min(max(1, bucket.limit), 256) {
 			key := fmt.Sprintf("world:%s:%d:%d", bucket.key, bucket.id, i)
-			ok, err := model.AcquireResourceLease(ctx, key, id, time.Now().Add(5*time.Minute).Unix())
+			ok, err := model.AcquireResourceLease(ctx, key, id, time.Now().Add(leaseLifetime).Unix())
 			if err != nil {
 				return worldAPIError(c, 503, i18n.MsgWorldConcurrencyCheck)
 			}
@@ -338,6 +352,11 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		return RefundFailedRequestBilling(c, info, worldAPIError(c, 400, i18n.MsgWorldPrice))
 	}
 	j.Status = "starting"
+	firstFrameTimeout := 30 * time.Second
+	if s.reactor != nil && world.ReferenceImage != nil {
+		j.Status = "uploading"
+		firstFrameTimeout = 70 * time.Second
+	}
 	j.ReservedQuota = info.FinalPreConsumedQuota
 	j.Funding = info.BillingSource
 	j.SubscriptionID = info.SubscriptionId
@@ -413,14 +432,16 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 			}
 		}
 	}()
-	timer := time.NewTimer(30 * time.Second)
+	timer := time.NewTimer(firstFrameTimeout)
 	defer timer.Stop()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	done := ctx.Done()
 	var started time.Time
 	var stopTime time.Time
-	var sent [3]uint32
+	writer := newWorldWriter(client, s.reactor, id, transport)
+	defer writer.abort()
+	writerDone := writer.done
 	var lastVideoUS uint64
 	limitUS := uint64(seconds) * 1_000_000
 	var terminal *worldProviderEvent
@@ -445,6 +466,19 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 		_ = s.control(dto.WorldCommand{Type: "world.stop"})
 		timer.Reset(8 * time.Second)
 	}
+	downstreamFailed := func(writeErr error) {
+		if errors.Is(writeErr, errWorldSpool) {
+			stop("media_cache_failed")
+			return
+		}
+		gone = true
+		stop("client_disconnected")
+	}
+	sendEvent := func(event gin.H) {
+		if err := writer.event(event); err != nil {
+			downstreamFailed(err)
+		}
+	}
 	if gone {
 		stop("client_disconnected")
 	}
@@ -456,6 +490,9 @@ func RunWorld(c *gin.Context, client *websocket.Conn, create dto.WorldCommand, i
 session:
 	for {
 		select {
+		case <-writerDone:
+			writerDone = nil
+			downstreamFailed(writer.err)
 		case <-done:
 			done = nil
 			if c.Request.Context().Err() != nil {
@@ -478,19 +515,15 @@ session:
 				continue
 			}
 			elapsed := min(float64(seconds), time.Since(started).Seconds())
-			if WriteWorldEvent(client, gin.H{"type": "world.status", "world_id": id, "status": liveStatus, "elapsed_seconds": elapsed, "remaining_seconds": float64(seconds) - elapsed}) != nil {
-				gone = true
-				stop("client_disconnected")
-			}
+			sendEvent(gin.H{"type": "world.status", "world_id": id, "status": liveStatus, "elapsed_seconds": elapsed, "remaining_seconds": float64(seconds) - elapsed})
 		case cmd := <-input:
 			if cmd.WorldID != id || cmd.Type != "world.stop" && (started.IsZero() || stopping || !validWorldControl(cmd, halo)) {
 				code := "invalid_request"
 				if halo && cmd.WorldID == id && started.IsZero() && !stopping && cmd.Type == "world.instruct" && cmd.Text != nil {
 					code = "not_ready"
 				}
-				if !gone && WriteWorldEvent(client, gin.H{"type": "error", "event_id": cmd.EventID, "error": gin.H{"code": code, "message": i18n.T(c, i18n.MsgWorldControl)}}) != nil {
-					gone = true
-					stop("client_disconnected")
+				if !gone {
+					sendEvent(gin.H{"type": "error", "event_id": cmd.EventID, "error": gin.H{"code": code, "message": i18n.T(c, i18n.MsgWorldControl)}})
 				}
 				continue
 			}
@@ -508,6 +541,17 @@ session:
 			}
 			e := result.event
 			switch e.Type {
+			case "creating":
+				if stopping {
+					continue
+				}
+				j.Status = "starting"
+				if j.save() != nil {
+					stop("journal_unavailable")
+				} else {
+					timer.Reset(30 * time.Second)
+					close(s.reactor.allowCreate)
+				}
 			case "bound":
 				s.id = e.ID
 				j.ProviderID = e.ID
@@ -527,20 +571,15 @@ session:
 			case "paused", "live":
 				liveStatus = e.Type
 				if !started.IsZero() && !gone && !stopping {
-					if WriteWorldEvent(client, gin.H{"type": "world.status", "world_id": id, "status": liveStatus}) != nil {
-						gone = true
-						stop("client_disconnected")
-					}
+					sendEvent(gin.H{"type": "world.status", "world_id": id, "status": liveStatus})
 				}
 			case "chunk_complete":
-				if !gone && !stopping && WriteWorldEvent(client, gin.H{"type": "world.chunk_complete", "world_id": id, "chunk": e.Chunk}) != nil {
-					gone = true
-					stop("client_disconnected")
+				if !gone && !stopping {
+					sendEvent(gin.H{"type": "world.chunk_complete", "world_id": id, "chunk": e.Chunk})
 				}
 			case "control_error":
-				if !gone && WriteWorldEvent(client, gin.H{"type": "error", "world_id": id, "event_id": e.EventID, "error": gin.H{"code": e.ErrorCode, "message": i18n.T(c, i18n.MsgWorldControl) + " (" + e.ErrorCode + ")"}}) != nil {
-					gone = true
-					stop("client_disconnected")
+				if !gone {
+					sendEvent(gin.H{"type": "error", "world_id": id, "event_id": e.EventID, "error": gin.H{"code": e.ErrorCode, "message": i18n.T(c, i18n.MsgWorldControl) + " (" + e.ErrorCode + ")"}})
 				}
 			case "uncertain":
 				terminal = &e
@@ -560,68 +599,54 @@ session:
 				}
 				break session
 			case "audio", "video":
-				// At the duration limit send stop immediately, but keep delayed
-				// media within the requested RTP window until the terminal event.
-				if gone || (stopping && (s.google || reason != "max_duration")) {
-					continue
+				media := byte(1)
+				if e.Type == "audio" {
+					media = 2
 				}
-				if s.reactor != nil && e.mediaTimeUS >= limitUS {
+				if gone || stopping && (s.google || reason != "max_duration") || s.reactor != nil && e.mediaTimeUS >= limitUS {
+					if s.reactor != nil {
+						s.reactor.releaseMedia(media, len(e.Data))
+					}
 					continue
 				}
 				if started.IsZero() {
 					if e.Type != "video" {
+						if s.reactor != nil {
+							s.reactor.releaseMedia(media, len(e.Data))
+						}
 						continue
 					}
 					started = time.Now()
 					j.Media.FirstFrameMS = started.Sub(info.StartTime).Milliseconds()
+					if j.Reactor != nil && j.Reactor.ReadyObservedAt != nil {
+						logger.LogInfo(c, common.LogText("Reactor first video frame elapsed_ms=%d after_ready_ms=%d", j.Media.FirstFrameMS, started.Sub(*j.Reactor.ReadyObservedAt).Milliseconds()))
+					}
 					timer.Reset(time.Duration(seconds) * time.Second)
 					info.SetFirstResponseTime()
-					err = WriteWorldEvent(client, gin.H{"type": "world.started", "world_id": id, "video": gin.H{"codec": "jpeg", "width": width, "height": height, "fps": 24}, "audio": gin.H{"codec": "pcm_s16le", "sample_rate": 48000, "channels": channels}})
+					err = writer.event(gin.H{"type": "world.started", "world_id": id, "video": gin.H{"codec": "jpeg", "width": width, "height": height, "fps": 24}, "audio": gin.H{"codec": "pcm_s16le", "sample_rate": 48000, "channels": channels}})
 					if err != nil {
 						gone = true
 						stop("client_disconnected")
 						continue
 					}
 				}
-				media := byte(1)
-				codec := "jpeg"
-				if e.Type == "audio" {
-					media = 2
-					codec = "pcm_s16le"
-				}
 				seq, ts := e.mediaSequence, e.mediaTimeUS
 				if s.google {
-					seq, ts = sent[media], uint64(time.Since(started).Microseconds())
+					seq, ts = writer.sent[media], uint64(time.Since(started).Microseconds())
 				}
-				if transport == "binary" {
-					b := make([]byte, 16+len(e.Data))
-					b[0] = 1
-					b[1] = media
-					b[2] = media
-					binary.BigEndian.PutUint32(b[4:8], seq)
-					binary.BigEndian.PutUint64(b[8:16], ts)
-					copy(b[16:], e.Data)
-					err = writeWorldFrame(client, websocket.BinaryMessage, b)
-				} else {
-					err = WriteWorldEvent(client, gin.H{"type": "world." + e.Type + ".delta", "world_id": id, "sequence": seq, "timestamp_us": ts, "format": codec, "data": e.Data})
-				}
+				err = writer.send(worldWrite{kind: media, data: e.Data, seq: seq, ts: ts, started: started, tail: stopping})
 				if err != nil {
-					gone = true
-					stop("client_disconnected")
-				} else {
-					sent[media]++
-					if media == 1 && s.reactor != nil {
-						lastVideoUS = ts
-						lag := time.Since(started).Milliseconds() - int64(ts/1000)
-						j.Media.VideoPeakLagMS = max(j.Media.VideoPeakLagMS, lag)
-						if stopping {
-							j.Media.VideoTailFrames++
-						}
-					}
-					j.Media.MediaBytes += int64(len(e.Data))
+					downstreamFailed(err)
+				} else if media == 1 {
+					lastVideoUS = ts
 				}
 			}
 		}
+	}
+	cancel()
+	if s.reactor != nil && terminal == nil && reason == "max_duration" {
+		// Hitting the time limit is a stop trigger, not proof of completion.
+		terminal = &worldProviderEvent{Type: "ended", Failed: true, ErrorCode: "upstream_terminal_missing"}
 	}
 	// Preserve the reservation on an uncertain close. Never replay a world or
 	// invent an authoritative meter from delivered media or client wall time.
@@ -638,14 +663,19 @@ session:
 			logger.LogWarn(c, common.LogText("Reactor world %s failed (%s): %s", id, reason, code))
 		}
 	}
-	j.Media.VideoFrames, j.Media.AudioChunks = sent[1], sent[2]
 	if r := s.reactor; r != nil {
 		j.Media.DroppedVideo = r.video.dropped.Load()
 		j.Media.DroppedAudio = r.audio.dropped.Load()
 		j.Media.VideoRTPDrops = r.videoRTPDrops.Load()
+		j.Media.VideoRTX = r.videoRTX.Load()
 		j.Media.VideoRTPPadding = r.videoRTPPadding.Load()
 		j.Media.VideoAssemblyLagMS = r.videoAssemblyLagMS.Load()
 		j.Media.VideoErrors = r.videoErrors.Load()
+		j.Media.VideoDamaged = r.videoDamaged.Load()
+		j.Media.VideoSkipped = r.videoSkipped.Load()
+		j.Media.VideoRecovered = r.videoRecovered.Load()
+		j.Media.VideoPLI = r.videoPLI.Load()
+		j.Media.RecoveryPeakMS = r.recoveryPeakMS.Load()
 	} else {
 		j.Media.DroppedVideo = googleDroppedVideo.Load()
 	}
@@ -656,24 +686,51 @@ session:
 	if !stopTime.IsZero() {
 		j.Media.StopLatencyMS = time.Since(stopTime).Milliseconds()
 	}
-	j.Status = "pending"
+	if s.reactor != nil {
+		s.close()
+	}
+	finishDelivery := func() {
+		if writeErr := writer.finish(&j.Media, gone); writeErr != nil {
+			if errors.Is(writeErr, errWorldSpool) {
+				reason = "media_cache_failed"
+				j.Media.EndReason = reason
+				terminal = &worldProviderEvent{Type: "ended", Failed: true, ErrorCode: reason}
+			} else {
+				gone = true
+			}
+			logger.LogWarn(c, common.LogText("World %s downstream failed code=%s peak_write_ms=%d", id, j.Media.WriteError, j.Media.PeakWriteMS))
+		}
+		j.Status = "pending"
+		j.DeliveryUntil = 0
+	}
+	// A pending download must not delay the independent GPU closure check.
+	// With an empty FIFO only the bounded in-flight write can still be active.
+	if j.Reactor != nil && !j.CreationRejected && !gone && len(writer.queue) > 0 {
+		j.Status = "delivering"
+		j.DeliveryUntil = time.Now().Add(worldDownloadTimeout + time.Minute).Unix()
+	} else {
+		finishDelivery()
+	}
 	if err = j.save(); err != nil {
 		return worldAPIError(c, 503, i18n.MsgWorldJournal)
 	}
 	if j.Reactor != nil && !j.CreationRejected {
-		// Stop the owned transport; the independently queried CLOSED record is
-		// authoritative even if the client went away before end_world replied.
-		s.close()
 		<-s.reactor.done
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+		checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 		checkErr := j.confirmReactorClosure(checkCtx, &s.reactor.coordinator, info.ApiKey)
-		cancel()
+		cancelCheck()
 		if checkErr != nil {
 			logger.LogWarn(c, fmt.Sprintf("Reactor billing pending for %s: %v", id, checkErr))
 		}
+		if j.Status == "delivering" {
+			finishDelivery()
+			if err = j.save(); err != nil {
+				return worldAPIError(c, 503, i18n.MsgWorldJournal)
+			}
+		}
 		if checkErr != nil || !j.confirmed() {
 			if !gone {
-				event := gin.H{"type": "world.failed", "world_id": id, "reason": reason, "settlement": "pending"}
+				event := gin.H{"type": "world.failed", "world_id": id, "reason": reason, "settlement": "pending", "media": j.Media}
 				if terminal != nil {
 					if !terminal.Failed {
 						event["type"] = "world.completed"
@@ -693,7 +750,7 @@ session:
 	if !j.confirmed() {
 		logger.LogWarn(c, "world pending reconciliation: "+id)
 		if !gone {
-			_ = WriteWorldEvent(client, gin.H{"type": "world.failed", "world_id": id, "reason": reason, "settlement": "pending"})
+			_ = WriteWorldEvent(client, gin.H{"type": "world.failed", "world_id": id, "reason": reason, "settlement": "pending", "media": j.Media})
 		}
 		return worldAPIError(c, http.StatusBadGateway, i18n.MsgWorldUsagePending)
 	}
@@ -718,6 +775,9 @@ session:
 			if terminal.ErrorDetail != "" {
 				event["error_detail"] = terminal.ErrorDetail
 			}
+		}
+		if j.Reactor != nil {
+			event["media"] = j.Media
 		}
 		_ = WriteWorldEvent(client, event)
 	}
@@ -756,7 +816,7 @@ func (j *worldJournal) settle(c *gin.Context, info *relaycommon.RelayInfo) (floa
 	info.LiveUsageSource = "provider_final"
 	info.WorldProviderUsage = j.ProviderUsage
 	info.WorldID = j.WorldID
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" && common.LogConsumeEnabled {
+	if common.SaveRequestResponse.Enabled() && common.LogConsumeEnabled {
 		req, _ := common.Marshal(map[string]any{"type": "world.create", "max_duration_seconds": j.MaxSeconds})
 		resp, _ := common.Marshal(j.Media)
 		info.WsRequestMessages = []string{string(req)}

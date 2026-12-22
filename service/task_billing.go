@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"strings"
 	"time"
 
@@ -29,7 +28,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	tokenName := c.GetString("token_name")
 	requestBody := TaskRequestLogBody(c)
 	responseBody := ""
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		responseBody = c.GetString(string(constant.ContextKeyTaskResponseStr))
 	}
 	logContent := []*common.Message{common.NewMessage("Action {{action}}", map[string]any{"action": info.Action})}
@@ -154,7 +153,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 // 直接落 TEXT 列既巨大又不可读，改用校验层归一化后的 TaskSubmitReq，
 // 它就是网关实际据以请求上游的内容。
 func TaskRequestLogBody(c *gin.Context) string {
-	if os.Getenv("SAVE_REQUEST_RESPONSE") != "true" || c == nil || c.Request == nil {
+	if !common.SaveRequestResponse.Enabled() || c == nil || c.Request == nil {
 		return ""
 	}
 

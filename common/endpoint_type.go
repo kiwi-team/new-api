@@ -8,6 +8,9 @@ import (
 
 // GetEndpointTypesByChannelType returns the endpoint protocols supported by a channel.
 func GetEndpointTypesByChannelType(channelType int, modelName string) []constant.EndpointType {
+	if modelName == constant.SeedWorldModel && constant.IsSeedWorldChannel(channelType) {
+		return []constant.EndpointType{constant.EndpointTypeSeedWorld}
+	}
 	if channelType == constant.ChannelTypeReactor || channelType == constant.ChannelTypeGemini && (modelName == "genie-4" || modelName == "genie-4-google") {
 		return []constant.EndpointType{constant.EndpointTypeWorld}
 	}
@@ -59,7 +62,7 @@ func GetEndpointTypesByChannelType(channelType int, modelName string) []constant
 		}
 	case constant.ChannelTypeVLLM, constant.ChannelTypeSGLang:
 		endpointTypes = GetAdvancedCustomPreset(channelType).SupportedEndpointTypesForModel(modelName)
-	case constant.ChannelTypeSora:
+	case constant.ChannelTypeSora, constant.ChannelTypePixverse:
 		endpointTypes = []constant.EndpointType{constant.EndpointTypeOpenAIVideo}
 	case constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI:
 		endpointTypes = []constant.EndpointType{

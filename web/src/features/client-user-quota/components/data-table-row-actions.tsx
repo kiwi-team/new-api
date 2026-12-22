@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { Row } from '@tanstack/react-table'
-import { Edit, Trash2 } from 'lucide-react'
+import { Edit, Trash2, Undo2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -26,6 +26,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { ClientUserQuota } from '../types'
 import { useClientUserQuota } from './client-user-quota-provider'
@@ -40,13 +42,33 @@ export function ClientUserQuotaRowActions({
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useClientUserQuota()
 
-  const openDialog = (dialog: 'mutate' | 'delete') => {
+  const root = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
+  const openDialog = (dialog: 'mutate' | 'delete' | 'refund') => {
     setCurrentRow(row.original)
     setOpen(dialog)
   }
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
+      {root && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='ghost'
+                size='icon'
+                aria-label={t('UID consumption refund')}
+                onClick={() => openDialog('refund')}
+              />
+            }
+          >
+            <Undo2 className='size-4' />
+          </TooltipTrigger>
+          <TooltipContent>{t('UID consumption refund')}</TooltipContent>
+        </Tooltip>
+      )}
       <Tooltip>
         <TooltipTrigger
           render={

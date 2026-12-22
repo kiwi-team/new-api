@@ -203,8 +203,8 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
-	query := model.DB.Model(&model.Channel{})
+func buildChannelListQuery(c *gin.Context, group string, statusFilter int, typeFilter int) *gorm.DB {
+	query := channelOwnerScope(c)(model.DB.Model(&model.Channel{}))
 	query = model.ApplyChannelGroupFilter(query, group)
 	query = applyChannelStatusFilter(query, statusFilter)
 	if typeFilter >= 0 {
@@ -252,7 +252,13 @@ func GetAllChannels(c *gin.Context) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
+	if c.GetInt("role") == common.RoleChannelProvider || c.Query("owner_user_id") != "" {
+		enableTagMode = false
+	}
 	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))
+	if c.GetInt("role") == common.RoleChannelProvider {
+		groupFilter = ""
+	}
 	statusParam := c.Query("status")
 	// statusFilter: -1 all, 1 enabled, 0 disabled (include auto & manual)
 	statusFilter := parseStatusFilter(statusParam)
@@ -269,13 +275,13 @@ func GetAllChannels(c *gin.Context) {
 
 	if enableTagMode {
 		//tags, err := model.GetPaginatedTags(pageInfo.GetStartIdx(), pageInfo.GetPageSize())
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(c, groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
 			return
 		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		total, err = model.CountChannelTags(buildChannelListQuery(c, groupFilter, statusFilter, typeFilter))
 		if err != nil {
 			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count tags. Please try again later")
@@ -286,7 +292,7 @@ func GetAllChannels(c *gin.Context) {
 				continue
 			}
 			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
+			err := sortOptions.Apply(buildChannelListQuery(c, groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
 				Omit("key").
 				Find(&tagChannels).Error
 			if err != nil {
@@ -297,13 +303,13 @@ func GetAllChannels(c *gin.Context) {
 			channelData = append(channelData, tagChannels...)
 		}
 	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
+		if err := buildChannelListQuery(c, groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
 			common.SysError(common.LogText("failed to count channels: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count channels. Please try again later")
 			return
 		}
 
-		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
+		err := sortOptions.Apply(buildChannelListQuery(c, groupFilter, statusFilter, typeFilter)).
 			Limit(pageInfo.GetPageSize()).
 			Offset(pageInfo.GetStartIdx()).
 			Omit("key").
@@ -316,10 +322,10 @@ func GetAllChannels(c *gin.Context) {
 	}
 
 	for _, datum := range channelData {
-		clearChannelInfo(datum)
+		channelForConsole(c, datum)
 	}
 
-	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
+	countQuery := buildChannelListQuery(c, groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
 		Count int64
@@ -384,14 +390,16 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	channel, err := model.GetChannelById(id, true)
-	if err != nil {
-		common.ApiError(c, err)
+	channel, ok := managedChannel(c, id, true)
+	if !ok {
 		return
 	}
-
 	ids, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
+		if c.GetInt("role") == common.RoleChannelProvider {
+			common.ApiErrorT(c, "Failed to fetch models")
+			return
+		}
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
@@ -422,12 +430,18 @@ func FixChannelsAbilities(c *gin.Context) {
 func SearchChannels(c *gin.Context) {
 	keyword := c.Query("keyword")
 	group := c.Query("group")
+	if c.GetInt("role") == common.RoleChannelProvider {
+		group = ""
+	}
 	modelKeyword := c.Query("model")
 	statusParam := c.Query("status")
 	statusFilter := parseStatusFilter(statusParam)
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
+	if c.GetInt("role") == common.RoleChannelProvider || c.Query("owner_user_id") != "" {
+		enableTagMode = false
+	}
 	channelData := make([]*model.Channel, 0)
 	if enableTagMode {
 		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
@@ -438,7 +452,7 @@ func SearchChannels(c *gin.Context) {
 		for _, tag := range tags {
 			if tag != nil && *tag != "" {
 				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
+				err := sortOptions.Apply(buildChannelListQuery(c, group, -1, -1).Where("tag = ?", *tag)).
 					Omit("key").
 					Find(&tagChannels).Error
 				if err != nil {
@@ -449,7 +463,7 @@ func SearchChannels(c *gin.Context) {
 			}
 		}
 	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
+		channels, err := model.SearchChannelsInScope(channelOwnerScope(c)(model.DB.Model(&model.Channel{})), keyword, group, modelKeyword, idSort, sortOptions)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -515,7 +529,7 @@ func SearchChannels(c *gin.Context) {
 	pagedData := channelData[startIdx:endIdx]
 
 	for _, datum := range pagedData {
-		clearChannelInfo(datum)
+		channelForConsole(c, datum)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -536,14 +550,11 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.GetChannelById(id, false)
-	if err != nil {
-		common.ApiError(c, err)
+	channel, ok := managedChannel(c, id, false)
+	if !ok {
 		return
 	}
-	if channel != nil {
-		clearChannelInfo(channel)
-	}
+	channelForConsole(c, channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -615,6 +626,12 @@ func normalizePluginConfig(channel *model.Channel, plugin *jsplugin.LoadedPlugin
 func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
 		return fmt.Errorf("channel cannot be empty")
+	}
+
+	// Zero denotes an omitted type on partial edits. Custom positive IDs are
+	// valid even before the local channel name catalog includes them.
+	if channel.Type < 0 || (isAdd && channel.Type == 0) {
+		return common.NewMessage("Invalid parameters")
 	}
 
 	// 校验 channel settings
@@ -711,6 +728,11 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	}
 	if channel.Type == constant.ChannelTypeSGLang && strings.TrimSpace(channel.GetBaseURL()) == "" {
 		return fmt.Errorf("SGLang channel base URL cannot be empty")
+	}
+	if isAdd && channel.Type == constant.ChannelTypeHappyOyster {
+		if _, err := resolveHappyOysterWorkspace(channel.Other, channel.GetBaseURL()); err != nil {
+			return err
+		}
 	}
 
 	// 如果是添加操作，检查 channel 和 key 是否为空
@@ -857,11 +879,34 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
-	// Binding a plugin needs the same permission on a New API channel as the
-	// type-61 channel dedicated to it.
-	if addChannelRequest.Channel != nil &&
-		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+	if ch := addChannelRequest.Channel; ch != nil {
+		ch.OwnerUserID = 0
+		if c.GetInt("role") == common.RoleChannelProvider {
+			clean := supplierChannelFields(ch)
+			clean.Id = 0
+			clean.OwnerUserID = c.GetInt("id")
+			if clean.OwnerUserID <= 0 || strings.TrimSpace(clean.Name) == "" {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+			if err := supplierChannelSettings(&clean, ch, nil); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			if strings.TrimSpace(clean.Key) == "" {
+				clean.Key = ""
+			}
+			weight, priority, ratio, autoBan := uint(100), int64(0), 1.0, 1
+			clean.Group, clean.Status = "default", common.ChannelStatusEnabled
+			clean.Weight, clean.Priority, clean.Ratio, clean.AutoBan = &weight, &priority, &ratio, &autoBan
+			addChannelRequest.Channel = &clean
+			addChannelRequest.BatchAddSetKeyPrefix2Name = false
+		}
+	}
+
+	// Apply the same binding policy to a dedicated plugin and a New API extension.
+	if addChannelRequest.Channel != nil && !canBindChannelPlugin(c) &&
+		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -875,6 +920,9 @@ func AddChannel(c *gin.Context) {
 	// 使用统一的校验函数
 	if err := validateChannel(addChannelRequest.Channel, true); err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if c.GetInt("role") == common.RoleChannelProvider && !validateSupplierChannel(c, addChannelRequest.Channel) {
 		return
 	}
 	if err := checkPluginChannelKeys(c, addChannelRequest.Channel, addChannelRequest.Channel.Key, ""); err != nil {
@@ -975,6 +1023,9 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if c.GetInt("role") == common.RoleChannelProvider {
+		model.InitChannelCache()
+	}
 	createAudit := map[string]any{
 		"name":  addChannelRequest.Channel.Name,
 		"type":  addChannelRequest.Channel.Type,
@@ -1006,35 +1057,21 @@ func AddChannel(c *gin.Context) {
 
 func DeleteChannel(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
-	channelName := ""
-	channelProxy := ""
-	channelLookupFailed := false
-	existing, err := model.GetChannelById(id, true)
-	if err == nil && existing != nil {
-		channelName = existing.Name
-		channelProxy = existing.GetSetting().Proxy
-	} else {
-		channelLookupFailed = true
+	existing, ok := managedChannel(c, id, true)
+	if !ok {
+		return
 	}
-	channel := model.Channel{Id: id}
-	err = channel.Delete()
-	if err != nil {
+	if err := existing.Delete(); err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	service.InvalidateChannelHTTPClient(id)
-	if !channelLookupFailed {
-		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
-	}
+	service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
 	model.InitChannelCache()
-	if channelLookupFailed {
-		service.ResetProxyClientCache()
-	} else {
-		service.InvalidateProxyClient(channelProxy)
-	}
+	service.InvalidateProxyClient(existing.GetSetting().Proxy)
 	recordManageAudit(c, "channel.delete", map[string]any{
 		"id":   id,
-		"name": channelName,
+		"name": existing.Name,
 	})
 	closeActiveChannelWebSockets([]int{id})
 	c.JSON(http.StatusOK, gin.H{
@@ -1268,9 +1305,21 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
+	originChannel, ok := managedChannel(c, channel.Id, true)
+	if !ok {
+		return
+	}
+	if c.GetInt("role") == common.RoleChannelProvider {
+		if !supplierChannelEdit(c, &channel, originChannel) {
+			return
+		}
+		for _, k := range []string{"header_override", "param_override", "ratio"} {
+			delete(requestData, k)
+		}
+	}
 
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!canBindChannelPlugin(c) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1285,12 +1334,18 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	originChannel, err := model.GetChannelById(channel.Id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	if c.GetInt("role") == common.RoleChannelProvider {
+		if !validateSupplierChannel(c, &channel.Channel) {
+			return
+		}
+		// Never forward a previously stored key to a changed destination.
+		if (strings.TrimSpace(channel.Key) == "" || (channel.KeyMode != nil && *channel.KeyMode == "append")) &&
+			supplierDestinationChanged(&channel.Channel, originChannel) {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
 	}
+	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
@@ -1304,7 +1359,7 @@ func UpdateChannel(c *gin.Context) {
 	// administrators without it can still edit the rest of a gateway channel.
 	if settingProvided &&
 		!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!canBindChannelPlugin(c) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1316,7 +1371,7 @@ func UpdateChannel(c *gin.Context) {
 	channel.ChannelInfo = originChannel.ChannelInfo
 
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!channelSensitiveWriteAllowed(c) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1419,6 +1474,21 @@ func UpdateChannel(c *gin.Context) {
 	if keptType == 0 {
 		keptType = originChannel.Type
 	}
+	if keptType == constant.ChannelTypeHappyOyster {
+		// Match the fields retained by a partial channel update.
+		effective := channel.Channel
+		effective.Type = keptType
+		if effective.BaseURL == nil {
+			effective.BaseURL = originChannel.BaseURL
+		}
+		if effective.Other == "" {
+			effective.Other = originChannel.Other
+		}
+		if _, err := resolveHappyOysterWorkspace(effective.Other, effective.GetBaseURL()); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	if !settingProvided {
 		keptPluginKey = originChannel.GetSetting().TaskPluginKey
 	}
@@ -1426,8 +1496,7 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// validateChannel checks the plugin config of a request that names type
-	// 61; settings sent without the type are checked against the kept plugin.
+	// When the type is omitted, validate the config against the stored plugin.
 	if channel.Type == 0 && keptType == constant.ChannelTypeTaskPlugin && channel.OtherSettings != "" {
 		if plugin, ok := jsplugin.DefaultRegistry.Get(strings.TrimSpace(keptPluginKey)); ok {
 			if err := normalizePluginConfig(&channel.Channel, plugin); err != nil {
@@ -1512,7 +1581,7 @@ func UpdateChannel(c *gin.Context) {
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
 	channel.Key = ""
-	clearChannelInfo(&channel.Channel)
+	channelForConsole(c, &channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1532,7 +1601,14 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	reason := "manual operation"
+	if c.GetInt("role") == common.RoleChannelProvider {
+		if _, ok := managedChannel(c, id, false); !ok {
+			return
+		}
+		reason = model.ChannelStatusReasonSupplier
+	}
+	changed := model.UpdateChannelStatus(id, "", req.Status, reason)
 	if changed {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
@@ -1745,8 +1821,19 @@ func FetchModels(c *gin.Context) {
 		return
 	}
 
+	supplier := c.GetInt("role") == common.RoleChannelProvider
+	if supplier {
+		req.Proxy, req.HeaderOverride = nil, nil
+	}
 	var channel *model.Channel
-	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
+	if supplier && req.ChannelID > 0 {
+		stored, ok := managedChannel(c, req.ChannelID, true)
+		if !ok {
+			return
+		}
+		// Never send a stored key to an unsaved URL or route.
+		channel = stored
+	} else if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
 		var err error
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
 		if err != nil {
@@ -1779,8 +1866,24 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 
+	if supplier && req.ChannelID <= 0 {
+		channel.OwnerUserID = c.GetInt("id")
+		if strings.TrimSpace(channel.Key) == "" {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		if err := service.ValidateSupplierUpstream(c.Request.Context(), channel); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+
 	models, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
+		if c.GetInt("role") == common.RoleChannelProvider {
+			common.ApiErrorT(c, "Failed to fetch models")
+			return
+		}
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
@@ -1951,7 +2054,8 @@ func CopyChannel(c *gin.Context) {
 
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
-	clone.Id = 0     // let DB auto-generate
+	clone.OwnerUserID = 0
+	clone.Id = 0 // let DB auto-generate
 	clone.CreatedTime = common.GetTimestamp()
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
@@ -2030,9 +2134,8 @@ func ManageMultiKeys(c *gin.Context) {
 	lock.Lock()
 	defer lock.Unlock()
 
-	channel, err := model.GetChannelById(request.ChannelId, true)
-	if err != nil {
-		common.ApiErrorT(c, "Channel does not exist")
+	channel, ok := managedChannel(c, request.ChannelId, true)
+	if !ok {
 		return
 	}
 
@@ -2041,7 +2144,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!channelSensitiveWriteAllowed(c) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -2113,6 +2216,10 @@ func ManageMultiKeys(c *gin.Context) {
 				keyPreview = key[:10] + "..."
 			}
 
+			if c.GetInt("role") == common.RoleChannelProvider {
+				keyPreview = "******"
+				reason = ""
+			}
 			allKeyStatusList = append(allKeyStatusList, KeyStatus{
 				Index:        i,
 				Status:       status,

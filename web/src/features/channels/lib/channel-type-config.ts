@@ -68,7 +68,8 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
       baseUrl: 'HappyOyster workspace API host, without the OpenAPI path',
       key: 'HappyOyster workspace API key',
       models: 'happyoyster-1.0-adventure, happyoyster-1.0-directing',
-      other: 'Billing price scope: international or global',
+      other:
+        'Set the HappyOyster pricing region to cn-beijing, international or global',
     },
   },
   [CHANNEL_TYPE_TYPESAFE]: {
@@ -222,6 +223,34 @@ export function getChannelTypeConfig(type: number): ChannelTypeConfig {
       name: CHANNEL_TYPES[type as keyof typeof CHANNEL_TYPES] || 'Unknown',
       icon: 'openai',
     }
+  )
+}
+
+export function happyOysterRegion(baseUrl?: string): string | undefined {
+  if (!baseUrl) return undefined
+  try {
+    const url = new URL(baseUrl)
+    if (
+      !['https:', 'http:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      /[?#]/.test(baseUrl)
+    ) {
+      return undefined
+    }
+    const host = url.hostname.replace(/\.$/, '')
+    if (!host.endsWith('.maas.aliyuncs.com')) return 'custom'
+    if (url.protocol !== 'https:' || url.pathname !== '/') return undefined
+    return /^[a-z0-9-]+\.([a-z0-9-]+)\.maas\.aliyuncs\.com$/.exec(host)?.[1]
+  } catch {
+    return undefined
+  }
+}
+
+export function isHappyOysterBeijing(region?: string, scope?: string): boolean {
+  return (
+    region === 'cn-beijing' ||
+    (region === 'custom' && scope?.trim().toLowerCase() === 'cn-beijing')
   )
 }
 

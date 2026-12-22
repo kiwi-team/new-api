@@ -2,39 +2,24 @@ package model
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/go-redis/redis/v8"
-	"github.com/google/uuid"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
-	quotaDataStream          = "quota_data:v1:events"
-	quotaDataConsumerGroup   = "quota-data-writers-v1"
+	quotaDeliveryTimeout     = 5 * time.Second
 	quotaDataMaxPayloadBytes = 32 * 1024
 	quotaDataBatchBytes      = 1024 * 1024
 )
 
+// Never switch transports on timeout. A retry after an ambiguous reply must
+// hit the same pending/seen index, even if a different node took the batch.
 func enqueueQuotaDataEvent(event QuotaDataEvent) error {
-	var client *redis.Client
-	if common.RedisEnabled && common.GetEnvOrDefaultBool("QUOTA_DATA_REDIS_INGEST_ENABLED", true) {
-		client = common.RDB
-	}
-	return deliverQuotaDataEvent(event, client, quotaDataStream)
-}
-
-func deliverQuotaDataEvent(event QuotaDataEvent, client *redis.Client, stream string) error {
-	if err := event.validate(); err != nil {
-		return err
-	}
 	encoded, err := common.Marshal(event)
 	if err != nil {
 		return err
@@ -42,72 +27,161 @@ func deliverQuotaDataEvent(event QuotaDataEvent, client *redis.Client, stream st
 	if len(encoded) > quotaDataMaxPayloadBytes {
 		return fmt.Errorf("%w: payload too large", errInvalidQuotaDataEvent)
 	}
-	if client != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err = client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{"event": string(encoded)}}).Err()
-		cancel()
-		if err == nil {
-			return nil
-		}
-		common.SysError(common.LogText("Quota data Redis enqueue failed; persisting the same event in the database"))
+	if quotaInitializing.Load() {
+		// No delivery has been attempted yet. Start the finite retry window
+		// only once the worker has selected and verified the destination.
+		return spoolQuotaDataEvent(encoded, time.Time{}, false)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	firstAttempt := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), quotaDeliveryTimeout)
 	defer cancel()
-	err = persistQuotaDataEvent(ctx, event, string(encoded))
+	err = deliverQuotaDataEvent(ctx, event, encoded)
 	if err == nil || errors.Is(err, errInvalidQuotaDataEvent) {
 		return err
 	}
-	if spoolErr := spoolQuotaDataEvent(encoded); spoolErr != nil {
+	if spoolErr := spoolQuotaDataEvent(encoded, firstAttempt, false); spoolErr != nil {
 		return errors.Join(err, fmt.Errorf("quota data spool: %w", spoolErr))
 	}
-	common.SysError(common.LogText("Quota data event saved to local spool; awaiting database recovery: id=%s", event.EventID))
+	common.SysError(common.LogText("Quota data event saved for same-source retry: id=%s, error=%v", event.EventID, err))
 	return nil
 }
 
-// StartQuotaDataWorkers runs every source regardless of DataExportEnabled:
-// disabling production must not strand previously accepted events.
+func deliverQuotaDataEvent(ctx context.Context, event QuotaDataEvent, encoded []byte) error {
+	if quotaQueue != nil {
+		return quotaQueue.append(ctx, event, encoded)
+	}
+	return persistQuotaDataEvent(ctx, event, string(encoded))
+}
+
+// Only v2 SQL-mode rows are eligible. Recheck every predicate at delete time.
+func expireQuotaDataInbox(ctx context.Context) (int, error) {
+	db := DB.WithContext(ctx)
+	const filter = "source = ? AND state = ? AND next_attempt > 0 AND next_attempt <= ?"
+	now := time.Now().Unix()
+	var ids []string
+	if err := db.Model(&QuotaDataEventRecord{}).Where(filter, quotaSQLSource, "applied", now).Order("next_attempt").Limit(quotaDataBatchSize*2).Pluck("event_id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	return len(ids), db.Where(filter, quotaSQLSource, "applied", now).Where("event_id IN ?", ids).Delete(&QuotaDataEventRecord{}).Error
+}
+
+// StartQuotaDataWorkers also drains accepted work while new exports are off.
 func StartQuotaDataWorkers(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		var workers sync.WaitGroup
-		workers.Go(func() {
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			for {
-				workCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				spooled, spoolErr := replayQuotaDataSpool(workCtx)
-				count, err := consumeQuotaDataInbox(workCtx, false)
-				cancel()
-				if spoolErr != nil && ctx.Err() == nil {
-					common.SysError(common.LogText("Quota data spool replay failed; files retained: %v", spoolErr))
-				}
-				if err != nil && ctx.Err() == nil {
-					common.SysError(common.LogText("Quota data inbox processing failed: %v", err))
-				}
-				if (count == quotaDataBatchSize || spooled == quotaDataBatchSize) && err == nil && spoolErr == nil {
-					continue
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
+		for delay := time.Second; quotaInitializing.Load(); delay = min(30*time.Second, delay*2) {
+			work, cancel := context.WithTimeout(ctx, 15*time.Second)
+			err := activateQuotaDataQueue(work)
+			cancel()
+			if ctx.Err() != nil {
+				return
 			}
-		})
-		if common.RedisEnabled && common.RDB != nil {
-			options := common.ParseRedisOption()
-			options.PoolSize = 2
-			client := redis.NewClient(options)
-			workers.Go(func() { defer client.Close(); consumeQuotaDataStream(ctx, client, quotaDataStream, uuid.NewString()) })
+			if err == nil {
+				common.SysLog(common.LogText("Quota data processing ready"))
+				break
+			}
+			common.SysError(common.LogText("Quota data initialization deferred, retaining events on disk and retrying in %v: %v", delay, err))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+		}
+		var workers sync.WaitGroup
+		if q := quotaQueue; q != nil {
+			for i := range quotaPartitions {
+				workers.Go(func() {
+					tick := time.NewTicker(250 * time.Millisecond)
+					defer tick.Stop()
+					for ctx.Err() == nil {
+						work, cancel := context.WithTimeout(ctx, 15*time.Second)
+						err := q.drain(work, i+1, false)
+						cancel()
+						if err != nil && ctx.Err() == nil {
+							common.SysError(common.LogText("Quota partition %d processing failed: %v", i+1, err))
+						}
+						select {
+						case <-ctx.Done():
+							return
+						case <-tick.C:
+						}
+					}
+				})
+			}
+		}
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for ctx.Err() == nil {
+			work, cancel := context.WithTimeout(ctx, 15*time.Second)
+			more, err := pollQuotaData(work, false)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				common.SysError(common.LogText("Quota recovery failed: %v", err))
+			}
+			if more && err == nil {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+			case <-tick.C:
+			}
 		}
 		workers.Wait()
 	}()
 	return done
 }
 
+func pollQuotaData(ctx context.Context, force bool) (bool, error) {
+	spooled, err := replayQuotaDataSpool(ctx)
+	more := spooled > 0
+	if quotaQueue != nil {
+		return more, err
+	}
+	count, inboxErr := consumeQuotaDataInbox(ctx, force)
+	expired, cleanupErr := expireQuotaDataInbox(ctx)
+	return more || count > 0 && force || count == quotaDataBatchSize || expired == 2*quotaDataBatchSize, errors.Join(err, inboxErr, cleanupErr)
+}
+
+// SaveQuotaDataCache takes a finite snapshot per partition. Later arrivals
+// never extend the barrier and a failed commit leaves its original batch intact.
+func SaveQuotaDataCache() error {
+	if quotaInitializing.Load() {
+		return errors.New("quota data queue not ready, events retained on disk")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	retried := false
+	for {
+		more, err := pollQuotaData(ctx, true)
+		if q := quotaQueue; q != nil {
+			blocked := errors.Is(err, errQuotaCapacity)
+			var drainErr error
+			for i := range quotaPartitions {
+				drainErr = errors.Join(drainErr, q.drain(ctx, i+1, true))
+			}
+			if blocked && drainErr == nil && (more || !retried) {
+				// A full partition may just have been released. Try the
+				// blocked file once more without spinning on a window limit.
+				retried = !more
+				more, err = true, nil
+			}
+			err = errors.Join(err, drainErr)
+		}
+		if err != nil || !more {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
 func consumeQuotaDataInbox(ctx context.Context, force bool) (int, error) {
-	query := DB.WithContext(ctx).Where("state = ?", "pending")
+	query := pendingQuotaDataInbox(DB.WithContext(ctx))
 	if !force {
 		query = query.Where("next_attempt <= ?", time.Now().Unix())
 	}
@@ -116,6 +190,7 @@ func consumeQuotaDataInbox(ctx context.Context, force bool) (int, error) {
 		return 0, err
 	}
 	bytes := 0
+	fetched := len(rows)
 	for i, row := range rows {
 		if i > 0 && bytes+len(row.Payload) > quotaDataBatchBytes {
 			rows = rows[:i]
@@ -134,8 +209,8 @@ func consumeQuotaDataInbox(ctx context.Context, force bool) (int, error) {
 			err = fmt.Errorf("%w: inbox identity mismatch", errInvalidQuotaDataEvent)
 		}
 		if err != nil {
-			if updateErr := DB.WithContext(ctx).Model(&QuotaDataEventRecord{}).Where("event_id = ? AND state = ?", row.EventID, "pending").Updates(map[string]any{"state": "quarantined", "last_error": err.Error()}).Error; updateErr != nil {
-				return len(rows), updateErr
+			if updateErr := pendingQuotaDataInbox(DB.WithContext(ctx)).Where("event_id = ?", row.EventID).Updates(map[string]any{"state": "quarantined", "last_error": err.Error()}).Error; updateErr != nil {
+				return fetched, updateErr
 			}
 			common.SysError(common.LogText("Quota data inbox event quarantined: id=%s", row.EventID))
 			continue
@@ -149,11 +224,11 @@ func consumeQuotaDataInbox(ctx context.Context, force bool) (int, error) {
 			for _, event := range events {
 				ids = append(ids, event.EventID)
 			}
-			retryErr := DB.WithContext(ctx).Model(&QuotaDataEventRecord{}).Where("event_id IN ? AND state = ?", ids, "pending").
+			retryErr := pendingQuotaDataInbox(DB.WithContext(ctx)).Where("event_id IN ?", ids).
 				Updates(map[string]any{"attempts": gorm.Expr("attempts + 1"), "next_attempt": time.Now().Unix() + 5, "last_error": err.Error()}).Error
 			err = errors.Join(err, retryErr)
 		}
-		return len(rows), err
+		return fetched, err
 	}
 	// A malformed/conflicting event must not prevent independent valid events
 	// from being applied. Ordinary transaction failures retry the whole batch.
@@ -162,246 +237,12 @@ func consumeQuotaDataInbox(ctx context.Context, force bool) (int, error) {
 			continue
 		}
 		if !errors.Is(err, errInvalidQuotaDataEvent) {
-			return len(rows), err
+			return fetched, err
 		}
-		if err = DB.WithContext(ctx).Model(&QuotaDataEventRecord{}).Where("event_id = ? AND state = ?", event.EventID, "pending").Updates(map[string]any{"state": "quarantined", "last_error": err.Error()}).Error; err != nil {
-			return len(rows), err
+		if err = pendingQuotaDataInbox(DB.WithContext(ctx)).Where("event_id = ?", event.EventID).Updates(map[string]any{"state": "quarantined", "last_error": err.Error()}).Error; err != nil {
+			return fetched, err
 		}
 		common.SysError(common.LogText("Quota data inbox event quarantined: id=%s", event.EventID))
 	}
-	return len(rows), nil
-}
-
-func consumeQuotaDataStream(ctx context.Context, client *redis.Client, stream, consumer string) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	pendingStart := "-"
-	cleanupStart := "-"
-	cleanupAt := time.Time{}
-	for ctx.Err() == nil {
-		err := client.XGroupCreateMkStream(ctx, stream, quotaDataConsumerGroup, "0-0").Err()
-		if err != nil && !strings.HasPrefix(err.Error(), "BUSYGROUP") {
-			common.SysError(common.LogText("Quota data stream unavailable; waiting for Redis recovery"))
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				continue
-			}
-		}
-		// XPENDING/XCLAIM works with the pinned go-redis v8 parser and Redis
-		// versions that return different XAUTOCLAIM response shapes.
-		pending, err := client.XPendingExt(ctx, &redis.XPendingExtArgs{Stream: stream, Group: quotaDataConsumerGroup, Start: pendingStart, End: "+", Count: quotaDataBatchSize, Idle: time.Minute}).Result()
-		if err == nil && len(pending) > 0 {
-			ids := make([]string, 0, len(pending))
-			for _, item := range pending {
-				ids = append(ids, item.ID)
-			}
-			pendingStart = "(" + ids[len(ids)-1]
-			messages, claimErr := client.XClaim(ctx, &redis.XClaimArgs{Stream: stream, Group: quotaDataConsumerGroup, Consumer: consumer, MinIdle: time.Minute, Messages: ids}).Result()
-			if claimErr == nil {
-				err = processQuotaDataMessages(ctx, client, stream, messages)
-			} else {
-				err = claimErr
-			}
-		} else {
-			pendingStart = "-"
-		}
-		if err == nil {
-			messages, readErr := readQuotaDataBatch(ctx, client, stream, consumer)
-			err = readErr
-			if err == nil {
-				err = processQuotaDataMessages(ctx, client, stream, messages)
-			}
-		}
-		if time.Since(cleanupAt) >= time.Minute {
-			cleanupAt = time.Now()
-			next, cleanupErr := cleanupAppliedQuotaDataMessages(ctx, client, stream, cleanupStart)
-			if cleanupErr != nil {
-				err = errors.Join(err, cleanupErr)
-			} else {
-				cleanupStart = next
-			}
-		}
-		if err != nil && ctx.Err() == nil {
-			common.SysError(common.LogText("Quota data stream processing failed; unacknowledged events retained: %v", err))
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}
-}
-
-// COUNT alone does not wait for a full batch: Redis returns as soon as one
-// message arrives. Coalesce arrivals up to the count/byte/time bounds.
-func readQuotaDataBatch(ctx context.Context, client *redis.Client, stream, consumer string) ([]redis.XMessage, error) {
-	deadline := time.Now().Add(time.Second)
-	batch := make([]redis.XMessage, 0, quotaDataBatchSize)
-	size := 0
-	for len(batch) < quotaDataBatchSize && size < quotaDataBatchBytes {
-		remaining := time.Until(deadline)
-		if remaining < time.Millisecond {
-			break
-		}
-		result, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{Group: quotaDataConsumerGroup, Consumer: consumer, Streams: []string{stream, ">"}, Count: int64(quotaDataBatchSize - len(batch)), Block: remaining}).Result()
-		if errors.Is(err, redis.Nil) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, streamResult := range result {
-			for _, message := range streamResult.Messages {
-				if raw, ok := message.Values["event"].(string); ok {
-					size += len(raw)
-				}
-				batch = append(batch, message)
-			}
-		}
-	}
-	return batch, nil
-}
-
-func processQuotaDataMessages(ctx context.Context, client *redis.Client, stream string, messages []redis.XMessage) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	for len(messages) > 0 {
-		end, size := 0, 0
-		for end < len(messages) && end < quotaDataBatchSize {
-			raw, _ := messages[end].Values["event"].(string)
-			if end > 0 && size+len(raw) > quotaDataBatchBytes {
-				break
-			}
-			size += len(raw)
-			end++
-		}
-		batch := messages[:end]
-		messages = messages[end:]
-		events := make([]QuotaDataEvent, 0, len(batch))
-		ids := make([]string, 0, len(batch))
-		validMessages := make([]redis.XMessage, 0, len(batch))
-		for _, message := range batch {
-			raw, ok := message.Values["event"].(string)
-			var event QuotaDataEvent
-			var err error
-			if !ok || len(raw) > quotaDataMaxPayloadBytes {
-				err = errInvalidQuotaDataEvent
-			} else {
-				err = common.UnmarshalJsonStr(raw, &event)
-			}
-			if err == nil {
-				err = event.validate()
-			}
-			if err != nil {
-				if err = quarantineQuotaDataMessage(ctx, stream, message, err); err != nil {
-					return err
-				}
-				if err = acknowledgeQuotaDataMessages(ctx, client, stream, []string{message.ID}); err != nil {
-					return err
-				}
-				continue
-			}
-			events = append(events, event)
-			ids = append(ids, message.ID)
-			validMessages = append(validMessages, message)
-		}
-		workCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := applyQuotaDataEvents(workCtx, events)
-		cancel()
-		if err == nil {
-			if err = acknowledgeQuotaDataMessages(ctx, client, stream, ids); err != nil {
-				return err
-			}
-			continue
-		}
-		if !errors.Is(err, errInvalidQuotaDataEvent) {
-			return err
-		}
-		for i, event := range events {
-			if err = applyQuotaDataEvents(ctx, []QuotaDataEvent{event}); err != nil {
-				if !errors.Is(err, errInvalidQuotaDataEvent) {
-					return err
-				}
-				if err = quarantineQuotaDataMessage(ctx, stream, validMessages[i], err); err != nil {
-					return err
-				}
-			}
-			if err = acknowledgeQuotaDataMessages(ctx, client, stream, []string{ids[i]}); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func quarantineQuotaDataMessage(ctx context.Context, stream string, message redis.XMessage, reason error) error {
-	// Preserve the complete message even if its event field is absent or invalid.
-	encoded, err := common.Marshal(message.Values)
-	if err != nil {
-		return err
-	}
-	row := QuotaDataEventRecord{
-		EventID:     fmt.Sprintf("%x", sha256.Sum256([]byte(stream+":"+message.ID))),
-		PayloadHash: fmt.Sprintf("%x", sha256.Sum256(encoded)), Payload: string(encoded),
-		State: "quarantined", LastError: reason.Error(), CreatedAt: time.Now().Unix(),
-		Source: stream, SourceID: message.ID,
-	}
-	if err := DB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-		return err
-	}
-	var stored QuotaDataEventRecord
-	if err := DB.WithContext(ctx).First(&stored, "event_id = ?", row.EventID).Error; err != nil {
-		return err
-	}
-	if stored.PayloadHash != row.PayloadHash || stored.Payload != row.Payload {
-		return fmt.Errorf("%w: quarantine identity conflict", errInvalidQuotaDataEvent)
-	}
-	common.SysError(common.LogText("Quota data stream event quarantined: id=%s", row.EventID))
-	return nil
-}
-
-func acknowledgeQuotaDataMessages(ctx context.Context, client *redis.Client, stream string, ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	args := make([]any, 1, len(ids)+1)
-	args[0] = quotaDataConsumerGroup
-	for _, id := range ids {
-		args = append(args, id)
-	}
-	// One consumer group owns this stream. Retrying after an ambiguous reply is
-	// safe: the SQL receipt already proves the event was applied (or quarantined).
-	return client.Eval(ctx, `redis.call('XACK', KEYS[1], ARGV[1], unpack(ARGV, 2)); return redis.call('XDEL', KEYS[1], unpack(ARGV, 2))`, []string{stream}, args...).Err()
-}
-
-func cleanupAppliedQuotaDataMessages(ctx context.Context, client *redis.Client, stream, start string) (string, error) {
-	messages, err := client.XRangeN(ctx, stream, start, "+", quotaDataBatchSize).Result()
-	if err != nil {
-		return start, err
-	}
-	for _, message := range messages {
-		raw, ok := message.Values["event"].(string)
-		if !ok {
-			continue
-		}
-		var event QuotaDataEvent
-		if common.UnmarshalJsonStr(raw, &event) != nil || event.validate() != nil {
-			continue
-		}
-		var count int64
-		if err := DB.WithContext(ctx).Model(&QuotaDataAppliedEvent{}).Where("event_id = ? AND payload_hash = ?", event.EventID, event.PayloadHash).Count(&count).Error; err != nil {
-			return start, err
-		}
-		if count == 1 {
-			if err := acknowledgeQuotaDataMessages(ctx, client, stream, []string{message.ID}); err != nil {
-				return start, err
-			}
-		}
-	}
-	if len(messages) < quotaDataBatchSize {
-		return "-", nil
-	}
-	return "(" + messages[len(messages)-1].ID, nil
+	return fetched, nil
 }

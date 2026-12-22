@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/clickhouse"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -50,7 +51,8 @@ func TestQuotaDataPersistenceDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			sqlDB.SetMaxOpenConns(4)
 			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-			models := []any{&QuotaData{}, &QuotaDataEventRecord{}, &QuotaDataAppliedEvent{}, &CliendUserQuota{}, &Token{}, &RateLimitBucket{}, &User{}, &SystemTaskLock{}, &UsageAdjustment{}}
+			related := []any{&CliendUserQuota{}, &Token{}, &RateLimitBucket{}, &User{}, &SystemTaskLock{}, &UsageAdjustment{}, &UIDConsumptionRefund{}}
+			models := append([]any{&QuotaData{}, &QuotaDataEventRecord{}, &QuotaDataBatchCheckpoint{}}, related...)
 			for _, model := range models {
 				require.False(t, db.Migrator().HasTable(model), "use an empty disposable database")
 			}
@@ -60,7 +62,8 @@ func TestQuotaDataPersistenceDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() { DB, common.RedisEnabled = oldDB, oldRedis; common.SetMainDatabaseType(oldType); initCol() })
-			testQuotaDataSchemaMigration(t, models)
+			t.Setenv("REDIS_CONN_STRING", "")
+			testQuotaDataSchemaMigration(t, related)
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {
@@ -70,28 +73,49 @@ func TestQuotaDataPersistenceDatabaseMatrix(t *testing.T) {
 			t.Logf("database version: %s", version)
 			t.Run("all counters and refunds", testQuotaDataCounters)
 			t.Run("all dimensions", testQuotaDataDimensions)
+			t.Run("UID refunds", testUIDConsumptionRefund)
+			t.Run("Redis checkpoints", func(t *testing.T) {
+				q := testQuotaQueue(t, "TEST_REDIS_URL")
+				t.Run("all counters and refunds", testQuotaDataCounters)
+				t.Run("all dimensions", testQuotaDataDimensions)
+				t.Run("recovery", func(t *testing.T) { testQuotaBatchRecovery(t, q) })
+			})
+			t.Run("v1 cutover", testQuotaDataCutover)
 			t.Run("model name length", testQuotaDataModelNameLength)
 			t.Run("event deduplication", testQuotaDataEventDeduplication)
 			t.Run("atomic failure and recovery", testQuotaDataEventRollback)
 			t.Run("concurrent consumers", testQuotaDataConcurrentConsumers)
 			t.Run("settlement discount consistency", testSettlementDiscountConsistency)
 			t.Run("durable spool recovery", testQuotaDataSpoolRecovery)
-			t.Run("legacy migration", func(t *testing.T) { testQuotaDataEventMigration(t, models) })
-			t.Run("existing keyed buckets migration", func(t *testing.T) { testQuotaDataKeyedMigration(t, models) })
-			t.Run("interrupted bucket migration", func(t *testing.T) { testQuotaDataInterruptedMigration(t, models) })
+			t.Run("legacy migration", func(t *testing.T) { testQuotaDataEventMigration(t, related) })
+			t.Run("existing keyed buckets migration", func(t *testing.T) { testQuotaDataKeyedMigration(t, related) })
+			t.Run("interrupted bucket migration", func(t *testing.T) { testQuotaDataInterruptedMigration(t, related) })
+			t.Run("released rc52 migration", func(t *testing.T) {
+				resetQuotaDataState(t)
+				require.NoError(t, DB.Migrator().DropTable(&QuotaData{}))
+				require.NoError(t, DB.Table("quota_data").AutoMigrate(&releasedQuotaDataRC52{}))
+				sample := releasedQuotaDataRC52{ReleasedQuotaDataRC45: ReleasedQuotaDataRC45{UserID: 11, ModelName: "history", Quota: 300, Count: 3}, CacheReadTokens: 37, CacheCreationTokens: 54}
+				require.NoError(t, DB.Table("quota_data").Create(&sample).Error)
+				require.NoError(t, DB.Migrator().DropTable(&UIDConsumptionRefund{}))
+				testQuotaDataSchemaMigration(t, related)
+				require.True(t, DB.Migrator().HasIndex(&UIDConsumptionRefund{}, "uid_refund_source"))
+				var after releasedQuotaDataRC52
+				require.NoError(t, DB.Table("quota_data").First(&after).Error)
+				assert.Equal(t, sample, after)
+			})
 			t.Run("released rc45 migration", func(t *testing.T) {
 				resetQuotaDataState(t)
 				require.NoError(t, DB.Migrator().DropTable(&QuotaData{}))
-				require.NoError(t, DB.Table("quota_data").AutoMigrate(&releasedQuotaDataRC45{}))
+				require.NoError(t, DB.Table("quota_data").AutoMigrate(&ReleasedQuotaDataRC45{}))
 				legacyModelName := strings.Repeat("m", 64)
-				var before []releasedQuotaDataRC45
+				var before []ReleasedQuotaDataRC45
 				for range 2 {
-					row := releasedQuotaDataRC45{UserID: 1, Username: "legacy", ModelName: legacyModelName, CreatedAt: 3600, TokenUsed: 15, Count: 1, Quota: 100}
+					row := ReleasedQuotaDataRC45{UserID: 1, Username: "legacy", ModelName: legacyModelName, CreatedAt: 3600, TokenUsed: 15, Count: 1, Quota: 100}
 					require.NoError(t, DB.Table("quota_data").Create(&row).Error)
 					before = append(before, row)
 				}
-				testQuotaDataSchemaMigration(t, models)
-				var after []releasedQuotaDataRC45
+				testQuotaDataSchemaMigration(t, related)
+				var after []ReleasedQuotaDataRC45
 				require.NoError(t, DB.Table("quota_data").Order("id").Find(&after).Error)
 				assert.Equal(t, before, after, "released data and row IDs must remain unchanged")
 				var legacyCount int64
@@ -163,7 +187,7 @@ func testQuotaDataSchemaMigration(t *testing.T, models []any) {
 	db := DB.Session(&gorm.Session{Logger: recorder})
 	for pass := range 2 {
 		recorder.reset()
-		require.NoError(t, migrateQuotaDataBuckets(db))
+		require.NoError(t, migrateQuotaDataSchema(db))
 		require.NoError(t, db.AutoMigrate(models...))
 		for _, statement := range recorder.statements {
 			normalized := strings.ToUpper(strings.TrimSpace(statement))
@@ -177,6 +201,7 @@ func testQuotaDataSchemaMigration(t *testing.T, models []any) {
 		if pass == 1 {
 			for _, mutation := range recorder.schemaMutations() {
 				assert.NotContains(t, strings.ToLower(mutation), "quota_data", "second startup must not repeat quota DDL")
+				assert.NotContains(t, strings.ToLower(mutation), "uid_consumption_refunds", "second startup must not repeat UID refund DDL")
 			}
 		}
 	}
@@ -235,8 +260,8 @@ func testQuotaDataEventDeduplication(t *testing.T) {
 	event, err := newQuotaDataEvent(&params)
 	require.NoError(t, err)
 	ctx := context.Background()
-	require.NoError(t, deliverQuotaDataEvent(event, nil, ""))
-	require.NoError(t, deliverQuotaDataEvent(event, nil, ""))
+	require.NoError(t, enqueueQuotaDataEvent(event))
+	require.NoError(t, enqueueQuotaDataEvent(event))
 	require.NoError(t, applyQuotaDataEvents(ctx, []QuotaDataEvent{event, event}))
 	require.NoError(t, SaveQuotaDataCache())
 	require.NoError(t, applyQuotaDataEvents(ctx, []QuotaDataEvent{event}))
@@ -245,12 +270,12 @@ func testQuotaDataEventDeduplication(t *testing.T) {
 	assert.Equal(t, 100, row.Quota)
 	assert.Equal(t, 1, row.Count)
 	var receipts int64
-	require.NoError(t, DB.Model(&QuotaDataAppliedEvent{}).Count(&receipts).Error)
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Where("state = ?", "applied").Count(&receipts).Error)
 	assert.EqualValues(t, 1, receipts)
 	params.Quota++
 	conflict, err := newQuotaDataEvent(&params)
 	require.NoError(t, err)
-	assert.ErrorIs(t, deliverQuotaDataEvent(conflict, nil, ""), errInvalidQuotaDataEvent)
+	assert.ErrorIs(t, enqueueQuotaDataEvent(conflict), errInvalidQuotaDataEvent)
 	assert.ErrorIs(t, applyQuotaDataEvents(ctx, []QuotaDataEvent{conflict}), errInvalidQuotaDataEvent)
 	var uid CliendUserQuota
 	require.NoError(t, DB.First(&uid).Error)
@@ -260,14 +285,26 @@ func testQuotaDataEventDeduplication(t *testing.T) {
 	params.Quota = 0
 	zero, err := newQuotaDataEvent(&params)
 	require.NoError(t, err)
+	require.NoError(t, enqueueQuotaDataEvent(zero))
 	require.NoError(t, applyQuotaDataEvents(ctx, []QuotaDataEvent{event, zero}))
 	require.NoError(t, DB.First(&row).Error)
 	assert.Equal(t, 2, row.Count)
 	assert.Equal(t, 100, row.Quota)
+	legacy := QuotaDataEventRecord{EventID: uuid.NewString(), Source: "database", State: "applied"}
+	require.NoError(t, DB.Create(&legacy).Error)
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Where("source = ?", quotaSQLSource).Update("next_attempt", 1).Error)
+	require.NoError(t, SaveQuotaDataCache())
+	var kept []QuotaDataEventRecord
+	require.NoError(t, DB.Find(&kept).Error)
+	require.Len(t, kept, 1)
+	assert.Equal(t, legacy.EventID, kept[0].EventID)
+	require.NoError(t, applyQuotaDataEvents(ctx, []QuotaDataEvent{zero}))
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 2, row.Count, "stale poll after GC must not recreate an event")
 }
 
 func testQuotaDataEventRollback(t *testing.T) {
-	for _, table := range []string{"quota_data_applied_events", "quota_data", "cliend_user_quota", "quota_data_events"} {
+	for _, table := range []string{"quota_data", "cliend_user_quota", "quota_data_events"} {
 		t.Run(table, func(t *testing.T) {
 			resetQuotaDataState(t)
 			params := quotaDataTestEvent()
@@ -287,14 +324,14 @@ func testQuotaDataEventRollback(t *testing.T) {
 			require.NoError(t, processor.Before("gorm:"+operation).Register("quota_event_failure", callback))
 			assert.ErrorIs(t, SaveQuotaDataCache(), injected)
 			require.NoError(t, processor.Remove("quota_event_failure"))
-			for _, model := range []any{&QuotaData{}, &CliendUserQuota{}, &QuotaDataAppliedEvent{}} {
+			for _, model := range []any{&QuotaData{}, &CliendUserQuota{}, &QuotaDataBatchCheckpoint{}} {
 				var count int64
 				require.NoError(t, DB.Model(model).Count(&count).Error)
 				assert.Zero(t, count)
 			}
 			var row QuotaDataEventRecord
 			require.NoError(t, DB.First(&row).Error)
-			assert.Equal(t, "pending", row.State)
+			assert.Equal(t, quotaSQLPending, row.State)
 			require.NoError(t, SaveQuotaDataCache())
 			require.NoError(t, SaveQuotaDataCache())
 			var q QuotaData
@@ -314,6 +351,8 @@ func testQuotaDataConcurrentConsumers(t *testing.T) {
 	require.NoError(t, err)
 	second, err := newQuotaDataEvent(&params)
 	require.NoError(t, err)
+	require.NoError(t, enqueueQuotaDataEvent(first))
+	require.NoError(t, enqueueQuotaDataEvent(second))
 	start := make(chan struct{})
 	results := make(chan error, 3)
 	var wg sync.WaitGroup
@@ -495,7 +534,7 @@ func testQuotaDataInterruptedMigration(t *testing.T, models []any) {
 			require.Error(t, DB.Migrator().CreateIndex(&QuotaData{}, "idx_quota_data_bucket"), "reproduce the startup uniqueness failure")
 			if tc.duplicateKey {
 				require.NoError(t, migrateQuotaDataBuckets(DB))
-				assert.Error(t, DB.AutoMigrate(models...), "never hide duplicate valid keys by discarding their identity")
+				assert.Error(t, migrateQuotaDataSchema(DB), "never hide duplicate valid keys by discarding their identity")
 			} else {
 				testQuotaDataSchemaMigration(t, models)
 				var emptyCount, nullCount int64
@@ -519,7 +558,7 @@ func testQuotaDataInterruptedMigration(t *testing.T, models []any) {
 				// Clean up only these disposable conflicting fixtures so the
 				// remaining matrix scenarios can start with a working schema.
 				resetQuotaDataState(t)
-				require.NoError(t, DB.AutoMigrate(models...))
+				require.NoError(t, migrateQuotaDataSchema(DB))
 			}
 		})
 	}
@@ -529,307 +568,36 @@ type releasedUIDQuota struct {
 	UsedQuota int `gorm:"type:int;default:0"`
 }
 
-type quotaDataLostReply struct{ dropped bool }
+type quotaDataProducerHook struct {
+	afterRead func()
+	triggered bool
+}
 
-func (h *quotaDataLostReply) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+func (h *quotaDataProducerHook) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
 	return ctx, nil
 }
-func (h *quotaDataLostReply) AfterProcess(ctx context.Context, cmd redis.Cmder) error {
-	if cmd.Name() == "xadd" && !h.dropped && cmd.Err() == nil {
-		h.dropped = true
-		return errors.New("simulated lost XADD reply")
+func (h *quotaDataProducerHook) AfterProcess(ctx context.Context, cmd redis.Cmder) error {
+	if (cmd.Name() != "evalsha" && cmd.Name() != "eval") || cmd.Err() != nil || h.triggered {
+		return nil
+	}
+	if h.afterRead != nil {
+		h.triggered = true
+		h.afterRead()
+	} else if fmt.Sprint(cmd.Args()[2]) == "2" {
+		h.triggered = true
+		return errors.New("simulated lost append reply")
 	}
 	return nil
 }
-func (h *quotaDataLostReply) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
+func (h *quotaDataProducerHook) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
 	return ctx, nil
 }
-func (h *quotaDataLostReply) AfterProcessPipeline(ctx context.Context, cmds []redis.Cmder) error {
+func (h *quotaDataProducerHook) AfterProcessPipeline(ctx context.Context, cmds []redis.Cmder) error {
 	return nil
-}
-
-func TestQuotaDataRealRedisDelivery(t *testing.T) {
-	url := os.Getenv("TEST_REDIS_URL")
-	if url == "" {
-		t.Skip("TEST_REDIS_URL not configured")
-	}
-	options, err := redis.ParseURL(url)
-	require.NoError(t, err)
-	options.MaxRetries = -1
-	client := redis.NewClient(options)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	ctx := context.Background()
-	require.NoError(t, client.Ping(ctx).Err())
-	info, err := client.Info(ctx, "server").Result()
-	require.NoError(t, err)
-	t.Log(info)
-	for _, tc := range []struct {
-		lostReply bool
-		failSQL   bool
-	}{{}, {lostReply: true}, {lostReply: true, failSQL: true}} {
-		t.Run(fmt.Sprintf("lost_reply_%t_sql_failure_%t", tc.lostReply, tc.failSQL), func(t *testing.T) {
-			resetQuotaDataState(t)
-			t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
-			stream := "test:quota-data:" + uuid.NewString()
-			t.Cleanup(func() { require.NoError(t, client.Del(ctx, stream).Err()) })
-			producer := client
-			if tc.lostReply {
-				producer = redis.NewClient(options)
-				producer.AddHook(&quotaDataLostReply{})
-				t.Cleanup(func() { require.NoError(t, producer.Close()) })
-			}
-			params := quotaDataTestEvent()
-			params.ModelName = strings.Repeat("模型", 64)
-			event, err := newQuotaDataEvent(&params)
-			require.NoError(t, err)
-			if tc.failSQL {
-				restore := failQuotaDataInboxWrites(t)
-				err = deliverQuotaDataEvent(event, producer, stream)
-				restore()
-				require.NoError(t, err)
-				files, err := os.ReadDir(quotaDataSpoolDir())
-				require.NoError(t, err)
-				require.Len(t, files, 1)
-			} else {
-				require.NoError(t, deliverQuotaDataEvent(event, producer, stream))
-			}
-			var inboxCount int64
-			require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Count(&inboxCount).Error)
-			if tc.lostReply && !tc.failSQL {
-				assert.EqualValues(t, 1, inboxCount)
-			} else {
-				assert.Zero(t, inboxCount)
-			}
-			// Group creation after enqueue must include pre-existing entries.
-			require.NoError(t, client.XGroupCreateMkStream(ctx, stream, quotaDataConsumerGroup, "0-0").Err())
-			batches, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{Group: quotaDataConsumerGroup, Consumer: "exited-instance", Streams: []string{stream, ">"}, Count: 100, Block: -1}).Result()
-			require.NoError(t, err)
-			require.Len(t, batches, 1)
-			require.Len(t, batches[0].Messages, 1)
-			// Simulate successful SQL commit followed by process exit before ACK.
-			require.NoError(t, applyQuotaDataEvents(ctx, []QuotaDataEvent{event}))
-			messages, err := client.XClaim(ctx, &redis.XClaimArgs{Stream: stream, Group: quotaDataConsumerGroup, Consumer: "replacement-instance", MinIdle: 0, Messages: []string{batches[0].Messages[0].ID}}).Result()
-			require.NoError(t, err)
-			require.Len(t, messages, 1)
-			require.NoError(t, processQuotaDataMessages(ctx, client, stream, messages))
-			require.NoError(t, SaveQuotaDataCache())
-			var rows []QuotaData
-			require.NoError(t, DB.Find(&rows).Error)
-			require.Len(t, rows, 1)
-			assert.Equal(t, params.ModelName, rows[0].ModelName)
-			assert.Equal(t, 100, rows[0].Quota)
-			assert.Equal(t, 1, rows[0].Count)
-			pending, err := client.XPending(ctx, stream, quotaDataConsumerGroup).Result()
-			require.NoError(t, err)
-			assert.Zero(t, pending.Count)
-			length, err := client.XLen(ctx, stream).Result()
-			require.NoError(t, err)
-			assert.Zero(t, length)
-		})
-	}
-	// A malformed message must be retained in quarantine before it is ACKed.
-	t.Run("quarantine", func(t *testing.T) {
-		resetQuotaDataState(t)
-		stream := "test:quota-data:" + uuid.NewString()
-		t.Cleanup(func() { require.NoError(t, client.Del(ctx, stream).Err()) })
-		require.NoError(t, client.XGroupCreateMkStream(ctx, stream, quotaDataConsumerGroup, "0-0").Err())
-		require.NoError(t, client.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{"event": "broken"}}).Err())
-		batches, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{Group: quotaDataConsumerGroup, Consumer: "test", Streams: []string{stream, ">"}, Count: 10, Block: -1}).Result()
-		require.NoError(t, err)
-		require.NoError(t, processQuotaDataMessages(ctx, client, stream, batches[0].Messages))
-		var row QuotaDataEventRecord
-		require.NoError(t, DB.First(&row).Error)
-		assert.Equal(t, "quarantined", row.State)
-		assert.Contains(t, row.Payload, "broken")
-	})
-	t.Run("identity_conflict_does_not_block_valid_events", func(t *testing.T) {
-		resetQuotaDataState(t)
-		stream := "test:quota-data:" + uuid.NewString()
-		t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), stream).Err()) })
-		params := quotaDataTestEvent()
-		params.EventID = uuid.NewString()
-		for i, amount := range []int{100, 200, 300} {
-			params.Quota = amount
-			if i == 2 {
-				params.EventID = uuid.NewString()
-			}
-			event, err := newQuotaDataEvent(&params)
-			require.NoError(t, err)
-			require.NoError(t, deliverQuotaDataEvent(event, client, stream))
-		}
-		require.NoError(t, client.XGroupCreateMkStream(ctx, stream, quotaDataConsumerGroup, "0-0").Err())
-		batches, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{Group: quotaDataConsumerGroup, Consumer: "conflict-test", Streams: []string{stream, ">"}, Count: 10, Block: -1}).Result()
-		require.NoError(t, err)
-		require.Len(t, batches[0].Messages, 3)
-		require.NoError(t, processQuotaDataMessages(ctx, client, stream, batches[0].Messages))
-		var row QuotaData
-		require.NoError(t, DB.First(&row).Error)
-		assert.Equal(t, 400, row.Quota)
-		assert.Equal(t, 2, row.Count)
-		var isolated QuotaDataEventRecord
-		require.NoError(t, DB.Where("state = ?", "quarantined").First(&isolated).Error)
-		assert.Equal(t, stream, isolated.Source)
-		assert.Equal(t, batches[0].Messages[1].ID, isolated.SourceID)
-		assert.Contains(t, isolated.LastError, "identity conflict")
-	})
-
-}
-
-func TestQuotaDataRedisBatchAndCacheIsolation(t *testing.T) {
-	url := os.Getenv("TEST_REDIS_URL")
-	if url == "" {
-		t.Skip("TEST_REDIS_URL not configured")
-	}
-	options, err := redis.ParseURL(url)
-	require.NoError(t, err)
-	client := redis.NewClient(options)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	ctx := t.Context()
-	stream := "test:quota-data:" + uuid.NewString()
-	t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), stream).Err()) })
-	resetQuotaDataState(t)
-	var lateClient *redis.Client
-	cache := cachex.NewHybridCache(cachex.HybridCacheConfig[int]{
-		Namespace: cachex.Namespace(stream + ":cache"), RedisClient: func() *redis.Client { return lateClient }, RedisCodec: cachex.IntCodec{},
-	})
-	require.NoError(t, cache.SetWithTTL("value", 1, time.Minute))
-	lateClient = client
-	require.NoError(t, cache.SetWithTTL("value", 2, time.Minute))
-	value, found, err := cache.Get("value")
-	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, 2, value)
-	require.NoError(t, client.XGroupCreateMkStream(ctx, stream, quotaDataConsumerGroup, "0-0").Err())
-	for range 3 {
-		params := quotaDataTestEvent()
-		event, err := newQuotaDataEvent(&params)
-		require.NoError(t, err)
-		require.NoError(t, deliverQuotaDataEvent(event, client, stream))
-	}
-	require.NoError(t, cache.Purge())
-	length, err := client.XLen(ctx, stream).Result()
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, length, "cache cleanup must not delete queued events")
-	messages, err := readQuotaDataBatch(ctx, client, stream, "batch-consumer")
-	require.NoError(t, err)
-	require.Len(t, messages, 3)
-	const callback = "test:quota-batch-failure"
-	require.NoError(t, DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
-		if tx.Statement.Table == "quota_data_applied_events" {
-			tx.AddError(errors.New("database unavailable"))
-		}
-	}))
-	assert.Error(t, processQuotaDataMessages(ctx, client, stream, messages))
-	require.NoError(t, DB.Callback().Create().Remove(callback))
-	pending, err := client.XPending(ctx, stream, quotaDataConsumerGroup).Result()
-	require.NoError(t, err)
-	assert.EqualValues(t, 3, pending.Count)
-	receiptsBatches := 0
-	require.NoError(t, DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
-		if tx.Statement.Table == "quota_data_applied_events" {
-			receiptsBatches++
-		}
-	}))
-	t.Cleanup(func() { _ = DB.Callback().Create().Remove(callback) })
-	require.NoError(t, processQuotaDataMessages(ctx, client, stream, messages))
-	assert.Equal(t, 1, receiptsBatches, "a batch must share one receipt insert and transaction")
-	var row QuotaData
-	require.NoError(t, DB.First(&row).Error)
-	assert.Equal(t, 300, row.Quota)
-	assert.Equal(t, 3, row.Count)
-	pending, err = client.XPending(ctx, stream, quotaDataConsumerGroup).Result()
-	require.NoError(t, err)
-	assert.Zero(t, pending.Count)
-}
-
-// Run seed, restart a disposable Redis with AOF, then run recover with the same
-// test key. Never run restart/capacity operations against an application Redis.
-func TestQuotaDataRedisRestart(t *testing.T) {
-	url, stream, phase := os.Getenv("TEST_REDIS_RESTART_URL"), os.Getenv("TEST_REDIS_RESTART_KEY"), os.Getenv("TEST_REDIS_RESTART_PHASE")
-	if url == "" {
-		t.Skip("disposable restart fixture not configured")
-	}
-	require.Contains(t, stream, "test:quota-data:")
-	options, err := redis.ParseURL(url)
-	require.NoError(t, err)
-	client := redis.NewClient(options)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	ctx := t.Context()
-	require.NoError(t, client.Ping(ctx).Err())
-	resetQuotaDataState(t)
-	if phase == "seed" {
-		exists, err := client.Exists(ctx, stream).Result()
-		require.NoError(t, err)
-		require.Zero(t, exists)
-		params := quotaDataTestEvent()
-		event, err := newQuotaDataEvent(&params)
-		require.NoError(t, err)
-		require.NoError(t, deliverQuotaDataEvent(event, client, stream))
-		require.NoError(t, client.XGroupCreateMkStream(ctx, stream, quotaDataConsumerGroup, "0-0").Err())
-		batches, err := client.XReadGroup(ctx, &redis.XReadGroupArgs{Group: quotaDataConsumerGroup, Consumer: "before-restart", Streams: []string{stream, ">"}, Count: 1, Block: -1}).Result()
-		require.NoError(t, err)
-		require.Len(t, batches[0].Messages, 1)
-		return
-	}
-	require.Equal(t, "recover", phase)
-	t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), stream).Err()) })
-	pending, err := client.XPendingExt(ctx, &redis.XPendingExtArgs{Stream: stream, Group: quotaDataConsumerGroup, Start: "-", End: "+", Count: 10}).Result()
-	require.NoError(t, err)
-	require.Len(t, pending, 1, "the pending entry must survive the Redis process restart")
-	messages, err := client.XClaim(ctx, &redis.XClaimArgs{Stream: stream, Group: quotaDataConsumerGroup, Consumer: "after-restart", MinIdle: 0, Messages: []string{pending[0].ID}}).Result()
-	require.NoError(t, err)
-	require.Len(t, messages, 1)
-	require.NoError(t, processQuotaDataMessages(ctx, client, stream, messages))
-	require.NoError(t, processQuotaDataMessages(ctx, client, stream, messages))
-	var row QuotaData
-	require.NoError(t, DB.First(&row).Error)
-	assert.Equal(t, 100, row.Quota)
-	assert.Equal(t, 1, row.Count)
-}
-
-func TestQuotaDataRedisCapacityFallback(t *testing.T) {
-	url := os.Getenv("TEST_REDIS_CAPACITY_URL")
-	if url == "" {
-		t.Skip("disposable capacity fixture not configured")
-	}
-	options, err := redis.ParseURL(url)
-	require.NoError(t, err)
-	client := redis.NewClient(options)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	ctx := t.Context()
-	stream := "test:quota-data:" + uuid.NewString()
-	t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), stream).Err()) })
-	resetQuotaDataState(t)
-	params := quotaDataTestEvent()
-	event, err := newQuotaDataEvent(&params)
-	require.NoError(t, err)
-	require.NoError(t, deliverQuotaDataEvent(event, client, stream))
-	config, err := client.ConfigGet(ctx, "maxmemory").Result()
-	require.NoError(t, err)
-	require.Len(t, config, 2)
-	t.Cleanup(func() {
-		require.NoError(t, client.ConfigSet(context.Background(), "maxmemory", fmt.Sprint(config[1])).Err())
-	})
-	require.NoError(t, client.ConfigSet(ctx, "maxmemory", "1").Err())
-	// noeviction rejects new writes but must retain the previously accepted event.
-	params.EventID = uuid.NewString()
-	fallback, err := newQuotaDataEvent(&params)
-	require.NoError(t, err)
-	require.NoError(t, deliverQuotaDataEvent(fallback, client, stream))
-	length, err := client.XLen(ctx, stream).Result()
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, length)
-	var inbox QuotaDataEventRecord
-	require.NoError(t, DB.First(&inbox).Error)
-	assert.Equal(t, fallback.EventID, inbox.EventID)
-	require.NoError(t, SaveQuotaDataCache())
-	var row QuotaData
-	require.NoError(t, DB.First(&row).Error)
-	assert.Equal(t, 100, row.Quota)
 }
 
 // Exact quota_data model from release v1.0.0-rc.45.
-type releasedQuotaDataRC45 struct {
+type ReleasedQuotaDataRC45 struct {
 	Id        int    `json:"id"`
 	UserID    int    `json:"user_id" gorm:"index"`
 	Username  string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
@@ -844,35 +612,893 @@ type releasedQuotaDataRC45 struct {
 	Quota     int    `json:"quota" gorm:"default:0"`
 }
 
-func TestQuotaDataRedisConfigurationFallback(t *testing.T) {
-	previousClient, previousEnabled, previousSync := common.RDB, common.RedisEnabled, common.SyncFrequency
+type releasedQuotaDataRC52 struct {
+	ReleasedQuotaDataRC45
+	CacheReadTokens     int64 `gorm:"default:0"`
+	CacheCreationTokens int64 `gorm:"default:0"`
+}
+
+func testQuotaQueue(t *testing.T, env string) *quotaRedisQueue {
+	t.Helper()
+	url := os.Getenv(env)
+	if url == "" {
+		t.Skip(env + " not configured")
+	}
+	options, err := redis.ParseURL(url)
+	require.NoError(t, err)
+	options.MaxRetries = -1
+	client := redis.NewClient(options)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	resetQuotaDataState(t)
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	q := newQuotaRedisQueue(client, "test:quota-data:"+uuid.NewString())
+	prev := quotaQueue
 	t.Cleanup(func() {
-		common.RDB, common.RedisEnabled, common.SyncFrequency = previousClient, previousEnabled, previousSync
-	})
-	for _, tc := range []struct {
-		name, url  string
-		configured bool
-	}{
-		{name: "missing"}, {name: "invalid", url: "http://invalid"}, {name: "unreachable", url: "redis://127.0.0.1:1/3", configured: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			resetQuotaDataState(t)
-			common.RDB = nil
-			t.Setenv("REDIS_CONN_STRING", tc.url)
-			require.NoError(t, common.InitRedisClient())
-			if common.RDB != nil {
-				defer common.RDB.Close()
+		quotaQueue = prev
+		resetQuotaDataState(t)
+		ctx := context.Background()
+		var cursor uint64
+		for {
+			keys, next, err := client.Scan(ctx, cursor, q.prefix+":*", 100).Result()
+			require.NoError(t, err)
+			if len(keys) > 0 {
+				require.NoError(t, client.Del(ctx, keys...).Err())
 			}
-			assert.Equal(t, tc.configured, common.RedisEnabled)
-			params := quotaDataTestEvent()
-			require.NoError(t, LogQuotaData(&params))
-			var pending int64
-			require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Where("state = ?", "pending").Count(&pending).Error)
-			assert.EqualValues(t, 1, pending)
-			require.NoError(t, SaveQuotaDataCache())
-			var row QuotaData
-			require.NoError(t, DB.First(&row).Error)
-			assert.Equal(t, 100, row.Quota)
-		})
+			if next == 0 {
+				break
+			}
+			cursor = next
+		}
+	})
+	require.NoError(t, q.initialize(t.Context()))
+	quotaQueue = q
+	return q
+}
+
+func testQuotaBatchRecovery(t *testing.T, q *quotaRedisQueue) {
+	ctx := t.Context()
+	resetQuotaDataState(t)
+	params := quotaDataTestEvent()
+	params.EventID = uuid.NewString()
+	p := quotaPartition(params.EventID)
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, LogQuotaData(&params))
+	_, target, err := q.freeze(ctx, p, true)
+	require.NoError(t, err)
+	batch, err := q.read(ctx, p, target)
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	gap := *batch
+	gap.seq++
+	require.Error(t, gap.commit(ctx))
+	const callback = "test:quota_batch_rollback"
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "cliend_user_quota" {
+			tx.AddError(errors.New("injected UID failure"))
+		}
+	}))
+	err = batch.commit(ctx)
+	require.NoError(t, DB.Callback().Update().Remove(callback))
+	require.ErrorContains(t, err, "injected UID failure")
+	var rows int64
+	require.NoError(t, DB.Model(&QuotaData{}).Count(&rows).Error)
+	assert.Zero(t, rows)
+	commits := make(chan error, 2)
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Go(func() { commits <- batch.commit(ctx) })
+	}
+	workers.Wait()
+	close(commits)
+	for err := range commits {
+		require.NoError(t, err)
+	}
+	// The previous process committed without acknowledging Redis. A second
+	// instance must finish the same batch, including after a fresh startup.
+	replacement := newQuotaRedisQueue(q.client, q.prefix)
+	require.NoError(t, replacement.initialize(ctx))
+	conflict := *batch
+	conflict.digest = "different"
+	require.Error(t, conflict.commit(ctx))
+	require.NoError(t, replacement.drain(ctx, p, true))
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, q.finish(ctx, batch))
+	params.Quota++
+	require.ErrorIs(t, LogQuotaData(&params), errInvalidQuotaDataEvent)
+	params.EventID = uuid.NewString()
+	params.IsSettlementAdjustment, params.Quota = true, -30
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, SaveQuotaDataCache())
+	require.NoError(t, batch.commit(ctx))
+	var usage QuotaData
+	require.NoError(t, DB.First(&usage).Error)
+	assert.Equal(t, 70, usage.Quota)
+	assert.Equal(t, 1, usage.Count)
+	assert.Equal(t, 15, usage.TokenUsed)
+	var uid CliendUserQuota
+	require.NoError(t, DB.First(&uid).Error)
+	assert.Equal(t, 70, uid.UsedQuota)
+	require.NoError(t, DB.Model(&QuotaDataBatchCheckpoint{}).Count(&rows).Error)
+	assert.EqualValues(t, quotaPartitions, rows)
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Count(&rows).Error)
+	assert.Zero(t, rows)
+	assert.False(t, DB.Migrator().HasTable("quota_data_applied_events"))
+}
+
+func TestQuotaDataRealRedisDelivery(t *testing.T) {
+	q := testQuotaQueue(t, "TEST_REDIS_URL")
+	ctx := t.Context()
+	testQuotaBatchRecovery(t, q)
+	resetQuotaDataState(t)
+	hook := &quotaDataProducerHook{}
+	q.client.AddHook(hook)
+	params := quotaDataTestEvent()
+	params.EventID = uuid.NewString()
+	require.NoError(t, LogQuotaData(&params))
+	require.True(t, hook.triggered)
+	files, err := os.ReadDir(quotaDataSpoolDir())
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.NoError(t, SaveQuotaDataCache())
+	files, err = os.ReadDir(quotaDataSpoolDir())
+	require.NoError(t, err)
+	assert.Empty(t, files)
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 100, row.Quota)
+	p := quotaPartition(params.EventID)
+	seen := q.key(p) + ":seen:" + params.EventID
+	ttl, err := q.client.PTTL(ctx, seen).Result()
+	require.NoError(t, err)
+	assert.Positive(t, ttl)
+	require.NoError(t, LogQuotaData(&params))
+	assert.LessOrEqual(t, q.client.PTTL(ctx, seen).Val(), ttl)
+	require.NoError(t, q.client.Del(ctx, q.key(p)).Err())
+	assert.Error(t, q.initialize(ctx), "a missing partition cannot be silently rebuilt")
+}
+
+func TestQuotaDataRedisBatchAndCacheIsolation(t *testing.T) {
+	q := testQuotaQueue(t, "TEST_REDIS_URL")
+	ctx := t.Context()
+	var lateClient *redis.Client
+	cache := cachex.NewHybridCache(cachex.HybridCacheConfig[int]{
+		Namespace: cachex.Namespace(q.prefix + ":cache"), RedisClient: func() *redis.Client { return lateClient }, RedisCodec: cachex.IntCodec{},
+	})
+	require.NoError(t, cache.SetWithTTL("value", 1, time.Minute))
+	lateClient = q.client
+	require.NoError(t, cache.SetWithTTL("value", 2, time.Minute))
+	value, found, err := cache.Get("value")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, 2, value)
+	params := quotaDataTestEvent()
+	events := []LogQuotaDataCache{params, params, params}
+	for i, name := range []string{"3", "4", "6"} {
+		events[i].EventID = QuotaDataActionID("test", name)
+	}
+	p := quotaPartition(events[0].EventID)
+	key := q.key(p)
+	// The first producer's read precedes two other commits to the same
+	// active bucket. Its checked sum must not overwrite those increments.
+	hook := &quotaDataProducerHook{afterRead: func() {
+		require.NoError(t, LogQuotaData(&events[1]))
+		require.NoError(t, LogQuotaData(&events[2]))
+	}}
+	q.client.AddHook(hook)
+	require.NoError(t, LogQuotaData(&events[0]))
+	require.True(t, hook.triggered)
+	require.NoError(t, cache.Purge())
+	require.NoError(t, SaveQuotaDataCache())
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 300, row.Quota)
+	assert.Equal(t, 3, row.Count)
+	assert.Equal(t, 45, row.TokenUsed)
+	fields, err := q.client.HGetAll(ctx, key).Result()
+	require.NoError(t, err)
+	assert.Equal(t, "0", fields["pending"])
+	assert.Equal(t, "0", fields["bytes"])
+	for field := range fields {
+		assert.NotContains(t, field, ":", "no retained batch fields")
+	}
+	for _, e := range events {
+		assert.NotContains(t, fields, "p"+e.EventID)
+	}
+}
+
+func TestQuotaDataRedisCapacityFallback(t *testing.T) {
+	q := testQuotaQueue(t, "TEST_REDIS_URL")
+	q.maxEvents = 1
+	params := quotaDataTestEvent()
+	params.EventID = QuotaDataActionID("test", "0")
+	event, err := newQuotaDataEvent(&params)
+	require.NoError(t, err)
+	require.NoError(t, enqueueQuotaDataEvent(event))
+	params.EventID = QuotaDataActionID("test", "1")
+	next, err := newQuotaDataEvent(&params)
+	require.NoError(t, err)
+	require.Equal(t, quotaPartition(event.EventID), quotaPartition(next.EventID))
+	require.NoError(t, enqueueQuotaDataEvent(next))
+	var count int64
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Count(&count).Error)
+	assert.Zero(t, count)
+	assert.False(t, LocalAlertStatisticsReady())
+	require.NoError(t, SaveQuotaDataCache())
+	assert.True(t, LocalAlertStatisticsReady())
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 200, row.Quota)
+}
+
+// This fixture is intentionally confined to upgrade tests.
+type legacyQuotaReceipt struct {
+	EventID     string `gorm:"primaryKey;size:64"`
+	PayloadHash string `gorm:"size:64;not null"`
+	ApplyToken  string `gorm:"size:36;not null"`
+	AppliedAt   int64
+}
+
+func testQuotaDataCutover(t *testing.T) {
+	resetQuotaDataState(t)
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	t.Setenv("QUOTA_DATA_REDIS_INGEST_ENABLED", "true")
+	savedDB, savedQueue := DB, quotaQueue
+	t.Cleanup(func() {
+		quotaInitializing.Store(false)
+		DB, quotaQueue = savedDB, savedQueue
+		require.NoError(t, DB.AutoMigrate(&QuotaDataEventRecord{}))
+		resetQuotaDataState(t)
+	})
+	const table = "quota_data_applied_events"
+	require.False(t, DB.Migrator().HasTable(table))
+	require.NoError(t, DB.Table(table).AutoMigrate(&legacyQuotaReceipt{}))
+	t.Cleanup(func() { require.NoError(t, savedDB.Migrator().DropTable(table)) })
+	history := legacyQuotaReceipt{EventID: uuid.NewString(), PayloadHash: "untouched", ApplyToken: uuid.NewString(), AppliedAt: 42}
+	require.NoError(t, DB.Table(table).Create(&history).Error)
+	recorder := &migrationSQLRecorder{}
+	DB = DB.Session(&gorm.Session{Logger: recorder})
+	ctx := t.Context()
+	legacy := QuotaDataEventRecord{EventID: uuid.NewString(), State: "pending", Source: "database"}
+	isolated := QuotaDataEventRecord{EventID: uuid.NewString(), State: "quarantined", Source: "quota_data:v1:events", Payload: "original", LastError: "invalid quota data event: payload checksum mismatch", CreatedAt: 100}
+	require.NoError(t, DB.Create(&legacy).Error)
+	require.NoError(t, DB.Create(&isolated).Error)
+	oldFile := filepath.Join(quotaDataSpoolDir(), "legacy.json")
+	require.NoError(t, os.WriteFile(oldFile, []byte("legacy"), 0600))
+	for range 2 {
+		require.NoError(t, migrateQuotaDataSchema(DB))
+		InitQuotaDataQueue()
+		require.NoError(t, activateQuotaDataQueue(ctx))
+	}
+	params := quotaDataTestEvent()
+	require.NoError(t, LogQuotaData(&params))
+	// A v1 worker scans all pending rows without a source predicate.
+	var oldPoll []string
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Where("state = ?", "pending").Pluck("event_id", &oldPoll).Error)
+	assert.Equal(t, []string{legacy.EventID}, oldPoll)
+	// A pre-upgrade v2 SQL row is still owned by v2. A v1 row with the
+	// same state must remain untouched.
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Where("source = ?", quotaSQLSource).Update("state", "pending").Error)
+	require.NoError(t, SaveQuotaDataCache())
+	server := useUserCacheMiniRedis(t)
+	t.Setenv("REDIS_CONN_STRING", "redis://"+server.Addr())
+	const oldStream = "quota_data:v1:events"
+	const group = "quota-data-writers-v1"
+	require.NoError(t, common.RDB.XGroupCreateMkStream(ctx, oldStream, group, "0-0").Err())
+	id, err := common.RDB.XAdd(ctx, &redis.XAddArgs{Stream: oldStream, Values: map[string]any{"event": "legacy"}}).Result()
+	require.NoError(t, err)
+	require.NoError(t, common.RDB.XReadGroup(ctx, &redis.XReadGroupArgs{Group: group, Consumer: "v1", Streams: []string{oldStream, ">"}, Count: 1, Block: -1}).Err())
+	InitQuotaDataQueue()
+	require.ErrorContains(t, activateQuotaDataQueue(ctx), "mode or partition count mismatch")
+	require.False(t, LocalAlertStatisticsReady())
+	// Recreate a fresh v2 deployment alongside the live v1 workers.
+	require.NoError(t, DB.Migrator().DropTable(&QuotaDataBatchCheckpoint{}))
+	for range 2 {
+		require.NoError(t, migrateQuotaDataSchema(DB))
+		InitQuotaDataQueue()
+		require.NoError(t, activateQuotaDataQueue(ctx))
+	}
+	require.NotNil(t, quotaQueue)
+	params.IsSettlementAdjustment, params.Quota = true, -30
+	params.EventID = uuid.NewString()
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, SaveQuotaDataCache())
+	InitQuotaDataQueue()
+	require.NoError(t, activateQuotaDataQueue(ctx))
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, SaveQuotaDataCache())
+	var retained []QuotaDataEventRecord
+	require.NoError(t, DB.Where("event_id IN ?", []string{legacy.EventID, isolated.EventID}).Find(&retained).Error)
+	assert.ElementsMatch(t, []QuotaDataEventRecord{legacy, isolated}, retained)
+	raw, err := os.ReadFile(oldFile)
+	require.NoError(t, err)
+	assert.Equal(t, "legacy", string(raw))
+	pending, err := common.RDB.XPending(ctx, oldStream, group).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, pending.Count)
+	assert.Equal(t, id, pending.Lower)
+	assert.EqualValues(t, 1, common.RDB.XLen(ctx, oldStream).Val())
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 70, row.Quota)
+	assert.Equal(t, 1, row.Count)
+	for _, sql := range recorder.statements {
+		require.NotContains(t, strings.ToLower(sql), table)
+	}
+	var receipts []legacyQuotaReceipt
+	require.NoError(t, savedDB.Table(table).Find(&receipts).Error)
+	assert.Equal(t, []legacyQuotaReceipt{history}, receipts)
+	require.NoError(t, savedDB.Migrator().DropTable(table, &QuotaDataEventRecord{}))
+	require.NoError(t, migrateQuotaDataSchema(DB))
+	InitQuotaDataQueue()
+	require.NoError(t, activateQuotaDataQueue(ctx))
+	require.NoError(t, SaveQuotaDataCache())
+	assert.False(t, savedDB.Migrator().HasTable(table))
+	assert.False(t, savedDB.Migrator().HasTable(&QuotaDataEventRecord{}))
+}
+
+func TestQuotaDataRedisConfiguration(t *testing.T) {
+	oldClient, oldEnabled, oldSync, prev := common.RDB, common.RedisEnabled, common.SyncFrequency, quotaQueue
+	resetQuotaDataState(t)
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	t.Cleanup(func() {
+		common.RDB, common.RedisEnabled, common.SyncFrequency, quotaQueue = oldClient, oldEnabled, oldSync, prev
+		quotaInitializing.Store(false)
+		resetQuotaDataState(t)
+	})
+	for _, url := range []string{"http://invalid", "redis://127.0.0.1:1/3"} {
+		t.Setenv("REDIS_CONN_STRING", url)
+		t.Setenv("QUOTA_DATA_REDIS_INGEST_ENABLED", "true")
+		common.RDB = nil
+		require.NoError(t, common.InitRedisClient())
+		if common.RDB != nil {
+			defer common.RDB.Close()
+		}
+		InitQuotaDataQueue()
+		require.Error(t, activateQuotaDataQueue(t.Context()), "configured Redis must not switch to SQL on error")
+		params := quotaDataTestEvent()
+		require.NoError(t, LogQuotaData(&params))
+		assert.False(t, LocalAlertStatisticsReady())
+		require.Error(t, SaveQuotaDataCache())
+		var count int64
+		require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Count(&count).Error)
+		assert.Zero(t, count)
+	}
+}
+
+func TestQuotaDataRedisNoEviction(t *testing.T) {
+	q := testQuotaQueue(t, "TEST_REDIS_CAPACITY_URL")
+	ctx := t.Context()
+	client := q.client
+	policy, err := client.ConfigGet(ctx, "maxmemory-policy").Result()
+	require.NoError(t, err)
+	require.Equal(t, "noeviction", policy[1])
+	config, err := client.ConfigGet(ctx, "maxmemory").Result()
+	require.NoError(t, err)
+	original := fmt.Sprint(config[1])
+	t.Cleanup(func() { require.NoError(t, client.ConfigSet(context.Background(), "maxmemory", original).Err()) })
+	params := quotaDataTestEvent()
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, client.ConfigSet(ctx, "maxmemory", "1").Err())
+	require.NoError(t, LogQuotaData(&params))
+	assert.False(t, LocalAlertStatisticsReady())
+	require.NoError(t, client.ConfigSet(ctx, "maxmemory", original).Err())
+	require.NoError(t, SaveQuotaDataCache())
+	assert.True(t, LocalAlertStatisticsReady())
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 200, row.Quota)
+	assert.Equal(t, 2, row.Count)
+}
+
+// Run seed and recover against the same disposable SQLite file, restarting
+// the AOF-enabled Redis process between runs. No in-process state survives.
+func TestQuotaDataRedisRestart(t *testing.T) {
+	url, prefix, phase := os.Getenv("TEST_REDIS_RESTART_URL"), os.Getenv("TEST_REDIS_RESTART_KEY"), os.Getenv("TEST_REDIS_RESTART_PHASE")
+	if url == "" {
+		t.Skip("disposable restart fixture not configured")
+	}
+	require.True(t, strings.HasPrefix(prefix, "test:quota-data:"))
+	path := os.Getenv("TEST_REDIS_RESTART_DB")
+	require.NotEmpty(t, path)
+	if phase == "seed" {
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	} else {
+		require.Equal(t, "recover", phase)
+		_, err := os.Stat(path)
+		require.NoError(t, err)
+	}
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	oldDB, oldQueue := DB, quotaQueue
+	DB = db
+	t.Cleanup(func() {
+		DB, quotaQueue = oldDB, oldQueue
+		require.NoError(t, sqlDB.Close())
+	})
+	options, err := redis.ParseURL(url)
+	require.NoError(t, err)
+	client := redis.NewClient(options)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	q := newQuotaRedisQueue(client, prefix)
+	t.Setenv("REDIS_CONN_STRING", url)
+	t.Setenv("QUOTA_DATA_REDIS_INGEST_ENABLED", "true")
+	require.NoError(t, migrateQuotaDataSchema(db))
+	require.NoError(t, db.AutoMigrate(&CliendUserQuota{}))
+	ctx := t.Context()
+	params := quotaDataTestEvent()
+	params.EventID = QuotaDataActionID("restart", prefix)
+	p := quotaPartition(params.EventID)
+	require.NoError(t, q.initialize(ctx))
+	quotaQueue = q
+	if phase == "seed" {
+		require.NoError(t, LogQuotaData(&params))
+		_, target, err := q.freeze(ctx, p, true)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, target)
+		return
+	}
+	// Recover the pre-crash batch before a retry could conceal its loss.
+	require.NoError(t, SaveQuotaDataCache())
+	var row QuotaData
+	require.NoError(t, db.First(&row).Error)
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, SaveQuotaDataCache())
+	require.NoError(t, db.First(&row).Error)
+	assert.Equal(t, 100, row.Quota)
+	assert.Equal(t, 1, row.Count)
+	var uid CliendUserQuota
+	require.NoError(t, db.First(&uid).Error)
+	assert.Equal(t, 100, uid.UsedQuota)
+	keys := []string{q.key(p) + ":seen:" + params.EventID}
+	for i := range quotaPartitions {
+		keys = append(keys, q.key(i+1))
+	}
+	require.NoError(t, client.Del(ctx, keys...).Err())
+}
+
+func TestQuotaDataRedisAlertsAndMonthlyBudget(t *testing.T) {
+	q := testQuotaQueue(t, "TEST_REDIS_URL")
+	if !DB.Migrator().HasTable(&Option{}) {
+		require.NoError(t, DB.AutoMigrate(&Option{}))
+		t.Cleanup(func() { require.NoError(t, DB.Migrator().DropTable(&Option{})) })
+	}
+	oldExport, oldAlerts := common.DataExportEnabled, common.AlertingEnabled
+	common.DataExportEnabled, common.AlertingEnabled = true, true
+	t.Cleanup(func() {
+		common.DataExportEnabled, common.AlertingEnabled = oldExport, oldAlerts
+		AlertIngress.Discard()
+	})
+	params := quotaDataTestEvent()
+	params.ProjectName, params.PlanId = "", 0
+	params.ClientUserId = uuid.NewString()
+	params.CreatedAt = common.GetTimestamp()
+	used, err := getMonthlyNonProjectQuotaCached(params.ClientUserId, 1000)
+	require.NoError(t, err)
+	require.Zero(t, used)
+	params.EventID = QuotaDataActionID("test", "0")
+	require.NoError(t, LogQuotaData(&params))
+	adjustment := params
+	adjustment.EventID = QuotaDataActionID("test", "1")
+	adjustment.IsSettlementAdjustment, adjustment.Quota = true, -30
+	require.NoError(t, LogQuotaData(&adjustment))
+	p := quotaPartition(params.EventID)
+	_, target, err := q.freeze(t.Context(), p, true)
+	require.NoError(t, err)
+	batch, err := q.read(t.Context(), p, target)
+	require.NoError(t, err)
+	require.NotNil(t, batch)
+	require.NoError(t, batch.commit(t.Context()))
+	require.NoError(t, SaveQuotaDataCache())
+	ready, err := AlertStatisticsReady(t.Context(), params.CreatedAt)
+	require.NoError(t, err)
+	require.True(t, ready)
+	used, err = getMonthlyNonProjectQuotaCached(params.ClientUserId, 1000)
+	require.NoError(t, err)
+	assert.EqualValues(t, 70, used)
+	var facts []AlertObservation
+	AlertIngress.Drain(time.Now(), func(fact AlertObservation) { facts = append(facts, fact) })
+	require.Len(t, facts, 2)
+	for i, input := range []*LogQuotaDataCache{&params, &adjustment} {
+		event, err := newQuotaDataEvent(input)
+		require.NoError(t, err)
+		assert.Equal(t, AlertUsageObservation(event), facts[i])
+	}
+	common.DataExportEnabled = false
+	params.EventID = uuid.NewString()
+	require.NoError(t, LogQuotaData(&params))
+	require.NoError(t, SaveQuotaDataCache())
+	facts = nil
+	AlertIngress.Drain(time.Now(), func(fact AlertObservation) { facts = append(facts, fact) })
+	require.Len(t, facts, 1)
+	assert.Equal(t, params.EventID, facts[0].SourceID)
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 70, row.Quota)
+	assert.Equal(t, 1, row.Count)
+}
+
+func TestQuotaDataAmbiguousAndRejectedDeliveries(t *testing.T) {
+	testQuotaQueue(t, "TEST_REDIS_URL")
+	export := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = export })
+	params := quotaDataTestEvent()
+	params.EventID = uuid.NewString()
+	event, err := newQuotaDataEvent(&params)
+	require.NoError(t, err)
+	payload, err := common.Marshal(event)
+	require.NoError(t, err)
+	require.NoError(t, spoolQuotaDataEvent(payload, time.Now().Add(-quotaDataWindow), false))
+	require.NoError(t, SaveQuotaDataCache())
+	var count int64
+	require.NoError(t, DB.Model(&QuotaData{}).Count(&count).Error)
+	assert.Zero(t, count, "a stale uncertain submission cannot be automatically billed again")
+	params.EventID = uuid.NewString()
+	recordSettledQuotaData(&params)
+	params.Quota++
+	recordSettledQuotaData(&params)
+	require.NoError(t, SaveQuotaDataCache())
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 100, row.Quota)
+	assert.Equal(t, 1, row.Count)
+	files, err := os.ReadDir(quotaDataSpoolDir())
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	for _, file := range files {
+		require.True(t, strings.HasSuffix(file.Name(), ".quarantined"))
+	}
+	assert.False(t, LocalAlertStatisticsReady())
+}
+
+func TestQuotaDataStartupRetry(t *testing.T) {
+	resetQuotaDataState(t)
+	server := useUserCacheMiniRedis(t)
+	t.Setenv("REDIS_CONN_STRING", "redis://"+server.Addr())
+	t.Setenv("QUOTA_DATA_REDIS_INGEST_ENABLED", "true")
+	dir := t.TempDir()
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", dir)
+	prev := quotaQueue
+	t.Cleanup(func() {
+		quotaQueue = prev
+		quotaInitializing.Store(false)
+		resetQuotaDataState(t)
+	})
+
+	// The first updated node may start before the master has installed
+	// the checkpoint table. It must not send these events to v1 or SQL.
+	require.NoError(t, DB.Migrator().DropTable(&QuotaDataBatchCheckpoint{}))
+	t.Cleanup(func() { require.NoError(t, DB.AutoMigrate(&QuotaDataBatchCheckpoint{})) })
+	InitQuotaDataQueue()
+	require.Error(t, activateQuotaDataQueue(t.Context()))
+	params := quotaDataTestEvent()
+	params.EventID = uuid.NewString()
+	refund := params
+	refund.EventID, refund.IsSettlementAdjustment, refund.Quota = uuid.NewString(), true, -30
+	for _, p := range []*LogQuotaDataCache{&params, &refund, &params} {
+		require.NoError(t, LogQuotaData(p))
+	}
+	assert.False(t, LocalAlertStatisticsReady())
+	require.Error(t, SaveQuotaDataCache())
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+	old := time.Now().Add(-2 * quotaDataWindow)
+	for _, f := range files {
+		assert.False(t, strings.HasSuffix(f.Name(), ".json"), "v1 would claim this file")
+		require.NoError(t, os.Chtimes(filepath.Join(dir, f.Name()), old, old))
+	}
+	var count int64
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Count(&count).Error)
+	assert.Zero(t, count)
+	require.Empty(t, server.Keys())
+
+	// Simulate a new process over the same volume. The first worker attempt
+	// fails, then it must notice the migration without another API restart.
+	InitQuotaDataQueue()
+	blocked := make(chan struct{})
+	var once sync.Once
+	const cb = "test:quota_startup_retry"
+	require.NoError(t, DB.Callback().Query().After("gorm:query").Register(cb, func(tx *gorm.DB) {
+		if tx.Statement.Table == "quota_data_batch_checkpoints" && tx.Error != nil {
+			once.Do(func() { close(blocked) })
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, DB.Callback().Query().Remove(cb)) })
+	ctx, cancel := context.WithCancel(t.Context())
+	done := StartQuotaDataWorkers(ctx)
+	defer func() { cancel(); <-done }()
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not attempt initialization")
+	}
+	require.NoError(t, migrateQuotaDataSchema(DB))
+	require.Eventually(t, LocalAlertStatisticsReady, 6*time.Second, 20*time.Millisecond)
+	cancel()
+	<-done
+	require.NoError(t, SaveQuotaDataCache())
+	require.NoError(t, LogQuotaData(&refund))
+	require.NoError(t, SaveQuotaDataCache())
+	var row QuotaData
+	require.NoError(t, DB.First(&row).Error)
+	assert.Equal(t, 70, row.Quota)
+	assert.Equal(t, 1, row.Count)
+	assert.Equal(t, 15, row.TokenUsed)
+	var uid CliendUserQuota
+	require.NoError(t, DB.First(&uid).Error)
+	assert.Equal(t, 70, uid.UsedQuota)
+	require.NoError(t, DB.Model(&QuotaDataEventRecord{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestQuotaDataRollingAlertReadiness(t *testing.T) {
+	resetQuotaDataState(t)
+	server := useUserCacheMiniRedis(t)
+	t.Setenv("QUOTA_DATA_SPOOL_DIR", t.TempDir())
+	t.Setenv("REDIS_CONN_STRING", "redis://"+server.Addr())
+	t.Setenv("QUOTA_DATA_REDIS_INGEST_ENABLED", "true")
+	oldExport, prev := common.DataExportEnabled, quotaQueue
+	common.DataExportEnabled = true
+	t.Cleanup(func() {
+		common.DataExportEnabled, quotaQueue = oldExport, prev
+		quotaInitializing.Store(false)
+		resetQuotaDataState(t)
+	})
+	if !DB.Migrator().HasTable(&Option{}) {
+		require.NoError(t, DB.AutoMigrate(&Option{}))
+		t.Cleanup(func() { require.NoError(t, DB.Migrator().DropTable(&Option{})) })
+	}
+	ctx := t.Context()
+	legacy := QuotaDataEventRecord{EventID: uuid.NewString(), State: "quarantined", Source: "quota_data:v1:events", CreatedAt: 3600}
+	require.NoError(t, DB.Create(&legacy).Error)
+	InitQuotaDataQueue()
+	require.NoError(t, activateQuotaDataQueue(ctx))
+	ready, err := AlertStatisticsReady(ctx, 3600_000)
+	require.NoError(t, err)
+	assert.False(t, ready, "the affected window is incomplete")
+	ready, err = AlertStatisticsReady(ctx, 7200_000)
+	require.NoError(t, err)
+	require.True(t, ready, "historical quarantine does not invalidate later windows")
+	id, err := common.RDB.XAdd(ctx, &redis.XAddArgs{Stream: legacy.Source, Values: map[string]any{"event": "v1"}}).Result()
+	require.NoError(t, err)
+	ready, err = AlertStatisticsReady(ctx, 7200_000)
+	require.NoError(t, err)
+	assert.False(t, ready)
+	require.NoError(t, common.RDB.XDel(ctx, legacy.Source, id).Err())
+	ready, err = AlertStatisticsReady(ctx, 7200_000)
+	require.NoError(t, err)
+	assert.True(t, ready)
+}
+
+func testUIDConsumptionRefund(t *testing.T) {
+	ctx := t.Context()
+	resetQuotaDataState(t)
+	oldLogs, oldType := LOG_DB, common.LogDatabaseType()
+	LOG_DB = DB
+	common.SetLogDatabaseType(common.MainDatabaseType())
+	initCol()
+	t.Cleanup(func() { LOG_DB = oldLogs; common.SetLogDatabaseType(oldType); initCol() })
+	models := []any{&Project{}, &ProjectAllocation{}, &Log{}}
+	for _, m := range models {
+		require.False(t, DB.Migrator().HasTable(m))
+	}
+	require.NoError(t, DB.AutoMigrate(models...))
+	t.Cleanup(func() { require.NoError(t, DB.Migrator().DropTable(models...)) })
+	const unit = 500000
+	now := common.GetTimestamp()
+	month := common.BillingMonthStartUnix(now)
+	old := common.BillingMonthStartUnix(month - 1)
+	uid := CliendUserQuota{ClientUserId: "100", FixedQuota: 300, UsedQuota: 500 * unit}
+	require.NoError(t, DB.Create(&uid).Error)
+	project := Project{ProjectName: "A", ActivePlanId: 7}
+	require.NoError(t, DB.Create(&project).Error)
+	alloc := ProjectAllocation{ClientUserId: "100", ProjectId: project.Id, PlanId: 3, AllocatedQuota: 200, UsedQuota: 200 * unit}
+	other := ProjectAllocation{ClientUserId: "100", ProjectId: project.Id, PlanId: 7, AllocatedQuota: 500, UsedQuota: 100}
+	foreign := ProjectAllocation{ClientUserId: "200", ProjectId: project.Id, PlanId: 3, AllocatedQuota: 300, UsedQuota: 200 * unit}
+	for _, a := range []*ProjectAllocation{&alloc, &other, &foreign} {
+		require.NoError(t, DB.Create(a).Error)
+	}
+	// No consumption logs exist. Only the first day of each month has usage.
+	seed := func(ts int64, amount int, project string, plan int) QuotaData {
+		event := quotaDataTestEvent()
+		event.ClientUserId, event.ProjectName, event.PlanId, event.Quota = "100", project, plan, amount
+		row := quotaDataDelta(&event, ts)
+		require.NoError(t, DB.Create(row).Error)
+		return *row
+	}
+	personal := seed(month, 300*unit, "", 0)
+	proj := seed(month, 200*unit, "A", 3)
+	past := seed(old, 200*unit, "", 0)
+	ok, err := CheckClientUserNonProjectBudget("100")
+	require.NoError(t, err)
+	require.False(t, ok)
+	req := RefundRequest{UID: "100", CreatedAt: now, AmountUSD: "100", Reason: "private note"}
+	for _, invalid := range []int64{-1, 0, now + 86400} {
+		bad := req
+		bad.CreatedAt = invalid
+		_, err := PreviewUIDRefund(ctx, bad, 1)
+		assert.ErrorIs(t, err, ErrRefundTime)
+	}
+	for _, invalid := range []string{"", "0", "-1", "300.01", "0.000001", "NaN", "1e9", "999999999999"} {
+		bad := req
+		bad.AmountUSD = invalid
+		_, err := PreviewUIDRefund(ctx, bad, 1)
+		assert.ErrorIs(t, err, ErrRefundAmount)
+	}
+	bad := req
+	bad.AllocationID = foreign.Id
+	_, err = PreviewUIDRefund(ctx, bad, 1)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	plan, err := PreviewUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 300*unit, plan.ScopeUsed)
+	assert.EqualValues(t, 400*unit, plan.MonthlyUsed-int64(plan.Refund.RefundQuota))
+	req.RefundNo = plan.Refund.RefundNo
+	_, err = CommitUIDRefund(ctx, req, 2)
+	require.ErrorIs(t, err, ErrRefundUnavailable)
+	changed := req
+	changed.CreatedAt = old + 86400
+	_, err = CommitUIDRefund(ctx, changed, 1)
+	require.ErrorIs(t, err, ErrRefundUnavailable)
+	for i := range 2 {
+		receipt, err := CommitUIDRefund(ctx, req, 1)
+		require.NoError(t, err)
+		assert.Equal(t, i > 0, receipt.Replayed)
+		assert.Equal(t, 100*unit, receipt.Total)
+	}
+	require.NoError(t, DB.AutoMigrate(&UIDConsumptionRefund{}))
+	require.NoError(t, DB.First(&uid, uid.Id).Error)
+	assert.Equal(t, 400*unit, uid.UsedQuota)
+	ok, err = CheckClientUserNonProjectBudget("100")
+	require.NoError(t, err)
+	assert.True(t, ok)
+	var count int64
+	require.NoError(t, DB.Model(&UIDConsumptionRefund{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+
+	// The requested allocation is historical. Never substitute the active plan.
+	req.AllocationID, req.AmountUSD = alloc.Id, "40"
+	plan, err = PreviewUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 200*unit, plan.ScopeUsed)
+	req.RefundNo = plan.Refund.RefundNo
+	require.NoError(t, DB.Model(&alloc).Update("used_quota", 0).Error)
+	_, err = CommitUIDRefund(ctx, req, 1)
+	require.ErrorIs(t, err, ErrRefundAmount)
+	require.NoError(t, DB.Model(&alloc).Update("used_quota", 200*unit).Error)
+	// A log insert failure in shared storage must roll back all four writes.
+	require.NoError(t, DB.Callback().Create().Before("gorm:create").Register("test:fail_uid_log", func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" {
+			tx.AddError(errors.New("failed refund log insert"))
+		}
+	}))
+	_, err = CommitUIDRefund(ctx, req, 1)
+	require.Error(t, err)
+	require.NoError(t, DB.Callback().Create().Remove("test:fail_uid_log"))
+	require.NoError(t, DB.Model(&UIDConsumptionRefund{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	require.NoError(t, DB.First(&alloc, alloc.Id).Error)
+	assert.Equal(t, 200*unit, alloc.UsedQuota)
+	_, err = CommitUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	require.NoError(t, DB.First(&alloc, alloc.Id).Error)
+	assert.Equal(t, 160*unit, alloc.UsedQuota)
+	require.NoError(t, DB.First(&other, other.Id).Error)
+	assert.Equal(t, 100, other.UsedQuota)
+	require.NoError(t, DB.First(&foreign, foreign.Id).Error)
+	assert.Equal(t, 200*unit, foreign.UsedQuota)
+	used, err := GetMonthlyNonProjectQuota("100", month)
+	require.NoError(t, err)
+	assert.EqualValues(t, 200*unit, used)
+	// Backdate to a day without any traffic. Preserve the actual operation time.
+	req = RefundRequest{UID: "100", CreatedAt: old + 10*86400 + 7273, AmountUSD: "50", Reason: "past month"}
+	plan, err = PreviewUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 200*unit, plan.MonthlyUsed)
+	req.RefundNo = plan.Refund.RefundNo
+	_, err = CommitUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	var record UIDConsumptionRefund
+	require.NoError(t, DB.Where("refund_no = ?", req.RefundNo).Take(&record).Error)
+	assert.Equal(t, req.CreatedAt, record.CreatedAt)
+	assert.GreaterOrEqual(t, record.OperatedAt, now)
+	var log Log
+	require.NoError(t, LOG_DB.Where("request_id = ?", record.LogRequestID).Take(&log).Error)
+	assert.Equal(t, req.CreatedAt, log.CreatedAt)
+	assert.Equal(t, LogTypeRefund, log.Type)
+	assert.Equal(t, -50*unit, log.Quota)
+	assert.Empty(t, log.UserId)
+	assert.NotContains(t, log.Other+log.Content, req.Reason)
+	for _, input := range []QuotaData{personal, proj, past} {
+		var actual QuotaData
+		require.NoError(t, DB.First(&actual, input.Id).Error)
+		assert.Equal(t, input, actual)
+	}
+	// Repeated credits for the same hour accumulate without adding counters.
+	req.CreatedAt++
+	req.AmountUSD = "10"
+	plan, err = PreviewUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 150*unit, plan.ScopeUsed)
+	req.RefundNo = plan.Refund.RefundNo
+	_, err = CommitUIDRefund(ctx, req, 1)
+	require.NoError(t, err)
+	var rows []QuotaData
+	hour := req.CreatedAt - req.CreatedAt%3600
+	require.NoError(t, DB.Where("created_at = ?", hour).Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, QuotaData{Id: rows[0].Id, BucketKey: rows[0].BucketKey, CreatedAt: hour, ClientUserId: "100", ClientScenairo: "UIDRefund", Quota: -60 * unit}, rows[0])
+	// A 02:01 credit in Beijing must stay on the chosen day even if the
+	// database server uses UTC and the signed amount is the day's only entry.
+	day := old + 10*86400
+	stats, err := GetQuotaDataStatistics(day, day+86399, "", "100", "", false, true, false, 0, "", nil, 0, 0, []string{"100"}, nil)
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	assert.Equal(t, time.Unix(day, 0).In(time.FixedZone("UTC+8", 8*3600)).Format(time.DateOnly), stats[0].Date)
+	assert.Equal(t, -60.0, stats[0].TotalQuota)
+	assert.Zero(t, stats[0].TotalCount)
+	require.NoError(t, DB.First(&uid, uid.Id).Error)
+	assert.Equal(t, 360*unit, uid.UsedQuota)
+
+	// Competing operators choose different dates in the same month.
+	requests := [2]RefundRequest{req, req}
+	for i := range requests {
+		requests[i].CreatedAt += int64(i) * 86400
+		requests[i].AmountUSD = "100"
+		plan, err = PreviewUIDRefund(ctx, requests[i], i+1)
+		require.NoError(t, err)
+		requests[i].RefundNo = plan.Refund.RefundNo
+	}
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Go(func() { _, err := CommitUIDRefund(ctx, requests[i], i+1); errs <- err })
+	}
+	wg.Wait()
+	assert.NotEqual(t, <-errs == nil, <-errs == nil)
+	req.AmountUSD = "41"
+	_, err = PreviewUIDRefund(ctx, req, 1)
+	assert.ErrorIs(t, err, ErrRefundAmount)
+	if dsn := os.Getenv("TEST_CLICKHOUSE_DSN"); dsn != "" {
+		ch, err := gorm.Open(clickhouse.Open(dsn), &gorm.Config{})
+		require.NoError(t, err)
+		conn, err := ch.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		require.False(t, ch.Migrator().HasTable(&Log{}))
+
+		t.Cleanup(func() { require.NoError(t, ch.Migrator().DropTable(&Log{})) })
+		LOG_DB = ch
+		common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+		initCol()
+		for range 2 {
+			require.NoError(t, migrateClickHouseLogDB())
+		}
+		req.AmountUSD = "1"
+		plan, err = PreviewUIDRefund(ctx, req, 1)
+		require.NoError(t, err)
+		req.RefundNo = plan.Refund.RefundNo
+		// Fail log insertion after a successful accounting transaction.
+		require.NoError(t, ch.Callback().Create().Before("gorm:create").Register("test:fail_delivery", func(tx *gorm.DB) {
+			tx.AddError(errors.New("log database unavailable"))
+		}))
+		receipt, err := CommitUIDRefund(ctx, req, 1)
+		require.NoError(t, err)
+		assert.True(t, receipt.LogPending)
+		require.NoError(t, ch.Callback().Create().Remove("test:fail_delivery"))
+		require.NoError(t, deliverUIDRefundLogs(ctx, req.RefundNo))
+		receipt, err = CommitUIDRefund(ctx, req, 1)
+		require.NoError(t, err)
+		assert.True(t, receipt.Replayed)
+		assert.False(t, receipt.LogPending)
+		// Simulate a lost acknowledgement after a successful insert.
+		require.NoError(t, DB.Model(&UIDConsumptionRefund{}).Where("refund_no = ?", req.RefundNo).Update("logged_at", 0).Error)
+		require.NoError(t, deliverUIDRefundLogs(ctx, req.RefundNo))
+		require.NoError(t, ch.Model(&Log{}).Where("quota = ?", -unit).Count(&count).Error)
+		assert.EqualValues(t, 1, count)
 	}
 }

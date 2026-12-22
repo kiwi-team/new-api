@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -27,6 +28,7 @@ import (
 )
 
 func TestConsumeResponsesQuotaRecordsCapturedRequestAndResponse(t *testing.T) {
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousRedisEnabled := common.RedisEnabled
 	previousLogConsumeEnabled := common.LogConsumeEnabled

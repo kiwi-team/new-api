@@ -132,7 +132,7 @@ func TestRedisBatchReservePersistsAuthoritativeBalanceImmediately(t *testing.T) 
 	assert.False(t, reserved)
 	assert.Equal(t, 2, getTokenFromDB(t, token.Id).RemainQuota)
 
-	batchUpdate()
+	FlushBatchUpdates()
 	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
 	reloadedToken := getTokenFromDB(t, token.Id)
 	assert.Equal(t, 2, reloadedToken.RemainQuota)
@@ -148,7 +148,7 @@ func TestBatchUpdateAccumulatesTwoMaximumRequestCharges(t *testing.T) {
 	require.NoError(t, DecreaseUserQuota(user.Id, common.MaxQuota, false))
 	require.NoError(t, DecreaseUserQuota(user.Id, common.MaxQuota, false))
 
-	batchUpdate()
+	FlushBatchUpdates()
 	assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
 }
 

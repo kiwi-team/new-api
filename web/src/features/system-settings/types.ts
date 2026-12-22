@@ -383,6 +383,9 @@ export type OperationsSettings = {
   WorkerValidKey: string
   WorkerAllowHttpImageRequestEnabled: boolean
   LogConsumeEnabled: boolean
+  SAVE_ERROR_LOG: boolean
+  SAVE_REQUEST_RESPONSE: boolean
+  SAVE_REQUEST_HEADERS: boolean
   UserLogQueryLimitDays: number
   'log_setting.user_export_enabled': boolean
   'log_setting.max_range_days': number

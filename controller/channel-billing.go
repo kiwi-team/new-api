@@ -160,27 +160,20 @@ func GetResponseBody(method, url string, channel *model.Channel, headers http.He
 	for k := range headers {
 		req.Header.Add(k, headers.Get(k))
 	}
-	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
-	if err != nil {
-		return nil, err
-	}
-	res, err := client.Do(req)
+	res, err := service.ChannelManagementRequest(channel, req)
 	if err != nil {
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
 		return nil, fmt.Errorf("status code: %d", res.StatusCode)
 	}
 	body, err := io.ReadAll(res.Body)
+	closeErr := res.Body.Close()
 	if err != nil {
 		return nil, err
 	}
-	err = res.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	return body, nil
+	return body, closeErr
 }
 
 func updateChannelCloseAIBalance(channel *model.Channel) (float64, error) {
@@ -715,10 +708,20 @@ func UpdateChannelBalance(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.CacheGetChannel(id)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	var channel *model.Channel
+	supplier := c.GetInt("role") == common.RoleChannelProvider
+	if supplier {
+		var ok bool
+		channel, ok = managedChannel(c, id, true)
+		if !ok {
+			return
+		}
+	} else {
+		channel, err = model.CacheGetChannel(id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := service.PluginOfChannel(channel)
@@ -728,8 +731,15 @@ func UpdateChannelBalance(c *gin.Context) {
 		}
 		_, detail, err := updatePluginChannelBalance(channel, plugin, false)
 		if err != nil {
-			common.ApiError(c, err)
+			if supplier {
+				common.ApiErrorT(c, "Failed to query balance")
+			} else {
+				common.ApiError(c, err)
+			}
 			return
+		}
+		if supplier && detail != nil {
+			detail.Keys, detail.Windows, detail.Error = nil, nil, ""
 		}
 		balance := channel.Balance
 		if detail != nil {
@@ -750,6 +760,17 @@ func UpdateChannelBalance(c *gin.Context) {
 		return
 	}
 	result, err := updateChannelBalance(channel)
+	if supplier {
+		if err != nil || result.RawResponse != "" {
+			common.ApiErrorT(c, "Failed to query balance")
+			return
+		}
+		if result.Detail != nil {
+			result.Detail.Keys = nil
+			result.Detail.Error = ""
+			result.Detail.Windows = nil
+		}
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

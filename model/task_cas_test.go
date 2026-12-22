@@ -60,7 +60,7 @@ func TestMain(m *testing.M) {
 		&Channel{},
 		&QuotaData{},
 		&QuotaDataEventRecord{},
-		&QuotaDataAppliedEvent{},
+		&QuotaDataBatchCheckpoint{},
 		&RateLimitBucket{},
 		&UsageAdjustment{},
 		&Ability{},
@@ -105,7 +105,7 @@ func truncateTables(t *testing.T) {
 		DB.Exec("DELETE FROM channels")
 		DB.Exec("DELETE FROM quota_data")
 		DB.Exec("DELETE FROM quota_data_events")
-		DB.Exec("DELETE FROM quota_data_applied_events")
+		DB.Exec("DELETE FROM quota_data_batch_checkpoints")
 		DB.Exec("DELETE FROM rate_limit_buckets")
 		DB.Exec("DELETE FROM usage_adjustments")
 		DB.Exec("DELETE FROM abilities")

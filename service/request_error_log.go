@@ -90,12 +90,12 @@ func RecordRequestError(c *gin.Context, apiErr *types.NewAPIError) {
 	if class := c.GetString(common.KeyRequestFailureClass); class != "" {
 		entry.Code = class
 	}
-	saveRequestError(c, entry, c.GetInt("channel_id"), c.GetString("channel_name"), c.GetString(common.UpstreamRequestIdKey), time.Since(state.started).Milliseconds(), !c.GetBool(common.KeyChannelRaceAttempt))
+	saveRequestError(c, entry, c.GetInt("channel_id"), c.GetString("channel_name"), common.GetResponseIDs(c), time.Since(state.started).Milliseconds(), !c.GetBool(common.KeyChannelRaceAttempt))
 }
 
 // RecordChannelErrorLog deliberately keeps every attempt, including repeated
 // failures on the same channel. Only the later terminal response is deduplicated.
-func RecordChannelErrorLog(c *gin.Context, channel types.ChannelError, apiErr *types.NewAPIError, elapsed int64, includeBody bool, upstreamRequestId string) {
+func RecordChannelErrorLog(c *gin.Context, channel types.ChannelError, apiErr *types.NewAPIError, elapsed int64, includeBody bool, ids common.ResponseIDs) {
 	if apiErr == nil {
 		return
 	}
@@ -105,7 +105,7 @@ func RecordChannelErrorLog(c *gin.Context, channel types.ChannelError, apiErr *t
 	if state.invalidToken {
 		return
 	}
-	saveRequestError(c, apiErr.ToOpenAIError(), channel.ChannelId, channel.ChannelName, upstreamRequestId, elapsed, includeBody)
+	saveRequestError(c, apiErr.ToOpenAIError(), channel.ChannelId, channel.ChannelName, ids, elapsed, includeBody)
 	state.recorded[requestErrorIdentity{channel.ChannelId, apiErr.StatusCode, string(apiErr.GetErrorCode()), apiErr.Error()}] = true
 }
 
@@ -192,8 +192,8 @@ func ClientError(c *gin.Context, apiErr *types.NewAPIError) *types.NewAPIError {
 	return &clientErr
 }
 
-func saveRequestError(c *gin.Context, apiErr types.OpenAIError, channelID int, channelName string, upstreamRequestId string, elapsed int64, includeBody bool) {
-	if !common.SaveErrorLog {
+func saveRequestError(c *gin.Context, apiErr types.OpenAIError, channelID int, channelName string, ids common.ResponseIDs, elapsed int64, includeBody bool) {
+	if !common.SaveErrorLog.Enabled() {
 		return
 	}
 	if apiErr.StatusCode == 0 {
@@ -220,7 +220,7 @@ func saveRequestError(c *gin.Context, apiErr types.OpenAIError, channelID int, c
 		}
 	}
 	var header []byte
-	if common.SaveRequestHeaders {
+	if common.SaveRequestHeaders.Enabled() {
 		headers := make(map[string]string)
 		_ = common.UnmarshalJsonStr(common.GetContextKeyString(c, constant.ContextKeyHeader), &headers)
 		common.RedactLogHeaders(headers)
@@ -236,12 +236,13 @@ func saveRequestError(c *gin.Context, apiErr types.OpenAIError, channelID int, c
 	}
 	if err := model.SaveErrorLog(c.GetInt("id"), channelID, channelName,
 		common.GetContextKeyString(c, constant.ContextKeyOriginalModel), apiErr, body,
-		c.GetHeader("Content-Type"), c.Request.URL.Path, c.GetString(common.RequestIdKey), upstreamRequestId, c.ClientIP(),
+		c.GetHeader("Content-Type"), c.Request.URL.Path, c.GetString(common.RequestIdKey), ids, c.ClientIP(),
 		common.GetContextKeyInt(c, constant.ContextKeyTokenId),
 		common.GetContextKeyString(c, constant.ContextKeyClientUserId),
 		common.GetContextKeyString(c, constant.ContextKeyClientScenairo),
 		common.GetContextKeyString(c, constant.ContextKeyExtra), string(header),
-		common.GetContextKeyString(c, constant.ContextKeyClaudeSessionId), max(elapsed, 0), includeBody, timing); err != nil {
+		common.GetContextKeyString(c, constant.ContextKeyClaudeSessionId),
+		max(elapsed, 0), includeBody, common.RequestBodySize(c), timing); err != nil {
 		logger.LogError(c, fmt.Sprintf("failed to record error_logs entry: %s; original error: %s", err, apiErr.Message))
 	}
 }

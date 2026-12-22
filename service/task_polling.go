@@ -594,7 +594,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	}
 	ctx, timingScope := common.BeginTimingOperationScope(ctx, "task_poll", task.TaskID)
 	defer timingScope.EndOperation()
-	common.AttachTimingScope(adaptor, ctx)
+	AttachChannelTaskScope(ctx, adaptor, ch)
 	snap := task.Snapshot()
 	resp, err := adaptor.FetchTask(baseURL, key, task, proxy)
 	if err != nil {
@@ -607,7 +607,8 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	}
 	videoStore, ok := adaptor.(interface{ RequiresStoredVideo() bool })
 	storeVideo := ok && videoStore.RequiresStoredVideo()
-	if !storeVideo {
+	allowGenericResponse := !storeVideo && task.Platform != constant.TaskPlatformSeedWorld
+	if allowGenericResponse {
 		logger.LogDebug(ctx, "updateVideoSingleTask response: %s", responseBody)
 	}
 
@@ -628,7 +629,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	taskResult := &relaycommon.TaskInfo{}
 	// try parse as New API response format
 	var responseItems taskdto.TaskResponse[model.Task]
-	if !storeVideo && common.Unmarshal(responseBody, &responseItems) == nil && responseItems.IsSuccess() {
+	if allowGenericResponse && common.Unmarshal(responseBody, &responseItems) == nil && responseItems.IsSuccess() {
 		logger.LogDebug(ctx, "updateVideoSingleTask parsed as new api response format: %+v", responseItems)
 		t := responseItems.Data
 		taskResult.TaskID = t.TaskID
@@ -653,6 +654,17 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if classifyPollHTTP(resp.StatusCode) == pollClassOtherClient && isNonTerminalPollStatus(parsedStatus) {
 		return recordPollFailure(ctx, adaptor, task, snap.Status, pollClassUnrecognized, resp.StatusCode, unrecognizedPollDetail(taskResult.Reason, responseBody))
 	}
+	if parsedStatus == model.TaskStatusSuccess && !task.PrivateData.BillingPending && taskResult.Url == "" && taskResult.RemoteUrl != "" {
+		taskResult.Url = MaterializeRemoteTaskVideo(ctx, task, taskResult.RemoteUrl, ch.GetBaseURL(), key)
+	}
+	return ApplyTaskPollResult(ctx, adaptor, task, taskResult, responseBody)
+}
+
+// ApplyTaskPollResult shares the terminal CAS and the pending-usage claim
+// between background polling and native queries that observe completion.
+func ApplyTaskPollResult(ctx context.Context, adaptor TaskPollingAdaptor, task *model.Task, taskResult *relaycommon.TaskInfo, responseBody []byte) error {
+	snap := task.Snapshot()
+	parsedStatus := model.TaskStatus(taskResult.Status)
 	if task.Status == model.TaskStatusSuccess && task.PrivateData.BillingPending {
 		if parsedStatus != model.TaskStatusSuccess || taskResult.BillingPending || len(taskResult.UsageFacts) == 0 {
 			return retryPendingTaskBilling(ctx, task)
@@ -671,7 +683,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 			result, _, evalErr := EvaluateTaskCompletionUsage(bc.TieredSnapshot, taskResult.UsageFacts)
 			if evalErr == nil && task.Quota == result.ActualQuotaAfterGroup {
 				task.PrivateData.BillingReview = false
-				_, err = task.UpdateWithStatus(model.TaskStatusSuccess)
+				_, err := task.UpdateWithStatus(model.TaskStatusSuccess)
 				return err
 			}
 		}
@@ -705,23 +717,20 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		if task.FinishTime == 0 {
 			task.FinishTime = now
 		}
-		if taskResult.Url == "" && taskResult.RemoteUrl != "" {
-			taskResult.Url = MaterializeRemoteTaskVideo(ctx, task, taskResult.RemoteUrl, ch.GetBaseURL(), key)
-		}
 		if strings.HasPrefix(taskResult.Url, "data:") {
 			// data: URI (e.g. Vertex base64 encoded video) — keep in Data, not in ResultURL
 			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		} else if taskResult.Url != "" {
 			// Direct upstream URL (e.g. Kling, Ali, Doubao, etc.)
 			task.PrivateData.ResultURL = taskResult.Url
-		} else {
+		} else if task.Platform != constant.TaskPlatformSeedWorld {
 			// No URL from adaptor — construct proxy URL using public task ID
 			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		}
 		shouldFinalizeBilling = true
 		task.PrivateData.BillingPending = taskResult.BillingPending
 	case model.TaskStatusFailure:
-		logger.LogJson(ctx, common.LogText("Task %s failed", taskId), task)
+		logger.LogJson(ctx, common.LogText("Task %s failed", task.GetUpstreamTaskID()), task)
 		task.Status = model.TaskStatusFailure
 		task.Progress = taskcommon.ProgressComplete
 		if task.FinishTime == 0 {
@@ -741,7 +750,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 		won, err := task.UpdateWithStatus(snap.Status)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))
-			shouldFinalizeBilling = false
+			return err
 		} else if !won {
 			logger.LogWarn(ctx, common.LogText("Task %s CAS lost or no-op update, skip billing", task.TaskID))
 			shouldFinalizeBilling = false
@@ -749,6 +758,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	} else if !snap.Equal(task.Snapshot()) {
 		if _, err := task.UpdateWithStatus(snap.Status); err != nil {
 			logger.LogError(ctx, common.LogText("Failed to update task %s: %s", task.TaskID, err.Error()))
+			return err
 		}
 	} else {
 		// No changes, skip update

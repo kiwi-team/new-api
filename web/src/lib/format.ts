@@ -55,6 +55,21 @@ export function formatBytes(
   return `${Intl.NumberFormat(locales, { maximumFractionDigits: 1 }).format(value)} ${BYTE_UNITS[unit]}`
 }
 
+/** Match the gateway's 1024-based request body limit. */
+export function formatRequestBodySize(
+  bytes: number | null | undefined,
+  locales?: Intl.LocalesArgument
+): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
+  const inMB = bytes >= 1024 * 1024
+  const value = bytes / (inMB ? 1024 * 1024 : 1024)
+  const formatted = Intl.NumberFormat(locales, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value)
+  return `${formatted} ${inMB ? 'MB' : 'KB'}`
+}
+
 export function formatCompactNumber(
   value: number | null | undefined,
   locales?: Intl.LocalesArgument

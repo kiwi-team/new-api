@@ -28,7 +28,8 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
-import { formatTimestampToDate } from '@/lib/format'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatRequestBodySize, formatTimestampToDate } from '@/lib/format'
 
 import { getErrorLogBody, getErrorLogHeader, getErrorLogTiming } from '../api'
 import { formatUseTime, parseErrorLogExtra } from '../lib'
@@ -86,7 +87,8 @@ export function ErrorLogDetailSheet({
   onOpenChange,
   canViewHeader,
 }: ErrorLogDetailSheetProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const logId = log?.id
 
   // Body and headers are heavy, so they load only once the row is opened.
@@ -138,6 +140,10 @@ export function ErrorLogDetailSheet({
               value={formatUseTime(log.use_time_ms)}
             />
             <Field
+              label={t('Request body size')}
+              value={formatRequestBodySize(log.request_body_size, locale)}
+            />
+            <Field
               label={t('Request ID')}
               value={
                 log.request_id ? <IdWithCopy value={log.request_id} /> : '-'
@@ -147,6 +153,18 @@ export function ErrorLogDetailSheet({
               <Field
                 label={t('Upstream Request ID')}
                 value={<IdWithCopy value={log.upstream_request_id} />}
+              />
+            )}
+            {log.message_id && (
+              <Field
+                label={t('Message ID')}
+                value={<IdWithCopy value={log.message_id} />}
+              />
+            )}
+            {canViewHeader && log.upstream_message_id && (
+              <Field
+                label={t('Upstream Message ID')}
+                value={<IdWithCopy value={log.upstream_message_id} />}
               />
             )}
             {canViewHeader && <Field label={t('IP')} value={log.ip || '-'} />}

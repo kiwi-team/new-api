@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 
 	"github.com/gin-gonic/gin"
@@ -63,11 +64,7 @@ func TestTaskRequestLogBody(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.saveEnabled {
-				t.Setenv("SAVE_REQUEST_RESPONSE", "true")
-			} else {
-				t.Setenv("SAVE_REQUEST_RESPONSE", "")
-			}
+			testutil.SetLogOption(t, common.SaveRequestResponse, tc.saveEnabled)
 
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(tc.body))

@@ -23,6 +23,7 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -34,10 +35,13 @@ import type { Channel } from '../types'
 /** Whether the user may read the plugin options, which only binding needs. */
 function useCanBindTaskPlugins() {
   const user = useAuthStore((s) => s.auth.user)
-  return hasPermission(
-    user,
-    ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
-    ADMIN_PERMISSION_ACTIONS.BIND
+  return (
+    user?.role === ROLE.CHANNEL_PROVIDER ||
+    hasPermission(
+      user,
+      ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
+      ADMIN_PERMISSION_ACTIONS.BIND
+    )
   )
 }
 

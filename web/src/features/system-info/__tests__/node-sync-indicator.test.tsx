@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
@@ -50,7 +57,7 @@ function syncData(nodes: NodeSyncNode[]): NodeSync {
     topics: ['options', 'plugins', 'search_index'].map((topic) => ({
       topic,
       revision: 1,
-      updated_at: 1730650000,
+      updated_at: Math.floor(Date.now() / 1000),
       updated_by: 'node-a',
     })),
     nodes,
@@ -72,6 +79,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   useAuthStore.getState().auth.setUser(null)
   vi.restoreAllMocks()
 })
@@ -196,6 +204,108 @@ test('a user other than root sends no request and sees nothing', async () => {
   await Promise.resolve()
   expect(api.get).not.toHaveBeenCalled()
   expect(screen.queryByRole('button')).toBeNull()
+})
+
+test('a hidden single-node indicator does not keep polling an unsynced topic', async () => {
+  vi.useFakeTimers()
+  response = syncData([node('node-a', { options: lagging })])
+  const client = renderIndicator(['options'], createAppQueryClient())
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+  expect(api.get).toHaveBeenCalledTimes(1)
+  client.clear()
+})
+
+test('fast polling slows down when a recent update remains stuck', async () => {
+  vi.useFakeTimers()
+  response = syncData([
+    node('node-a', { options: synced }),
+    node('node-b', { options: lagging }),
+  ])
+  const client = renderIndicator(['options'], createAppQueryClient())
+  await act(() => vi.advanceTimersByTimeAsync(3_001))
+  expect(api.get).toHaveBeenCalledTimes(2)
+  await act(() => vi.advanceTimersByTimeAsync(60_000))
+  vi.mocked(api.get).mockClear()
+  await act(() => vi.advanceTimersByTimeAsync(30_000))
+  expect(api.get).toHaveBeenCalledTimes(1)
+  client.clear()
+})
+
+test('a 429 during sync pauses polling and automatic refreshes until Retry-After', async () => {
+  vi.useFakeTimers()
+  response = syncData([
+    node('node-a', { options: synced }),
+    node('node-b', { options: lagging }),
+  ])
+  const client = renderIndicator(['options'], createAppQueryClient())
+  await act(() => vi.advanceTimersByTimeAsync(1))
+  vi.mocked(api.get).mockRejectedValueOnce({
+    response: { status: 429, headers: { 'retry-after': '90' } },
+  })
+  await act(() => vi.advanceTimersByTimeAsync(3_000))
+  expect(api.get).toHaveBeenCalledTimes(2)
+
+  response = syncData([
+    node('node-a', { options: synced }),
+    node('node-b', { options: synced }),
+  ])
+  await act(() => vi.advanceTimersByTimeAsync(15_000))
+  await act(async () => {
+    client.getQueryCache().onFocus()
+    client.getQueryCache().onOnline()
+    await client
+      .getMutationCache()
+      .build(client, { mutationFn: async () => 'saved' })
+      .execute(undefined)
+  })
+  await act(() => vi.advanceTimersByTimeAsync(74_997))
+  expect(api.get).toHaveBeenCalledTimes(2)
+  await act(() => vi.advanceTimersByTimeAsync(5))
+  expect(api.get).toHaveBeenCalledTimes(3)
+  expect(
+    screen.getByRole('button', { name: 'Up to date on 2 nodes' })
+  ).toBeVisible()
+  client.clear()
+})
+
+test.each([
+  ['a missing header', undefined, 60_000],
+  ['an invalid header', 'invalid', 60_000],
+  ['a short delay', '1', 30_000],
+  ['an HTTP date', 'Tue, 22 Dec 2026 00:02:00 GMT', 120_000],
+] as const)(
+  'an initial 429 with %s delays the next poll',
+  async (_, hint, delay) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-22T00:00:00Z'))
+    response = syncData([node('node-a', { options: synced })])
+    vi.mocked(api.get).mockRejectedValueOnce({
+      response: { status: 429, headers: { 'retry-after': hint } },
+    })
+    const client = renderIndicator(['options'], createAppQueryClient())
+    await act(() => vi.advanceTimersByTimeAsync(delay - 1))
+    expect(api.get).toHaveBeenCalledTimes(1)
+    await act(() => vi.advanceTimersByTimeAsync(1))
+    expect(api.get).toHaveBeenCalledTimes(2)
+    client.clear()
+  }
+)
+
+test('returning to the page during a 429 waits only the remaining cooldown', async () => {
+  vi.useFakeTimers()
+  response = syncData([node('node-a', { options: synced })])
+  vi.mocked(api.get).mockRejectedValueOnce({
+    response: { status: 429, headers: { 'retry-after': '90' } },
+  })
+  const client = renderIndicator(['options'], createAppQueryClient())
+  await act(() => vi.advanceTimersByTimeAsync(15_000))
+  cleanup()
+  renderIndicator(['options'], client)
+  await act(() => vi.advanceTimersByTimeAsync(74_999))
+  expect(api.get).toHaveBeenCalledTimes(1)
+  await act(() => vi.advanceTimersByTimeAsync(1))
+  expect(api.get).toHaveBeenCalledTimes(2)
+  client.clear()
 })
 
 test('a saved change refetches the node states at once', async () => {

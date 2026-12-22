@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -130,7 +129,7 @@ func DecisionsHelper(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIE
 	info.SetFirstResponseTime()
 	c.Data(http.StatusOK, "application/json", clientBody)
 	requestLog, responseLog := "", ""
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		requestLog, responseLog = string(jsonData), string(responseBody)
 	}
 	service.PostTextConsumeQuota(c, info, usage, nil, requestLog, responseLog)

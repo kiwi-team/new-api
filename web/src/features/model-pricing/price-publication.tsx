@@ -22,6 +22,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { api } from '@/lib/api'
@@ -30,6 +31,7 @@ import { createServerError } from '@/lib/server-error-message'
 
 import { getModelPricing } from './api'
 import { PriceDeliveryResults } from './price-delivery-results'
+import type { PricingValues } from './pricing'
 
 export type PublicationOptions = {
   request_id: string
@@ -142,6 +144,7 @@ export function usePricePublisher() {
             choice.deleting ? t('Delete price') : t('Confirm price changes')
           }
           description={choice.models.join(', ')}
+          descriptionClassName='[overflow-wrap:anywhere]'
           footer={
             <>
               <Button variant='outline' onClick={() => finish(false)}>
@@ -212,7 +215,23 @@ export function usePricePublisher() {
   return { choose, completed, dialog }
 }
 
+// Republishing reads only explicit overrides. Effective prices can come from
+// built-ins or wildcard rules that belong to each site.
+function hasSavedPricingExpression(configured: PricingValues): boolean {
+  const expression = configured['billing_setting.billing_expr']
+  if (
+    configured['billing_setting.billing_mode'] === 'tiered_expr' &&
+    typeof expression === 'string' &&
+    expression.trim() !== ''
+  ) {
+    return true
+  }
+  const plugins = configured['billing_setting.plugin_billing_expr'] ?? {}
+  return Object.values(plugins).some((value) => value.trim() !== '')
+}
+
 export function usePublishSavedPrices() {
+  const { t } = useTranslation()
   const publisher = usePricePublisher()
   const publication = useMutation({
     mutationFn: async (names: string[]) => {
@@ -222,12 +241,32 @@ export function usePublishSavedPrices() {
       const entries = new Map(
         snapshot.entries.map((entry) => [entry.model_name, entry])
       )
-      const changes = models.map((name) => ({
-        model_name: name,
-        expected_version: entries.get(name)?.version ?? snapshot.empty_version,
-      }))
+      const changes = []
+      const skipped: string[] = []
+      for (const name of models) {
+        const entry = entries.get(name)
+        if (!entry || !hasSavedPricingExpression(entry.configured)) {
+          skipped.push(name)
+          continue
+        }
+        changes.push({ model_name: name, expected_version: entry.version })
+      }
+      const guidance = t(
+        'Save a model or plugin pricing expression before syncing. Built-in and legacy prices cannot be synced directly.'
+      )
+      if (!changes.length) throw new Error(guidance)
+      const publishable = changes.map((change) => change.model_name)
       const options = await publisher.choose({
-        models,
+        models: publishable,
+        details: skipped.length > 0 && (
+          <Alert>
+            <AlertTitle>{t('Models excluded from sync')}</AlertTitle>
+            <AlertDescription className='[overflow-wrap:anywhere]'>
+              <p>{skipped.join(', ')}</p>
+              {guidance}
+            </AlertDescription>
+          </Alert>
+        ),
         intent: JSON.stringify(changes),
         confirm: true,
         deleting: false,
@@ -241,7 +280,7 @@ export function usePublishSavedPrices() {
       if (!data.success) throw createServerError(data, 'Operation failed')
       const id = data.data.publication_id as number
       publisher.completed(id)
-      return id
+      return { id, models: publishable }
     },
     onError: (error) => handleServerError(error),
   })

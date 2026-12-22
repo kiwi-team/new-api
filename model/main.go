@@ -369,10 +369,19 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 	}
 }
 
-func migrateDB() error {
-	if err := migrateQuotaDataBuckets(DB); err != nil {
+func migrateQuotaDataSchema(db *gorm.DB) error {
+	if err := migrateQuotaDataBuckets(db); err != nil {
 		return err
 	}
+	if !quotaRedisConfigured() {
+		if err := db.AutoMigrate(&QuotaDataEventRecord{}); err != nil {
+			return err
+		}
+	}
+	return db.AutoMigrate(&QuotaData{}, &QuotaDataBatchCheckpoint{})
+}
+
+func migrateDB() error {
 	if err := migrateTokenKeyUniqueness(DB); err != nil {
 		return err
 	}
@@ -404,11 +413,9 @@ func migrateDB() error {
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
-		&QuotaData{},
-		&QuotaDataEventRecord{},
-		&QuotaDataAppliedEvent{},
 		&RateLimitBucket{},
 		&UsageAdjustment{},
+		&UIDConsumptionRefund{},
 		&Task{},
 		&TaskPlugin{},
 		&HappyOysterWorld{},
@@ -467,9 +474,18 @@ func migrateDB() error {
 	if err := createProjectAllocationUniqueIndex(); err != nil {
 		common.SysLog("Warning: failed to create project allocation unique index: " + err.Error())
 	}
-	if err := createQuotaDataClientUserCreatedAtIndex(); err != nil {
-		common.SysLog("Warning: failed to create quota data client user index: " + err.Error())
+	// A statistics schema error must not abort the primary database startup.
+	// Keep the usual synchronous migration for fresh installations. Only the
+	// master retries DDL, and no queue can accept events until it succeeds.
+	quotaCtx, cancelQuota := context.WithTimeout(context.Background(), 10*time.Second)
+	quotaErr := migrateQuotaDataSchema(DB.WithContext(quotaCtx))
+	quotaSchemaRetry = quotaErr != nil
+	if quotaErr != nil {
+		common.SysError(common.LogText("Quota data migration deferred: %v", quotaErr))
+	} else if err := createQuotaDataClientUserCreatedAtIndex(DB.WithContext(quotaCtx)); err != nil {
+		common.SysError(common.LogText("Failed to create quota data client user index: %v", err))
 	}
+	cancelQuota()
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}
@@ -504,8 +520,14 @@ func migrateLOGDB() error {
 }
 
 func migrateClickHouseLogDB() error {
-	if LOG_DB.Migrator().HasTable(&ErrorLog{}) {
-		for _, column := range []string{"timing Nullable(String)", "upstream_request_id String DEFAULT ''", "request_path String DEFAULT ''"} {
+	hasErrorLogs := LOG_DB.Migrator().HasTable(&ErrorLog{})
+	if hasErrorLogs {
+		for _, column := range []string{
+			"timing Nullable(String)",
+			"upstream_request_id String DEFAULT ''",
+			"request_path String DEFAULT ''",
+			"request_body_size Nullable(Int64)",
+		} {
 			if err := LOG_DB.Exec("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS " + column).Error; err != nil {
 				return err
 			}
@@ -520,6 +542,7 @@ func migrateClickHouseLogDB() error {
 	for _, column := range []string{
 		"race_result String DEFAULT ''",
 		"first_token_ms Int64 DEFAULT 0",
+		"request_body_size Nullable(Int64)",
 		"request String DEFAULT ''",
 		"response String DEFAULT ''",
 		"client_user_id String DEFAULT ''",
@@ -533,6 +556,20 @@ func migrateClickHouseLogDB() error {
 	} {
 		if err := LOG_DB.Exec("ALTER TABLE logs ADD COLUMN IF NOT EXISTS " + column).Error; err != nil {
 			return err
+		}
+	}
+	tables := []string{"logs"}
+	if hasErrorLogs {
+		tables = append(tables, "error_logs")
+	}
+	for _, table := range tables {
+		for _, column := range []string{"message_id", "upstream_message_id"} {
+			if err := LOG_DB.Exec("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + column + " String DEFAULT ''").Error; err != nil {
+				return err
+			}
+			if err := LOG_DB.Exec("ALTER TABLE " + table + " ADD INDEX IF NOT EXISTS idx_" + table + "_" + column + " " + column + " TYPE bloom_filter GRANULARITY 1").Error; err != nil {
+				return err
+			}
 		}
 	}
 	return syncClickHouseLogTTL(ttlDays)
@@ -945,14 +982,14 @@ func createProjectAllocationUniqueIndex() error {
 // non-project spend on every request, and quota_data has no TTL or archiving, so
 // without this index that aggregation degrades into a full table scan.
 // This function is idempotent and handles cross-database compatibility (SQLite, MySQL, PostgreSQL).
-func createQuotaDataClientUserCreatedAtIndex() error {
+func createQuotaDataClientUserCreatedAtIndex(db *gorm.DB) error {
 	tableName := "quota_data"
 	indexName := "idx_quota_data_client_user_created_at"
 
-	if !DB.Migrator().HasTable(tableName) {
+	if !db.Migrator().HasTable(tableName) {
 		return nil
 	}
-	if DB.Migrator().HasIndex(&QuotaData{}, indexName) {
+	if db.Migrator().HasIndex(&QuotaData{}, indexName) {
 		return nil
 	}
 
@@ -963,7 +1000,7 @@ func createQuotaDataClientUserCreatedAtIndex() error {
 	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 		// MySQL 5.7 has no CREATE INDEX IF NOT EXISTS.
 		var count int64
-		DB.Raw(`SELECT COUNT(*) FROM information_schema.statistics
+		db.Raw(`SELECT COUNT(*) FROM information_schema.statistics
 			WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
 			tableName, indexName).Scan(&count)
 		if count > 0 {
@@ -974,7 +1011,7 @@ func createQuotaDataClientUserCreatedAtIndex() error {
 		createIndexSQL = `CREATE INDEX IF NOT EXISTS ` + indexName + ` ON ` + tableName + `(client_user_id, created_at)`
 	}
 
-	if err := DB.Exec(createIndexSQL).Error; err != nil {
+	if err := db.Exec(createIndexSQL).Error; err != nil {
 		return fmt.Errorf("failed to create index %s: %v", indexName, err)
 	}
 

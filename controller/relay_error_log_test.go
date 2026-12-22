@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -16,9 +18,11 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	hostdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
@@ -37,7 +41,6 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	previousMainDatabaseType := common.MainDatabaseType()
 	previousLogDatabaseType := common.LogDatabaseType()
 	previousErrorLogEnabled := constant.ErrorLogEnabled
-	previousSaveErrorLog := common.SaveErrorLog
 
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
@@ -49,26 +52,24 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	common.RedisEnabled = false
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	constant.ErrorLogEnabled = true
-	common.SaveErrorLog = true
+	testutil.SetLogOption(t, common.SaveErrorLog, true)
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.RedisEnabled = previousRedisEnabled
 		common.SetDatabaseTypes(previousMainDatabaseType, previousLogDatabaseType)
 		constant.ErrorLogEnabled = previousErrorLogEnabled
-		common.SaveErrorLog = previousSaveErrorLog
 		require.NoError(t, sqlDB.Close())
 	})
 
 	require.NoError(t, database.Create(&model.User{Id: 7, Username: "log-owner", Group: "default"}).Error)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	ctx.Request.Header.Set("Content-Type", "application/json")
 	body := []byte(`{"model":"gpt-test","messages":[{"role":"user","content":"hello"}]}`)
-	storage, err := common.CreateBodyStorage(body)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	_, err = common.GetBodyStorage(ctx)
 	require.NoError(t, err)
-	ctx.Set(common.KeyBodyStorage, storage)
-	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	t.Cleanup(func() { common.CleanupBodyStorage(ctx) })
 	ctx.Set("id", 7)
 	ctx.Set("username", "log-owner")
 	ctx.Set("token_name", "test-token")
@@ -90,7 +91,7 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	}
 	apiErr := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
 
-	processChannelError(ctx, channelSnapshot, apiErr, nil, 1000, "upstream-attempt-101", true, false)
+	processChannelError(ctx, channelSnapshot, apiErr, nil, 1000, common.ResponseIDs{UpstreamRequestID: "upstream-attempt-101"}, true, false)
 
 	var stored model.Log
 	require.NoError(t, database.First(&stored).Error)
@@ -111,6 +112,7 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	require.Equal(t, int64(1), total)
 	require.Len(t, logs, 1)
 	assert.Equal(t, channelSnapshot.ChannelId, logs[0].ChannelId)
+	assert.Equal(t, new(int64(len(body))), logs[0].RequestBodySize)
 	assert.Empty(t, logs[0].ChannelName)
 	userOther, err := common.StrToMap(logs[0].Other)
 	require.NoError(t, err)
@@ -131,6 +133,7 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	var payload map[string]any
 	require.NoError(t, common.Unmarshal(encoded, &payload))
 	assert.Equal(t, "upstream-attempt-101", payload["upstream_request_id"])
+	assert.EqualValues(t, len(body), payload["request_body_size"])
 }
 
 // The schema immediately before upstream request IDs were added to error_logs.
@@ -178,9 +181,10 @@ func TestErrorLogUpstreamRequestIDDatabaseMatrix(t *testing.T) {
 			mainDB, _ := newAuditTestDatabase(t, dialect.name, dsn)
 			useLogExportDatabases(t, mainDB, mainDB, dialect.typ, dialect.typ)
 			require.NoError(t, mainDB.AutoMigrate(&model.Token{}))
-			previousSave, previousError := common.SaveErrorLog, constant.ErrorLogEnabled
-			common.SaveErrorLog, constant.ErrorLogEnabled = true, false
-			t.Cleanup(func() { common.SaveErrorLog, constant.ErrorLogEnabled = previousSave, previousError })
+			previousError := constant.ErrorLogEnabled
+			testutil.SetLogOption(t, common.SaveErrorLog, true)
+			constant.ErrorLogEnabled = false
+			t.Cleanup(func() { constant.ErrorLogEnabled = previousError })
 			for _, store := range []string{"primary", "separate log"} {
 				for _, upgrade := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s upgrade=%t", store, upgrade), func(t *testing.T) {
@@ -203,6 +207,9 @@ func TestErrorLogUpstreamRequestIDDatabaseMatrix(t *testing.T) {
 						for range 2 {
 							require.NoError(t, db.AutoMigrate(&model.ErrorLog{}))
 						}
+						for _, index := range []string{"idx_error_logs_message_id", "idx_error_logs_upstream_message_id"} {
+							assert.True(t, db.Migrator().HasIndex(&model.ErrorLog{}, index), index)
+						}
 						for _, index := range indexes {
 							assert.True(t, db.Migrator().HasIndex(&model.ErrorLog{}, index.Name()), "existing index %s survives", index.Name())
 						}
@@ -210,23 +217,32 @@ func TestErrorLogUpstreamRequestIDDatabaseMatrix(t *testing.T) {
 							var preserved model.ErrorLog
 							require.NoError(t, db.First(&preserved, 100).Error)
 							assert.Equal(t, "preserved-local", preserved.RequestId)
+							assert.Empty(t, preserved.MessageId)
+							assert.Empty(t, preserved.UpstreamMessageId)
 							assert.Equal(t, "preserved failure", preserved.Message)
 							assert.Equal(t, "preserved body", preserved.Body)
+							assert.Nil(t, preserved.RequestBodySize)
 							assert.Equal(t, "203.0.113.8", preserved.Ip)
 						}
 
 						ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-						ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+						body := "  {\"model\":\"test\"}\n"
+						ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+						_, err := common.GetBodyStorage(ctx)
+						require.NoError(t, err)
+						t.Cleanup(func() { common.CleanupBodyStorage(ctx) })
 						ctx.Set(common.RequestIdKey, "gateway-request")
 						ctx.Set(common.UpstreamRequestIdKey, "later-attempt-id")
 						apiErr := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
-						processChannelError(ctx, types.ChannelError{ChannelId: 101}, apiErr, nil, 10, "first-attempt-id", false, false)
-						processChannelError(ctx, types.ChannelError{ChannelId: 102}, apiErr, nil, 20, "", true, false)
-						processChannelError(ctx, types.ChannelError{ChannelId: 103}, apiErr, nil, 30, strings.Repeat("x", 129), false, false)
+						processChannelError(ctx, types.ChannelError{ChannelId: 101}, apiErr, nil, 10, common.ResponseIDs{UpstreamRequestID: "first-attempt-id"}, false, false)
+						processChannelError(ctx, types.ChannelError{ChannelId: 102}, apiErr, nil, 20, common.ResponseIDs{}, true, false)
+						processChannelError(ctx, types.ChannelError{ChannelId: 103}, apiErr, nil, 30, common.ResponseIDs{UpstreamRequestID: strings.Repeat("x", 129)}, false, false)
 						terminal, _ := gin.CreateTestContext(httptest.NewRecorder())
 						terminal.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 						terminal.Set(common.RequestIdKey, "gateway-terminal")
 						service.CaptureUpstreamRequestId(terminal, http.Header{"X-Request-Id": {"terminal-upstream-id"}}, constant.ChannelTypeOpenAI)
+						common.CaptureUpstreamMessageID(terminal, []byte(`{"id":"msg-origin"}`))
+						common.CaptureClientMessageID(terminal, []byte(`{"id":"@chat-final"}`))
 						service.RecordRequestError(terminal, apiErr)
 						for _, sample := range []struct {
 							requestID string
@@ -244,22 +260,35 @@ func TestErrorLogUpstreamRequestIDDatabaseMatrix(t *testing.T) {
 							require.Len(t, items, 1)
 							log := items[0].(map[string]any)
 							assert.Equal(t, sample.requestID, log["request_id"])
+							if sample.requestID == "gateway-request" {
+								assert.EqualValues(t, len(body), log["request_body_size"], "each retry keeps the original size even if its body is omitted")
+							} else {
+								assert.Nil(t, log["request_body_size"])
+							}
 							if sample.want == "" {
 								assert.Empty(t, log["upstream_request_id"])
 							} else {
 								assert.Equal(t, sample.want, log["upstream_request_id"])
 							}
 						}
-						recorder := httptest.NewRecorder()
-						export, _ := gin.CreateTestContext(recorder)
-						export.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/log/error-logs/export?request_id=gateway-terminal&start_timestamp=%d&end_timestamp=%d", time.Now().Unix()-60, time.Now().Unix()+1), nil)
-						export.Set("role", common.RoleRootUser)
-						ExportErrorLogsCSV(export)
-						rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(recorder.Body.String(), "\uFEFF"))).ReadAll()
-						require.NoError(t, err)
-						require.Len(t, rows, 2)
-						assert.Equal(t, "UpstreamRequestId", rows[0][len(rows[0])-1])
-						assert.Equal(t, "terminal-upstream-id", rows[1][len(rows[1])-1])
+						for _, filter := range []string{"message_id=@chat-final", "upstream_message_id=msg-origin", "upstream_request_id=terminal-upstream-id"} {
+							response := callLogHandler(t, GetAllErrorLogs, 1, common.RoleRootUser, filter+"&page_size=20")
+							items := response[0]["data"].(map[string]any)["items"].([]any)
+							require.Len(t, items, 1)
+							assert.Equal(t, "gateway-terminal", items[0].(map[string]any)["request_id"])
+
+							recorder := httptest.NewRecorder()
+							export, _ := gin.CreateTestContext(recorder)
+							export.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/log/error-logs/export?%s&start_timestamp=%d&end_timestamp=%d", filter, time.Now().Unix()-60, time.Now().Unix()+1), nil)
+							export.Set("role", common.RoleRootUser)
+							ExportErrorLogsCSV(export)
+							rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(recorder.Body.String(), "\uFEFF"))).ReadAll()
+							require.NoError(t, err)
+							require.Len(t, rows, 2)
+							assert.Equal(t, "UpstreamRequestId", rows[0][len(rows[0])-1])
+							assert.Equal(t, "terminal-upstream-id", rows[1][len(rows[1])-1])
+							assert.Equal(t, []string{"'@chat-final", "msg-origin"}, rows[1][len(rows[1])-3:len(rows[1])-1])
+						}
 					})
 				}
 			}
@@ -275,16 +304,16 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 	db, dialect := openTaskDialectDatabase(t, &model.ErrorLog{}, &model.Token{}, &model.User{}, &model.Log{})
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
-	previousSave, previousRedis := common.SaveErrorLog, common.RedisEnabled
+	previousRedis := common.RedisEnabled
 	previousOptions := common.OptionMap
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(dialect, dialect)
-	common.SaveErrorLog, common.RedisEnabled = true, false
-	common.OptionMap = map[string]string{"RewriteMessage": `["(?s).+"]`, "LogHeaderRedactEnabled": "false"}
+	common.RedisEnabled = false
+	common.OptionMap = map[string]string{"SAVE_ERROR_LOG": "true", "RewriteMessage": `["(?s).+"]`, "LogHeaderRedactEnabled": "false", "SAVE_REQUEST_HEADERS": "true"}
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
-		common.SaveErrorLog, common.RedisEnabled = previousSave, previousRedis
+		common.RedisEnabled = previousRedis
 		common.OptionMap = previousOptions
 	})
 
@@ -329,8 +358,8 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 			c.Set("channel_id", 91)
 			upstream := types.NewOpenAIError(errors.New("retry failure"), types.ErrorCodeBadResponseStatusCode, 503)
 			channel := types.ChannelError{ChannelId: 91, ChannelName: "test"}
-			recordRelayErrorLog(c, channel, upstream, 12, false, "first-retry-id")
-			recordRelayErrorLog(c, channel, upstream, 24, true, "second-retry-id")
+			recordRelayErrorLog(c, channel, upstream, 12, false, common.ResponseIDs{UpstreamRequestID: "first-retry-id"})
+			recordRelayErrorLog(c, channel, upstream, 24, true, common.ResponseIDs{UpstreamRequestID: "second-retry-id"})
 			client := service.ClientError(c, upstream)
 			assert.Equal(t, "retry failure", upstream.Error())
 			assert.Contains(t, client.Error(), "请求失败，请稍后再尝试")
@@ -338,7 +367,7 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 		}, status: 503, message: "retry failure", count: 2},
 		{name: "local failure after failed attempt", handler: func(c *gin.Context) {
 			c.Set("channel_id", 91)
-			recordRelayErrorLog(c, types.ChannelError{ChannelId: 91}, types.NewOpenAIError(errors.New("attempt failed"), types.ErrorCodeBadResponseStatusCode, 503), 1, false, "")
+			recordRelayErrorLog(c, types.ChannelError{ChannelId: 91}, types.NewOpenAIError(errors.New("attempt failed"), types.ErrorCodeBadResponseStatusCode, 503), 1, false, common.ResponseIDs{})
 			client := service.ClientError(c, types.NewErrorWithStatusCode(errors.New("no more channels"), types.ErrorCodeGetChannelFailed, 503))
 			c.JSON(503, gin.H{"error": client.ToOpenAIError()})
 		}, status: 503, count: 2},
@@ -420,11 +449,67 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 		})
 	}
 
+	t.Run("decoded request size survives rewrites and body cleanup", func(t *testing.T) {
+		previousLimit, previousConsume, previousExport := constant.MaxRequestBodyMB, common.LogConsumeEnabled, common.DataExportEnabled
+		constant.MaxRequestBodyMB, common.LogConsumeEnabled, common.DataExportEnabled = 1, true, false
+		t.Cleanup(func() {
+			constant.MaxRequestBodyMB, common.LogConsumeEnabled, common.DataExportEnabled = previousLimit, previousConsume, previousExport
+		})
+		engine := gin.New()
+		engine.Use(middleware.RequestErrorLog(), middleware.DecompressRequestMiddleware(), middleware.BodyStorageCleanup())
+		engine.POST("/v1/messages", func(c *gin.Context) {
+			c.Set(common.RequestIdKey, c.GetHeader("X-Request-Id"))
+			if _, err := common.GetBodyStorage(c); err != nil {
+				require.True(t, common.IsRequestBodyTooLargeError(err))
+				c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+				return
+			}
+			common.CleanupBodyStorage(c)
+			replacement, err := common.CreateBodyStorage([]byte(`{"model":"mapped"}`))
+			require.NoError(t, err)
+			c.Set(common.KeyBodyStorage, replacement)
+			model.RecordConsumeLog(c.Copy(), 7, model.RecordConsumeLogParams{})
+			c.AbortWithStatus(http.StatusBadGateway)
+		})
+		for _, tc := range []struct {
+			id, payload string
+			status      int
+		}{
+			{"compressed", "  {\"text\":\"你好\"}\n", http.StatusBadGateway},
+			{"empty", "", http.StatusBadGateway},
+			{"oversize", strings.Repeat("x", 1<<20+1), http.StatusRequestEntityTooLarge},
+		} {
+			var compressed bytes.Buffer
+			writer := gzip.NewWriter(&compressed)
+			_, err := writer.Write([]byte(tc.payload))
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			request := httptest.NewRequest(http.MethodPost, "/v1/messages", &compressed)
+			request.Header.Set("Content-Encoding", "gzip")
+			request.Header.Set("X-Request-Id", tc.id)
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, request)
+			require.Equal(t, tc.status, response.Code)
+			var failure model.ErrorLog
+			require.NoError(t, db.Where("request_id = ?", tc.id).First(&failure).Error)
+			assert.Empty(t, failure.Body)
+			if tc.status == http.StatusRequestEntityTooLarge {
+				assert.Nil(t, failure.RequestBodySize)
+				continue
+			}
+			var consume model.Log
+			require.NoError(t, db.Where("request_id = ?", tc.id).First(&consume).Error)
+			assert.Empty(t, consume.Request)
+			assert.Equal(t, new(int64(len(tc.payload))), consume.RequestBodySize)
+			assert.Equal(t, consume.RequestBodySize, failure.RequestBodySize)
+		}
+	})
+
 	t.Run("request header recording", func(t *testing.T) {
-		previousHeaders, previousConsume, previousExport := common.SaveRequestHeaders, common.LogConsumeEnabled, common.DataExportEnabled
+		previousConsume, previousExport := common.LogConsumeEnabled, common.DataExportEnabled
 		common.LogConsumeEnabled, common.DataExportEnabled = true, false
 		t.Cleanup(func() {
-			common.SaveRequestHeaders, common.LogConsumeEnabled, common.DataExportEnabled = previousHeaders, previousConsume, previousExport
+			common.LogConsumeEnabled, common.DataExportEnabled = previousConsume, previousExport
 		})
 		user := model.User{Username: "header-test", Status: common.UserStatusEnabled}
 		require.NoError(t, db.Create(&user).Error)
@@ -437,7 +522,7 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 			c.Status(http.StatusBadGateway)
 		})
 		for _, enabled := range []bool{true, false} {
-			common.SaveRequestHeaders = enabled
+			testutil.SetLogOption(t, common.SaveRequestHeaders, enabled)
 			request := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 			request.Header.Set("X-Api-Key", token.Key)
 			response := httptest.NewRecorder()
@@ -510,10 +595,9 @@ func TestRequestErrorLoggingDatabase(t *testing.T) {
 }
 
 func TestResponsesWebSocketOriginalErrorLog(t *testing.T) {
-	previousSave, previousOptions := common.SaveErrorLog, common.OptionMap
-	common.SaveErrorLog = true
-	common.OptionMap = map[string]string{"RewriteMessage": `["^original .* failure$"]`}
-	t.Cleanup(func() { common.SaveErrorLog, common.OptionMap = previousSave, previousOptions })
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{"SAVE_ERROR_LOG": "true", "RewriteMessage": `["^original .* failure$"]`}
+	t.Cleanup(func() { common.OptionMap = previousOptions })
 	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
 		for index := range 2 {
 			if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
@@ -553,5 +637,131 @@ func TestResponsesWebSocketOriginalErrorLog(t *testing.T) {
 		assert.Contains(t, rows[1].Message, "original websocket failure")
 		assert.NotContains(t, rows[1].Message, "请求失败，请稍后再尝试")
 		assert.Equal(t, fixture.token.Id, rows[1].TokenId)
+	}
+}
+
+func TestMessageIDSelection(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	for _, data := range []string{
+		`{"request_id":"req-1","error":{"id":"err-1"}}`,
+		`{"type":"response.output_item.added","id":"event-1","item":{"id":"item-1"}}`,
+		`{"type":"content_block_start","content_block":{"type":"tool_use","id":"tool-1"}}`,
+		`{"id":42}`, `{"id":"bad\nvalue"}`, `{"id":"` + strings.Repeat("x", 192) + `"}`,
+	} {
+		common.CaptureUpstreamMessageID(c, []byte(data))
+		assert.Empty(t, common.GetResponseIDs(c).UpstreamMessageID)
+	}
+	common.CaptureUpstreamMessageID(c, []byte(`{"type":"response.created","id":"event-2","response":{"id":"resp-2"}}`))
+	common.CaptureUpstreamMessageID(c, []byte(`{"id":"other"}`))
+	assert.Equal(t, "resp-2", common.GetResponseIDs(c).UpstreamMessageID)
+}
+
+func TestRelayMessageIDs(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	db := setupGeminiRouteTest(t)
+	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.ErrorLog{}))
+	common.LogConsumeEnabled, constant.ErrorLogEnabled = true, true
+	testutil.SetLogOption(t, common.SaveErrorLog, true)
+	testutil.SetLogOption(t, common.SaveRequestResponse, false)
+
+	const chat = `{"id":"chat-origin","object":"chat.completion","model":"gemini-route-test","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	const claude = `{"id":"msg-origin","type":"message","role":"assistant","model":"gemini-route-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	const gemini = `{"responseId":"gemini-origin","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`
+	const stream = "event: message_start\ndata: " + `{"type":"message_start","message":{"id":"msg-stream","type":"message","role":"assistant","model":"gemini-route-test","content":[],"usage":{"input_tokens":1}}}` + "\n\n" +
+		"event: content_block_start\ndata: " + `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
+		"event: content_block_delta\ndata: " + `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n" +
+		"event: content_block_stop\ndata: " + `{"type":"content_block_stop","index":0}` + "\n\n" +
+		"event: message_delta\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}` + "\n\n" +
+		"event: message_stop\ndata: " + `{"type":"message_stop"}` + "\n\n"
+
+	for i, tc := range []struct {
+		name, response, upstream string
+		provider                 int
+		stream, retry            bool
+	}{
+		{"same ID", chat, "chat-origin", constant.ChannelTypeOpenAI, false, false},
+		{"retry then conversion", claude, "msg-origin", constant.ChannelTypeAnthropic, false, true},
+		{"stream conversion", stream, "msg-stream", constant.ChannelTypeAnthropic, true, false},
+		{"Gemini to chat", gemini, "gemini-origin", constant.ChannelTypeGemini, false, false},
+		{"provider omitted ID", strings.Replace(claude, "msg-origin", "", 1), "", constant.ChannelTypeAnthropic, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Header.Get("Authorization") == "Bearer reject" {
+					w.Header().Set("X-Request-Id", "header-failed")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"id":"msg-failed","error":{"type":"server_error","message":"retry"}}`))
+					return
+				}
+				w.Header().Set("X-Request-Id", "header-success")
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+				}
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			t.Cleanup(upstream.Close)
+			channelID := 10 + i*2
+			channels := []int{channelID}
+			channel := &model.Channel{Id: channelID, Name: "text", Type: tc.provider, Key: "accept", BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Group: "default", Models: "gemini-route-test"}
+			if tc.retry || tc.stream {
+				channel.ModelMapping = common.GetPointer(`{"gemini-route-test":"deepseek-test"}`)
+			}
+			require.NoError(t, db.Create(channel).Error)
+			if tc.retry {
+				require.NoError(t, db.Create(&model.Channel{Id: channelID - 1, Name: "retry", Type: constant.ChannelTypeOpenAI, Key: "reject", BaseURL: &upstream.URL, Status: common.ChannelStatusEnabled, Group: "default", Models: "gemini-route-test"}).Error)
+				channels = []int{channelID - 1, channelID}
+			}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":"gemini-route-test","stream":%t,"messages":[{"role":"user","content":"hi"}]}`, tc.stream)))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			requestID := fmt.Sprintf("gateway-%d", i)
+			c.Set(common.RequestIdKey, requestID)
+			c.Set("id", 7)
+			common.SetContextKey(c, constant.ContextKeyUserSetting, kitdto.UserSetting{BillingPreference: "wallet_only"})
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gemini-route-test")
+			c.Set("token_channel_ids", channels)
+			c.Set("new_retry_times", 1)
+			RelayWithoutRace(c, types.RelayFormatOpenAI)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			raw := recorder.Body.String()
+			if tc.stream {
+				_, raw, _ = strings.Cut(raw, "data:")
+				raw, _, _ = strings.Cut(raw, "\n")
+			}
+			var client struct {
+				ID string `json:"id"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(raw, &client), recorder.Body.String())
+			if channel.ModelMapping != nil || tc.provider == constant.ChannelTypeGemini {
+				require.NotEmpty(t, client.ID)
+				assert.NotEqual(t, tc.upstream, client.ID)
+			} else {
+				assert.Equal(t, tc.upstream, client.ID)
+			}
+			var success model.Log
+			require.NoError(t, db.Where("request_id = ? AND type = ?", requestID, model.LogTypeConsume).First(&success).Error)
+			assert.Empty(t, success.Response)
+			assert.Equal(t, "header-success", success.UpstreamRequestId)
+			assert.Equal(t, tc.upstream, success.UpstreamMessageId)
+			assert.Equal(t, client.ID, success.MessageId)
+			if tc.retry {
+				var failure model.ErrorLog
+				require.NoError(t, db.Where("request_id = ?", requestID).First(&failure).Error)
+				assert.Equal(t, "header-failed", failure.UpstreamRequestId)
+				assert.Equal(t, "msg-failed", failure.UpstreamMessageId)
+				assert.Empty(t, failure.MessageId)
+				var failedLog model.Log
+				require.NoError(t, db.Where("request_id = ? AND type = ?", requestID, model.LogTypeError).First(&failedLog).Error)
+				assert.Equal(t, failure.UpstreamMessageId, failedLog.UpstreamMessageId)
+				assert.Empty(t, failedLog.MessageId)
+			}
+		})
 	}
 }

@@ -18,9 +18,9 @@ import (
 func TestClaudeMessagesOutputValidation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	require.NoError(t, i18n.Init())
-	previousSave, previousOptions := common.SaveErrorLog, common.OptionMap
-	common.SaveErrorLog, common.OptionMap = false, map[string]string{}
-	t.Cleanup(func() { common.SaveErrorLog, common.OptionMap = previousSave, previousOptions })
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	t.Cleanup(func() { common.OptionMap = previousOptions })
 
 	const prefix = "output_config.format.schema"
 	type testCase struct {

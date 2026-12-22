@@ -22,7 +22,11 @@ import useDialogState from '@/hooks/use-dialog'
 
 import type { ClientUserQuota } from '../types'
 
-export type ClientUserQuotaDialogType = 'mutate' | 'delete' | 'project-budget'
+export type ClientUserQuotaDialogType =
+  | 'mutate'
+  | 'delete'
+  | 'project-budget'
+  | 'refund'
 
 type ClientUserQuotaContextType = {
   open: ClientUserQuotaDialogType | null

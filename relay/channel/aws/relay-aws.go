@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -69,6 +68,7 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
+	httpClient = service.HTTP2RetryClient(c, info.GetChannelID(), httpClient)
 
 	awsSecret := strings.Split(info.ApiKey, "|")
 	var client *bedrockruntime.Client
@@ -245,7 +245,7 @@ func awsHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (*types
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
 	}
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		c.Set(string(constant.ContextKeySdkResponseStr), string(awsResp.Body))
 	}
 
@@ -285,7 +285,7 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	}
 
 	events := stream.Events()
-	saveRequestResponse := os.Getenv("SAVE_REQUEST_RESPONSE") == "true"
+	saveRequestResponse := common.SaveRequestResponse.Enabled()
 	var responseBuilder strings.Builder
 	started := false
 streamLoop:
@@ -310,6 +310,7 @@ streamLoop:
 					responseBuilder.Write(v.Value.Bytes)
 				}
 				info.SetFirstResponseTime()
+				common.CaptureUpstreamMessageID(c, v.Value.Bytes)
 				respErr := claude.HandleStreamResponseData(c, info, claudeInfo, string(v.Value.Bytes))
 				if respErr != nil {
 					usage, err := claude.HandleStartedStreamError(c, info, claudeInfo, started, respErr)
@@ -345,10 +346,11 @@ func handleNovaRequest(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) 
 	if err != nil {
 		return newAwsInvokeError(requestContext, err, "InvokeModel"), nil
 	}
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		c.Set(string(constant.ContextKeySdkResponseStr), string(awsResp.Body))
 	}
 
+	common.CaptureUpstreamMessageID(c, awsResp.Body)
 	// 解析Nova响应
 	var novaResp struct {
 		Output struct {

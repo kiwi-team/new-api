@@ -31,10 +31,25 @@ const (
 	maxPluginLoginInputBytes     = 64 << 10
 )
 
-// PluginLoginIdentity is the administrator session a login flow is bound to.
+// PluginLoginIdentity is the dashboard session a login flow is bound to.
 type PluginLoginIdentity struct {
-	UserID    int
-	SessionID string
+	UserID          int
+	SessionID       string
+	OwnChannelsOnly bool
+}
+
+// Recheck ownership on every step, including vendor callbacks that carry
+// only the flow token and no channel ID in the route.
+func (identity PluginLoginIdentity) channel(id int) (*model.Channel, error) {
+	if !identity.OwnChannelsOnly {
+		return model.GetChannelById(id, true)
+	}
+	if identity.UserID <= 0 || id <= 0 {
+		return nil, common.NewMessage("Channel does not exist")
+	}
+	var channel model.Channel
+	err := model.DB.Where("id = ? AND owner_user_id = ?", id, identity.UserID).First(&channel).Error
+	return &channel, err
 }
 
 // PluginLoginStepView is the step the browser shows. It never holds the
@@ -138,7 +153,7 @@ func StartPluginLogin(ctx context.Context, identity PluginLoginIdentity, channel
 	if add && keyIndex != nil {
 		return PluginLoginResult{}, common.NewMessage("Adding an account cannot target an existing credential")
 	}
-	channel, err := model.GetChannelById(channelID, true)
+	channel, err := identity.channel(channelID)
 	if err != nil {
 		return PluginLoginResult{}, common.NewMessage("Channel does not exist")
 	}
@@ -347,7 +362,7 @@ func loadPluginLoginFlow(identity PluginLoginIdentity, token, pluginKey string) 
 	if err = common.UnmarshalJsonStr(stored.Payload, &payload); err != nil {
 		return nil, invalid
 	}
-	channel, err := model.GetChannelById(payload.ChannelID, true)
+	channel, err := identity.channel(payload.ChannelID)
 	if err != nil {
 		return nil, invalid
 	}
@@ -484,7 +499,7 @@ func (f *pluginLoginFlow) call(ctx context.Context, input any) (PluginLoginStepV
 	codeChallenge := sha256.Sum256([]byte(f.payload.CodeVerifier))
 	hookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pluginCredentialHookTimeout)
 	defer cancel()
-	hookCtx = PluginCredentialHookContext(hookCtx, f.plugin, f.channel.GetBaseURL(), f.channel.GetSetting().Proxy)
+	hookCtx = PluginCredentialHookContext(hookCtx, f.plugin, f.channel.GetBaseURL(), f.channel.GetSetting())
 	step, err := f.plugin.CallLogin(hookCtx, f.channel.GetBaseURL(), jsplugin.LoginContext{
 		State:         f.token,
 		Nonce:         f.payload.Nonce,
@@ -575,7 +590,7 @@ func (f *pluginLoginFlow) finish(step jsplugin.LoginStep) (PluginLoginStepView, 
 		if step.Result.AccountID != "" && pluginAccountLoggedIn(f.plugin.Meta.Key, step.Result.AccountID) {
 			return
 		}
-		revokePluginCredentialData(f.plugin.Meta.Key, f.channel.GetBaseURL(), f.channel.GetSetting().Proxy, f.payload.ChannelID, f.channel.GetOtherSettings().PluginConfig, []json.RawMessage{step.Result.Credential})
+		revokePluginCredentialData(f.plugin.Meta.Key, f.channel.GetBaseURL(), f.channel.GetSetting(), f.payload.ChannelID, f.channel.GetOtherSettings().PluginConfig, []json.RawMessage{step.Result.Credential})
 	}
 	if _, err := model.ConsumeAuthFlow(f.token, f.match()); err != nil {
 		revoke()

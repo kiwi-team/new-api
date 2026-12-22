@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 )
 
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
@@ -85,6 +86,16 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 }
 
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+	return relayErrorHandler(ctx, nil, resp, showBodyWhenFail)
+}
+
+// RelayMessageError extracts the response ID from the original error envelope
+// before the public error is normalized or rewritten.
+func RelayMessageError(c *gin.Context, resp *http.Response) *types.NewAPIError {
+	return relayErrorHandler(c.Request.Context(), c, resp, false)
+}
+
+func relayErrorHandler(ctx context.Context, c *gin.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	defer func() { newApiErr.UpstreamStatusCode = resp.StatusCode }()
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
@@ -93,6 +104,9 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 	CloseResponseBodyGracefully(resp)
+	if c != nil {
+		common.CaptureUpstreamMessageID(c, responseBody)
+	}
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)

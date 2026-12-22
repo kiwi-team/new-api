@@ -129,17 +129,18 @@ func AccessTokenScopeOf(permission authz.Permission) string {
 func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 	resources := map[string][]AccessTokenResource{}
 	for _, resource := range accessTokenStaticResources {
-		if role < resource.minRole {
+		if role == common.RoleChannelProvider || role < resource.minRole {
 			continue
 		}
 		resource.Actions = slices.Clone(resource.Actions)
 		resources[resource.group] = append(resources[resource.group], resource)
 	}
-	if role >= common.RoleAdminUser {
+	if role >= common.RoleAdminUser || role == common.RoleChannelProvider {
 		for _, definition := range authz.Catalog() {
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
-				if authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action}) {
+				p := authz.Permission{Resource: definition.Resource, Action: action.Action}
+				if authz.Can(userID, role, p) || (role == common.RoleChannelProvider && authz.ProviderChannelPermission(p)) {
 					resource.Actions = append(resource.Actions, action)
 				}
 			}

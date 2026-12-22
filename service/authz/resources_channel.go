@@ -18,6 +18,12 @@ var (
 	ChannelSecretView     = Permission{Resource: ResourceChannel, Action: ActionSecretView}
 )
 
+// ProviderChannelPermission describes actions on owned channels only.
+// A route must also opt in, even if an administrative route shares the same action.
+func ProviderChannelPermission(p Permission) bool {
+	return p == ChannelRead || p == ChannelWrite || p == ChannelOperate || p == ChannelSensitiveWrite
+}
+
 func init() {
 	RegisterResource(ResourceDefinition{
 		Resource: ResourceChannel,

@@ -147,13 +147,13 @@ func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTi
 	return DecideRelayRetry(c, openaiErr, retryTimes).Action == "retry"
 }
 
-func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, upstreamRequestId string, attemptUseTimeMs int64, notifySlowError bool) {
+func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, ids common.ResponseIDs, attemptUseTimeMs int64, notifySlowError bool) {
 	if err == nil {
 		return
 	}
 	var failure *h2Failure
 	if err.LocalError && (err.GetErrorCode() == "client_gone" || errors.As(err, &failure)) {
-		recordRelayErrorLog(c, channelError.ChannelId, err, relayInfo, upstreamRequestId)
+		recordRelayErrorLog(c, channelError.ChannelId, err, relayInfo, ids)
 		return
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
@@ -192,7 +192,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	}
 	notifyPotentialChannelArrears(channelError, err)
 
-	recordRelayErrorLog(c, channelError.ChannelId, err, relayInfo, upstreamRequestId)
+	recordRelayErrorLog(c, channelError.ChannelId, err, relayInfo, ids)
 	if notifySlowError {
 		notifySlowChannelError(c, channelError, err, relayInfo, attemptUseTimeMs)
 	}
@@ -221,10 +221,10 @@ func commitScopedChannelProtection(channelID int, modelName string) (*model.Aler
 // RecordRelayErrorLog writes the error log of a failed relay request when
 // error logs are on. channelId is 0 for a request that reached no channel.
 func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
-	recordRelayErrorLog(c, channelId, err, relayInfo, c.GetString(common.UpstreamRequestIdKey))
+	recordRelayErrorLog(c, channelId, err, relayInfo, common.GetResponseIDs(c))
 }
 
-func recordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, upstreamRequestID string) {
+func recordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo, ids common.ResponseIDs) {
 	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
 		return
 	}
@@ -249,7 +249,7 @@ func recordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 		startTime = time.Now()
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, upstreamRequestID, other)
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(c)...), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, ids, other)
 }
 
 func notifyPotentialChannelArrears(channelError types.ChannelError, err *types.NewAPIError) {

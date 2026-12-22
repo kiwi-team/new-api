@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/minimax"
 	"github.com/QuantumNous/new-api/relay/channel/moonshot"
 	"github.com/QuantumNous/new-api/relay/channel/task/ltx"
+	"github.com/QuantumNous/new-api/relay/channel/task/pixverse"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -92,16 +93,21 @@ func init() {
 			OwnedBy: "midjourney",
 		})
 	}
-	// LTX is task-only and has no regular API adaptor, so register its models
-	// explicitly for the channel editor and model catalog.
+	// Task-only channels have no regular API adaptor.
 	ltxAdaptor := &ltx.TaskAdaptor{}
-	for _, modelName := range ltxAdaptor.GetModelList() {
-		openAIModels = append(openAIModels, dto.OpenAIModels{
-			Id:      modelName,
-			Object:  "model",
-			Created: 1626777600,
-			OwnedBy: ltxAdaptor.GetChannelName(),
-		})
+	pixverseAdaptor := &pixverse.TaskAdaptor{}
+	for _, adaptor := range []interface {
+		GetModelList() []string
+		GetChannelName() string
+	}{ltxAdaptor, pixverseAdaptor} {
+		for _, modelName := range adaptor.GetModelList() {
+			openAIModels = append(openAIModels, dto.OpenAIModels{
+				Id:      modelName,
+				Object:  "model",
+				Created: 1626777600,
+				OwnedBy: adaptor.GetChannelName(),
+			})
+		}
 	}
 	for _, name := range []string{constant.HappyOysterAdventure, constant.HappyOysterDirecting} {
 		openAIModels = append(openAIModels, dto.OpenAIModels{Id: name, Object: "model", Created: 1626777600, OwnedBy: "HappyOyster"})
@@ -140,9 +146,8 @@ func init() {
 			}
 		}
 	}
-	if ltxAdaptor != nil {
-		channelId2Models[constant.ChannelTypeLtx] = ltxAdaptor.GetModelList()
-	}
+	channelId2Models[constant.ChannelTypeLtx] = ltxAdaptor.GetModelList()
+	channelId2Models[constant.ChannelTypePixverse] = pixverseAdaptor.GetModelList()
 	openAIModels = lo.UniqBy(openAIModels, func(m dto.OpenAIModels) string {
 		return m.Id
 	})
@@ -380,6 +385,10 @@ func DashboardListModels(c *gin.Context) {
 	for channelType := 1; channelType <= constant.ChannelTypeDummy; channelType++ {
 		if models := channelTypePluginModels(channelType); len(models) > 0 {
 			modelsByChannel[channelType] = models
+		}
+		// The native World API coexists with the live video plugin catalog.
+		if constant.IsSeedWorldChannel(channelType) && !slices.Contains(modelsByChannel[channelType], constant.SeedWorldModel) {
+			modelsByChannel[channelType] = append(modelsByChannel[channelType], constant.SeedWorldModel)
 		}
 	}
 	c.JSON(200, gin.H{

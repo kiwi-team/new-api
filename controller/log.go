@@ -58,20 +58,26 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	filter := model.LogFilter{
-		Id:                logIDFilter(c),
-		Type:              logType,
-		StartTimestamp:    startTimestamp,
-		EndTimestamp:      endTimestamp,
-		ModelName:         c.Query("model_name"),
-		TokenName:         c.Query("token_name"),
-		Group:             c.Query("group"),
-		RequestId:         c.Query("request_id"),
-		UpstreamRequestId: c.Query("upstream_request_id"),
-		ClientUserId:      strings.ReplaceAll(c.Query("client_user_id"), " ", "+"),
-		MtSessionId:       strings.TrimSpace(c.Query("mt_session_id")),
-		TraceId:           strings.TrimSpace(c.Query("trace_id")),
-		TrajId:            strings.TrimSpace(c.Query("traj_id")),
-		SessionId:         strings.TrimSpace(c.Query("session_id")),
+		Id:             logIDFilter(c),
+		Type:           logType,
+		StartTimestamp: startTimestamp,
+		EndTimestamp:   endTimestamp,
+		ModelName:      c.Query("model_name"),
+		TokenName:      c.Query("token_name"),
+		Group:          c.Query("group"),
+		MessageId:      c.Query("message_id"),
+		RequestId:      c.Query("request_id"),
+		ClientUserId:   strings.ReplaceAll(c.Query("client_user_id"), " ", "+"),
+		MtSessionId:    strings.TrimSpace(c.Query("mt_session_id")),
+		TraceId:        strings.TrimSpace(c.Query("trace_id")),
+		TrajId:         strings.TrimSpace(c.Query("traj_id")),
+		SessionId:      strings.TrimSpace(c.Query("session_id")),
+	}
+	// Ignore restricted filters as well as hiding their values so a match
+	// count cannot confirm a guessed provider ID.
+	if c.GetInt("role") >= common.RoleRootUser {
+		filter.UpstreamMessageId = c.Query("upstream_message_id")
+		filter.UpstreamRequestId = c.Query("upstream_request_id")
 	}
 	if admin {
 		filter.Username = c.Query("username")
@@ -252,6 +258,23 @@ func isAdmin(c *gin.Context) bool {
 	return c.GetInt("role") >= common.RoleAdminUser
 }
 
+// Legacy providers also stored upstream IDs in other. Timing snapshots can
+// contain one per attempt, including failed attempts before a successful retry.
+func stripUpstreamLogIDs(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		delete(v, "upstream_request_id")
+		delete(v, "upstream_message_id")
+		for _, child := range v {
+			stripUpstreamLogIDs(child)
+		}
+	case []any:
+		for _, child := range v {
+			stripUpstreamLogIDs(child)
+		}
+	}
+}
+
 // sanitizeLogChannelInfoForRole removes root-only IP and upstream routing details from
 // responses returned to every lower role while preserving unrelated admin_info
 // diagnostics that those roles are otherwise allowed to inspect.
@@ -267,17 +290,22 @@ func sanitizeLogChannelInfoForRole(logs []*model.Log, role int) {
 		log.ChannelId = 0
 		log.ChannelName = ""
 		log.Ip = ""
+		log.UpstreamRequestId = ""
+		log.UpstreamMessageId = ""
+		// Token lookups may also contain the original provider response with its ID.
+		log.Response = ""
 
 		other, _ := common.StrToMap(log.Other)
 		if other == nil {
 			continue
 		}
+		stripUpstreamLogIDs(other)
 		delete(other, "is_model_mapped")
 		delete(other, "upstream_model_name")
 		delete(other, "ip")
 		delete(other, "caller_ip")
 		delete(other, "server_ip")
-		adminInfo, ok := other["admin_info"].(map[string]interface{})
+		adminInfo, ok := other["admin_info"].(map[string]any)
 		if !ok {
 			log.Other = common.MapToJsonStr(other)
 			continue
@@ -396,7 +424,7 @@ func exportLogs(c *gin.Context, all bool) {
 		}
 		// Streaming exports obey the same raw-payload and routing visibility as lists.
 		if c.GetInt("role") < common.RoleRootUser {
-			log.Request, log.Response, log.Usage = "", "", ""
+			log.Request, log.Usage = "", ""
 			log.Header = nil
 			sanitizeLogChannelInfoForRole([]*model.Log{log}, c.GetInt("role"))
 		}
@@ -550,28 +578,23 @@ func GetLogsSelfStat(c *gin.Context) {
 	return
 }
 
+// Spreadsheet applications can interpret provider-supplied IDs as formulas.
+func csvMessageID(id string) string {
+	trimmed := strings.TrimLeft(id, " \t\r\n")
+	if trimmed != "" && strings.ContainsRune("=+-@", rune(trimmed[0])) {
+		return "'" + id
+	}
+	return id
+}
+
 // ExportLogsCSV 仅 root 可调用：按筛选条件导出日志为 CSV，时间范围最大 7 天，不包含 request/response 字段。
 func ExportLogsCSV(c *gin.Context) {
 	if c.GetInt("role") < common.RoleRootUser {
 		c.AbortWithStatus(http.StatusForbidden)
 		return
 	}
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	username := c.Query("username")
-	tokenName := c.Query("token_name")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	clientUserId := c.Query("client_user_id")
-	// uid(client_user_id) 可能含 +，URL 解码后 + 会被还原成空格，这里还原回来
-	clientUserId = strings.ReplaceAll(clientUserId, " ", "+")
-	requestId := c.Query("request_id")
-	mtSessionId := strings.TrimSpace(c.Query("mt_session_id"))
-	traceId := strings.TrimSpace(c.Query("trace_id"))
-	trajId := strings.TrimSpace(c.Query("traj_id"))
-	sessionId := strings.TrimSpace(c.Query("session_id"))
+	filter := logFilterFromQuery(c, true)
+	startTimestamp, endTimestamp := filter.StartTimestamp, filter.EndTimestamp
 
 	if startTimestamp == 0 || endTimestamp == 0 {
 		c.JSON(http.StatusOK, gin.H{
@@ -596,7 +619,7 @@ func ExportLogsCSV(c *gin.Context) {
 		return
 	}
 
-	logs, err := model.GetLogsForExport(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, clientUserId, requestId, mtSessionId, traceId, trajId, sessionId)
+	logs, err := model.GetLogsForExport(filter)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -618,7 +641,7 @@ func ExportLogsCSV(c *gin.Context) {
 		"ID", "UserID", "CreatedAt", "Type", "Content", "Username", "TokenName",
 		"ModelName", "Quota", "PromptTokens", "CompletionTokens", "UseTime",
 		"IsStream", "ChannelId", "ChannelName", "TokenId", "Group", "IP",
-		"RequestId", "ClientUserId", "ClientScenairo", "ProjectName", "PlanId",
+		"RequestId", "MessageId", "UpstreamMessageId", "ClientUserId", "ClientScenairo", "ProjectName", "PlanId",
 		"Other",
 	})
 	for _, log := range logs {
@@ -642,6 +665,7 @@ func ExportLogsCSV(c *gin.Context) {
 			log.Group,
 			log.Ip,
 			log.RequestId,
+			csvMessageID(log.MessageId), csvMessageID(log.UpstreamMessageId),
 			log.ClientUserId,
 			log.ClientScenairo,
 			log.ProjectName,

@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/ali"
 	"github.com/QuantumNous/new-api/relay/channel/ali_dashscope"
@@ -75,7 +76,7 @@ func qwenASRContext(t *testing.T, fields map[string]string, files ...[]byte) (*g
 }
 
 func TestQwenAudioASRRequestContract(t *testing.T) {
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	wav := qwenASRWAV(1)
 	ctx, _ := qwenASRContext(t, map[string]string{
 		"model": ali_dashscope.QwenAudioASRModel, "language": "zh",
@@ -154,7 +155,7 @@ func TestQwenAudioASRRequestContract(t *testing.T) {
 func TestQwenAudioASRResponseContract(t *testing.T) {
 	const output = `"request_id":"asr-id","output":{"text":"完整文本。","sentences":[{"sentence_id":0,"channel_id":0,"text":"partial"},{"sentence_id":0,"channel_id":0,"sentence_end":true,"text":"完整文本。","begin_time":0,"end_time":1234,"speaker_id":0,"words":[{"text":"完整","punctuation":"。","begin_time":0,"end_time":1234,"speaker_id":null,"fixed":false}]},{"sentence_id":1,"channel_id":0,"text":"第二句","speaker_id":null}]}`
 	const validUsage = `{"input_tokens":2000,"output_tokens":200,"total_tokens":2200,"duration":1.234}`
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	for _, format := range []string{"json", "text", "verbose_json", "dashscope"} {
 		t.Run(format, func(t *testing.T) {
 			body := "{" + output + `,"usage":` + validUsage + "}"
@@ -248,7 +249,7 @@ func TestQwenAudioASRRelayBillingDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := setupRelayBillingDatabase(t, dialect)
-			extraModels := []any{&model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.QuotaDataAppliedEvent{}, &model.CliendUserQuota{}, &model.ProjectAllocation{}}
+			extraModels := []any{&model.QuotaData{}, &model.QuotaDataEventRecord{}, &model.CliendUserQuota{}, &model.ProjectAllocation{}}
 			require.NoError(t, db.AutoMigrate(extraModels...))
 			oldExport, oldCount := common.DataExportEnabled, constant.CountToken
 			common.DataExportEnabled, constant.CountToken = true, true
@@ -288,7 +289,7 @@ func TestQwenAudioASRRelayBillingDatabaseMatrix(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					constant.CountToken = !tc.disabled
 					if tc.noLogs {
-						t.Setenv("SAVE_REQUEST_RESPONSE", "false")
+						testutil.SetLogOption(t, common.SaveRequestResponse, false)
 					}
 					user := model.User{Username: fmt.Sprintf("asr%d", index), AffCode: fmt.Sprintf("a%d", index), Quota: 100000, Group: "default", Status: common.UserStatusEnabled}
 					if tc.insufficient {

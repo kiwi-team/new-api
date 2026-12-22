@@ -127,6 +127,9 @@ func GetUserMenu(user *model.User) UserMenu {
 		return UserMenu{TopbarMode: TopbarNormal, Pages: nil}
 	}
 
+	if user.Role == common.RoleChannelProvider {
+		return UserMenu{TopbarMode: TopbarNormal, Pages: []string{PageChannel, PagePersonal}}
+	}
 	// 模型渠道监控只给系统 root 账号看。
 	if user.Role >= common.RoleRootUser {
 		return UserMenu{TopbarMode: TopbarNormal, Pages: allRootPages}

@@ -64,7 +64,12 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 		return
 	}
-	if user.Role < minRole {
+	if user.Role == common.RoleChannelProvider {
+		if user.Id <= 0 || !providerRouteAllowed(c, minRole, useAccessToken) {
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+	} else if user.Role < minRole || (minRole == common.RoleChannelProvider && user.Role < common.RoleAdminUser) {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
@@ -88,7 +93,7 @@ func authHelper(c *gin.Context, minRole int) {
 	// 的写接口都会自动留痕（无需在路由上单独挂审计中间件，避免漏挂）。
 	// handler 内手动埋点者会设置 ContextKeyAuditLogged，finishAdminAudit 据此跳过。
 	var auditWriter *auditResponseWriter
-	if minRole >= common.RoleAdminUser {
+	if minRole >= common.RoleAdminUser || minRole == common.RoleChannelProvider {
 		auditWriter = beginAdminAudit(c)
 	}
 
@@ -120,6 +125,10 @@ func TryUserAuth() func(c *gin.Context) {
 			if user.Status != common.UserStatusEnabled || !enforceAccessTokenRoute(c, lookup, false) {
 				credentialKind = dashboardCredentialUnmatched
 			}
+		}
+		if credentialKind != dashboardCredentialUnmatched && user.Role == common.RoleChannelProvider && c.FullPath() != "/api/oauth/state" {
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
 		}
 		if credentialKind != dashboardCredentialUnmatched {
 			setDashboardAuthContext(c, user, identity, credentialKind == dashboardCredentialPAT)
@@ -182,7 +191,7 @@ func mixRouterAuthHelper(c *gin.Context, minRole int) {
 		})
 		return
 	}
-	if !validUserInfo(user.Username, user.Role) || user.Role < minRole {
+	if user.Role == common.RoleChannelProvider || !validUserInfo(user.Username, user.Role) || user.Role < minRole {
 		c.AbortWithStatusJSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "无权进行此操作，用户信息无效",
@@ -488,7 +497,14 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		role := c.GetInt("role")
 		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
+		allowed := authz.Can(userID, role, permission)
+		if role == common.RoleChannelProvider && providerChannelRoute(c) {
+			// The picker exposes channel metadata only. This exception never
+			// grants access to plugin administration or request processors.
+			allowed = authz.ProviderChannelPermission(permission) ||
+				(permission == authz.TaskPluginBind && c.FullPath() == "/api/task_plugin_options")
+		}
+		if allowed {
 			c.Next()
 			return
 		}
@@ -518,6 +534,10 @@ func TokenOrUserAuth() func(c *gin.Context) {
 			_, user, err := service.ValidateLoginSession(identity)
 			if err != nil {
 				writeDashboardAuthError(c, err)
+				return
+			}
+			if user.Role == common.RoleChannelProvider {
+				abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 				return
 			}
 			setDashboardAuthContext(c, user, identity, false)
@@ -598,7 +618,7 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			c.Abort()
 			return
 		}
-		if userCache.Status != common.UserStatusEnabled {
+		if userCache.Status != common.UserStatusEnabled || userCache.Role == common.RoleChannelProvider {
 			common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthUserBanned)))
 			c.Abort()
 			return
@@ -616,7 +636,7 @@ func TokenAuth() func(c *gin.Context) {
 		authTiming := common.StartTimingPhase(c.Request.Context(), "auth")
 		defer authTiming.End()
 		// Snapshot client headers before provider-specific authentication rewrites Authorization.
-		if common.SaveRequestHeaders {
+		if common.SaveRequestHeaders.Enabled() {
 			snapshotLogHeaders(c)
 		}
 		// 先检测是否为ws
@@ -747,7 +767,7 @@ func TokenAuth() func(c *gin.Context) {
 				common.TranslateMessage(c, i18n.MsgDatabaseError))
 			return
 		}
-		userEnabled := userCache.Status == common.UserStatusEnabled
+		userEnabled := userCache.Status == common.UserStatusEnabled && userCache.Role != common.RoleChannelProvider
 		if !userEnabled {
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return

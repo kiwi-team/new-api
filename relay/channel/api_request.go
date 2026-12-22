@@ -543,6 +543,14 @@ func DoWssRequest(a interface {
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
+	if common2.GetContextKeyInt(c, appconstant.ContextKeyChannelOwnerUserID) > 0 {
+		if handshake.URL.Scheme != "wss" {
+			return nil, fmt.Errorf("supplier WebSocket requires TLS")
+		}
+		dialer.Proxy = nil
+		dialer.NetDialContext = service.DialSupplier
+		dialer.TLSClientConfig = nil
+	}
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
 	if err != nil {
 		statusCode := http.StatusInternalServerError
@@ -598,10 +606,20 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	client, err := service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
+	var client *http.Client
+	var err error
+	if common2.GetContextKeyInt(c, appconstant.ContextKeyChannelOwnerUserID) > 0 {
+		if req.URL.Scheme != "https" {
+			return nil, fmt.Errorf("supplier request requires TLS")
+		}
+		client = service.SupplierHTTPClient()
+	} else {
+		client, err = service.GetChannelHTTPClient(info.GetChannelID(), info.ChannelSetting)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
+	client = service.HTTP2RetryClient(c, info.GetChannelID(), client)
 	client, err = service.GooglePrivacyHTTPClient(client, service.GoogleRequestPrivacyForChannel(info.ChannelType, info.ChannelSetting))
 	if err != nil {
 		return nil, err

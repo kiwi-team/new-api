@@ -511,6 +511,11 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		}
 	}
 
+	// A buffered stream already captured its ID from the original events.
+	// The reconstructed JSON may contain a gateway-generated fallback.
+	if !info.BufferStreamResponse {
+		common.CaptureUpstreamMessageID(c, responseBody)
+	}
 	err = common.Unmarshal(responseBody, &simpleResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)

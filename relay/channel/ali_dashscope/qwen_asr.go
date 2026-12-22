@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -255,7 +254,7 @@ func prepareQwenAudioASRRequest(c *gin.Context) (*QwenAudioASRRequest, error) {
 		return nil, common.ErrRequestBodyTooLarge
 	}
 	request.Input.Messages = append(request.Input.Messages, qwenASRMessage{Role: "user", Content: []qwenASRContent{{Type: "input_audio", InputAudio: &qwenASRAudio{Data: "[audio omitted]"}}}})
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		c.Set(QwenASRRequestLogKey, common.JsonStringify(request))
 	}
 	request.Input.Messages[len(request.Input.Messages)-1].Content[0].InputAudio.Data = prefix + base64.StdEncoding.EncodeToString(data)
@@ -346,7 +345,7 @@ func qwenAudioASRHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	if result.Output == nil || result.Output.Text == nil {
 		return asrAPIError(errors.New(i18n.T(c, i18n.MsgRelayASRResponseInvalid, map[string]any{"Error": "Qwen ASR response is missing output.text"}))), nil
 	}
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" {
+	if common.SaveRequestResponse.Enabled() {
 		common.SetContextKey(c, constant.ContextKeySdkResponseStr, string(body))
 	}
 	var upstreamUsage struct {

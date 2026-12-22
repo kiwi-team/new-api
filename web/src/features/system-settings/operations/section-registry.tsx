@@ -114,6 +114,9 @@ const OPERATIONS_SECTIONS = [
         defaultValues={{
           UserLogQueryLimitDays: Number(settings.UserLogQueryLimitDays) || 14,
           LogConsumeEnabled: Boolean(settings.LogConsumeEnabled),
+          SAVE_ERROR_LOG: settings.SAVE_ERROR_LOG ?? false,
+          SAVE_REQUEST_RESPONSE: settings.SAVE_REQUEST_RESPONSE ?? false,
+          SAVE_REQUEST_HEADERS: settings.SAVE_REQUEST_HEADERS ?? false,
           'log_setting.user_export_enabled':
             settings['log_setting.user_export_enabled'] ?? true,
           'log_setting.max_range_days':

@@ -734,6 +734,21 @@ export function useChannelsColumns(
         },
         size: 80,
       },
+      {
+        accessorKey: 'owner_user_id',
+        header: t('Provider ID'),
+        cell: ({ row }) =>
+          row.original.owner_user_id ? (
+            <TableId
+              value={
+                sensitiveVisible ? row.original.owner_user_id : SENSITIVE_MASK
+              }
+            />
+          ) : (
+            '—'
+          ),
+        size: 100,
+      },
       // Name column
       {
         accessorKey: 'name',

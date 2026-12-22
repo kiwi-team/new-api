@@ -147,17 +147,10 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 		)
 	}
 
+	promptTokens := info.GetEstimatePromptTokens()
+	usage = &dto.Usage{PromptTokens: promptTokens, TotalTokens: promptTokens}
+
 	common.SetContextKey(c, constant.ContextKeyAudioUrl, audioUrl)
 	common.ApiSuccess(c, gin.H{"audio_url": audioUrl})
-	// Determine content type - default to mp3
-	//contentType := "audio/mpeg"
-	//c.Data(http.StatusOK, contentType, audioData)
-
-	usage = &dto.Usage{
-		PromptTokens:     info.Usage.PromptTokens, //info.PromptTokens,
-		CompletionTokens: 0,
-		TotalTokens:      info.Usage.PromptTokens, //info.PromptTokens,
-	}
-
 	return usage, nil
 }

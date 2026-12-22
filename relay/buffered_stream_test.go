@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -75,7 +76,7 @@ func TestBufferedChatAggregation(t *testing.T) {
 	info.ChannelSetting.ModelOutputMapping = `{"provider-m1":"public-m1","public-m1":"must-not-map-twice"}`
 	info.ChannelSetting.ForceFormat = true
 	info.UpstreamModelName = "provider-m1"
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(bridgeSSE(
 		`{"id":"chat-1","created":123,"model":"provider-m1","system_fingerprint":"fp","choices":[{"index":1,"delta":{"role":"assistant","content":"second"}},{"index":0,"delta":{"reasoning_content":"think","signature":"sig","tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"two","arguments":"{\"b\":"}},{"index":0,"id":"call_a","type":"function","function":{"name":"one","arguments":"{\"a\":"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{"content":"hello ","reasoning_content":" more","tool_calls":[{"index":0,"function":{"arguments":"1}"}},{"index":1,"function":{"arguments":"2}"}}],"annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com"}}]}},{"index":1,"delta":{},"finish_reason":"stop"}]}`,
@@ -89,6 +90,7 @@ func TestBufferedChatAggregation(t *testing.T) {
 	assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
 	assert.Equal(t, recorder.Body.String(), logged)
 	assert.Equal(t, "chat.completion", gjson.Get(logged, "object").String())
+	assert.Equal(t, "chat-1", common.GetResponseIDs(c).UpstreamMessageID)
 	assert.Equal(t, "public-m1", gjson.Get(logged, "model").String())
 	assert.Equal(t, "fp", gjson.Get(logged, "system_fingerprint").String())
 	assert.Equal(t, "hello world", gjson.Get(logged, "choices.0.message.content").String())
@@ -271,7 +273,7 @@ func TestBufferedStreamAttemptPolicyAndRetry(t *testing.T) {
 
 func TestBufferedStreamForcesFinalUpstreamBody(t *testing.T) {
 	database := bridgeAccountingDatabase(t)
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	for _, passthrough := range []bool{false, true} {
 		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
 			t.Run(fmt.Sprintf("%s/passthrough=%t", format, passthrough), func(t *testing.T) {
@@ -378,7 +380,7 @@ func bridgeAccountingDatabase(t *testing.T) *gorm.DB {
 
 func TestBufferedStreamRetryRestoresNonStreamAndSettlesOnce(t *testing.T) {
 	database := bridgeAccountingDatabase(t)
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	modes := make(chan bool, 2)
 	var attempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -434,6 +436,16 @@ func TestBufferedStreamPassthroughOnlyChangesStream(t *testing.T) {
 			assert.JSONEq(t, `{"model":"m1","stream":true,"stream_options":{"include_usage":false},"extra":{"keep":0},"temperature":0}`, string(actual))
 		})
 	}
+}
+
+func TestBufferedStreamDoesNotLogGeneratedIDAsUpstream(t *testing.T) {
+	c, recorder, info := bridgeContext(t, types.RelayFormatOpenAI)
+	body := bridgeSSE(`{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`, `[DONE]`)
+	resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+	_, _, apiErr := doBufferedStreamResponse(c, resp, info, &openai.Adaptor{})
+	require.Nil(t, apiErr)
+	assert.NotEmpty(t, gjson.Get(recorder.Body.String(), "id").String())
+	assert.Empty(t, common.GetResponseIDs(c).UpstreamMessageID)
 }
 
 func TestBufferedStreamCrossProtocolAndMissingUsage(t *testing.T) {
@@ -499,7 +511,7 @@ func TestBufferedMessagesEstimatesUnreportedOutput(t *testing.T) {
 
 func TestBufferedGlobalResponsesRoutePreservesLogsAndOverrides(t *testing.T) {
 	database := bridgeAccountingDatabase(t)
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	settings := model_setting.GetGlobalSettings()
 	previousPolicy := settings.ChatCompletionsToResponsesPolicy
 	settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{Enabled: true, AllChannels: true, ModelPatterns: []string{"^m1$"}}

@@ -121,21 +121,24 @@ func GetAllErrorLogs(c *gin.Context) {
 	trajId := strings.TrimSpace(c.Query("traj_id"))
 	sessionId := strings.TrimSpace(c.Query("session_id"))
 	logs, total, err := model.GetAllErrorLog(&hostdto.ErrorLogsRequest{
-		Id:           logIDFilter(c),
-		Ip:           strings.TrimSpace(c.Query("ip")),
-		RequestId:    requestId,
-		ChannelId:    channel,
-		ModelName:    modelName,
-		StartTime:    startTimestamp,
-		EndTime:      endTimestamp,
-		Page:         p,
-		PageSize:     pageSize,
-		TokenId:      tokenId,
-		ClientUserId: clientUserId,
-		MtSessionId:  mtSessionId,
-		TraceId:      traceId,
-		TrajId:       trajId,
-		SessionId:    sessionId,
+		Id:                logIDFilter(c),
+		Ip:                strings.TrimSpace(c.Query("ip")),
+		MessageId:         c.Query("message_id"),
+		UpstreamMessageId: c.Query("upstream_message_id"),
+		UpstreamRequestId: c.Query("upstream_request_id"),
+		RequestId:         requestId,
+		ChannelId:         channel,
+		ModelName:         modelName,
+		StartTime:         startTimestamp,
+		EndTime:           endTimestamp,
+		Page:              p,
+		PageSize:          pageSize,
+		TokenId:           tokenId,
+		ClientUserId:      clientUserId,
+		MtSessionId:       mtSessionId,
+		TraceId:           traceId,
+		TrajId:            trajId,
+		SessionId:         sessionId,
 	})
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -197,18 +200,21 @@ func ExportErrorLogsCSV(c *gin.Context) {
 	}
 
 	logs, err := model.GetErrorLogsForExport(&hostdto.ErrorLogsRequest{
-		Id:           logIDFilter(c),
-		Ip:           strings.TrimSpace(c.Query("ip")),
-		RequestId:    requestId,
-		ChannelId:    channel,
-		ModelName:    modelName,
-		StartTime:    startTimestamp,
-		EndTime:      endTimestamp,
-		TokenId:      tokenId,
-		ClientUserId: clientUserId,
-		MtSessionId:  mtSessionId,
-		TraceId:      traceId,
-		TrajId:       trajId,
+		Id:                logIDFilter(c),
+		Ip:                strings.TrimSpace(c.Query("ip")),
+		MessageId:         c.Query("message_id"),
+		UpstreamMessageId: c.Query("upstream_message_id"),
+		UpstreamRequestId: c.Query("upstream_request_id"),
+		RequestId:         requestId,
+		ChannelId:         channel,
+		ModelName:         modelName,
+		StartTime:         startTimestamp,
+		EndTime:           endTimestamp,
+		TokenId:           tokenId,
+		ClientUserId:      clientUserId,
+		MtSessionId:       mtSessionId,
+		TraceId:           traceId,
+		TrajId:            trajId,
 	})
 	if err != nil {
 		common.ApiError(c, err)
@@ -237,7 +243,7 @@ func ExportErrorLogsCSV(c *gin.Context) {
 	_ = w.Write([]string{
 		"ID", "CreatedAt", "UserID", "ChannelId", "ChannelName", "TokenId", "TokenName",
 		"ModelName", "StatusCode", "Code", "Type", "Message", "Param", "UseTimeMs",
-		"RequestId", "IP", "ClientUserId", "ClientScenairo", "Body", "Extra", "Header", "RequestPath", "UpstreamRequestId",
+		"RequestId", "IP", "ClientUserId", "ClientScenairo", "Body", "Extra", "Header", "RequestPath", "MessageId", "UpstreamMessageId", "UpstreamRequestId",
 	})
 	for _, log := range logs {
 		_ = w.Write([]string{
@@ -263,6 +269,7 @@ func ExportErrorLogsCSV(c *gin.Context) {
 			deref(log.Extra),
 			deref(log.Header),
 			log.RequestPath,
+			csvMessageID(log.MessageId), csvMessageID(log.UpstreamMessageId),
 			log.UpstreamRequestId,
 		})
 	}

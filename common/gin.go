@@ -56,6 +56,7 @@ const KeyChannelRaceResult = "key_channel_race_result"
 const KeyChannelRaceBillingRequestId = "key_channel_race_billing_request_id"
 const KeyChannelRaceWinnerChannelId = "key_channel_race_winner_channel_id"
 const keyBodyReadError = "key_body_read_error"
+const keyRequestBodySize = "key_request_body_size"
 
 var ErrRequestBodyTooLarge = errors.New("request body too large")
 
@@ -79,6 +80,14 @@ func NormalizeRelayPath(path string) string {
 	return path
 }
 
+// RequestBodySize returns the complete decoded client payload size, or nil
+// when the body was not read successfully. Logging must never trigger a read.
+func RequestBodySize(c *gin.Context) *int64 {
+	value, _ := c.Get(keyRequestBodySize)
+	size, _ := value.(*int64)
+	return size
+}
+
 func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 	// 首先检查是否有 BodyStorage 缓存
 	if storage, exists := c.Get(KeyBodyStorage); exists && storage != nil {
@@ -99,6 +108,7 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 				return nil, err
 			}
 			c.Set(KeyBodyStorage, bs)
+			c.Set(keyRequestBodySize, new(bs.Size()))
 			return bs, nil
 		}
 	}
@@ -150,11 +160,14 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 
 	// 缓存存储对象
 	c.Set(KeyBodyStorage, storage)
+	// Rewrites and retries may replace or release KeyBodyStorage before logging.
+	size := storage.Size()
+	c.Set(keyRequestBodySize, &size)
 	if t := TimingFromContext(c.Request.Context()); t != nil {
 		t.mu.Lock()
 		if _, ready := t.offsets["body_storage_ready_at_ms"]; !ready {
 			t.offsets["body_storage_ready_at_ms"] = t.offset()
-			t.metrics["decoded_body_bytes"] = storage.Size()
+			t.metrics["decoded_body_bytes"] = size
 			t.ingress.storage = "memory"
 			if storage.IsDisk() {
 				t.ingress.storage = "disk"

@@ -40,16 +40,22 @@ import { ChannelsTable } from './components/channels-table'
 
 export function Channels() {
   const { t } = useTranslation()
+  const supplier = useAuthStore(
+    (s) => s.auth.user?.role === ROLE.CHANNEL_PROVIDER
+  )
   const isRoot = useAuthStore(
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
   const channelOpsQuery = useQuery({
     queryKey: ['channel-ops'],
+    enabled: !supplier,
     queryFn: async () => requireServerSuccess(await getChannelOps()),
     retry: false,
     staleTime: 5 * 60 * 1000,
   })
-  const retryTimes = channelOpsQuery.data?.data?.retry_times
+  const retryTimes = supplier
+    ? undefined
+    : channelOpsQuery.data?.data?.retry_times
   const retryLabel =
     typeof retryTimes === 'number' ? `${t('Max Retries')}: ${retryTimes}` : null
   let retryBadge = null
@@ -86,11 +92,13 @@ export function Channels() {
   }
 
   return (
-    <ChannelsProvider>
+    <ChannelsProvider supplier={supplier}>
       <SectionPageLayout fixedContent>
         <SectionPageLayout.Title>
           <span className='flex min-w-0 items-center gap-2'>
-            <span className='truncate'>{t('Channels')}</span>
+            <span className='truncate'>
+              {supplier ? t('My Channels') : t('Channels')}
+            </span>
             {retryBadge}
           </span>
         </SectionPageLayout.Title>

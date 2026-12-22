@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -19,9 +21,10 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"golang.org/x/sync/errgroup"
 )
 
-// The channel key authorizes token issuance and reconciliation on the configured
+// The channel key authorizes file creation, token issuance and reconciliation on the configured
 // Reactor origin. Signaling uses a scoped JWT. Presigned uploads carry neither credential.
 type reactorCoordinator struct {
 	model   string
@@ -88,6 +91,15 @@ func (r *reactorCoordinator) request(ctx context.Context, method, path string, b
 	}
 	resp, err := r.http.Do(req)
 	if err != nil {
+		if path == "/files" {
+			if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+				return 0, errors.New("Reactor certificate verification failed")
+			}
+			if dns, ok := errors.AsType[*net.DNSError](err); ok && dns.IsNotFound {
+				return 0, errors.New("Reactor endpoint not found")
+			}
+			return 0, reactorFileError{}
+		}
 		return 0, errors.New("Reactor request failed")
 	}
 	defer resp.Body.Close()
@@ -95,6 +107,9 @@ func (r *reactorCoordinator) request(ctx context.Context, method, path string, b
 		return resp.StatusCode, reactorTokenForbidden(resp)
 	}
 	if resp.StatusCode/100 != 2 {
+		if path == "/files" {
+			return resp.StatusCode, reactorFileError{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
+		}
 		return resp.StatusCode, fmt.Errorf("Reactor returned HTTP %d", resp.StatusCode)
 	}
 	if out != nil && resp.StatusCode != http.StatusAccepted {
@@ -137,37 +152,152 @@ func validReactorID(id string) bool {
 	return true
 }
 
-// The second result is a client-visible diagnostic. Presigned URLs, transport errors
-// and upstream response bodies can contain credentials and must never reach it.
-func (r *reactorCoordinator) upload(ctx context.Context, img *dto.WorldImage) (*reactorwire.FileRef, string) {
-	name := "reference.png"
-	if img.MimeType == "image/jpeg" {
-		name = "reference.jpg"
+type reactorFileError struct {
+	status     int
+	retryAfter string
+}
+
+func (e reactorFileError) Error() string { return reactorHTTPCode("presign", e.status) }
+
+// Zero means a permanent failure. Never shorten a server's Retry-After.
+// The shared upload context bounds both requests and backoff.
+func reactorRetryDelay(status int, after string) time.Duration {
+	switch status {
+	case 0, 408, 429, 500, 502, 503, 504:
+	default:
+		return 0
 	}
-	var upload struct {
-		ID  string `json:"presigned_id"`
-		URL string `json:"presigned_url"`
+	const base = 250 * time.Millisecond
+	if n, err := strconv.ParseUint(after, 10, 32); err == nil {
+		return max(base, time.Duration(n)*time.Second)
 	}
-	status, err := r.request(ctx, http.MethodPost, "/sessions/"+r.session+"/uploads", map[string]any{"name": name, "mime_type": img.MimeType, "size": len(img.Data)}, &upload, "")
-	if err != nil {
-		switch {
-		case ctx.Err() == context.DeadlineExceeded:
-			return nil, "presign_timeout"
-		case status == 0:
-			return nil, "presign_request_failed"
-		case status/100 != 2:
-			return nil, fmt.Sprintf("presign_http_%d", status)
-		default:
-			return nil, "presign_invalid_response"
+	if t, err := http.ParseTime(after); err == nil {
+		return max(base, time.Until(t))
+	}
+	return base
+}
+
+func waitReactorUpload(ctx context.Context, delay time.Duration) bool {
+	if deadline, ok := ctx.Deadline(); delay <= 0 || ok && time.Until(deadline) <= delay {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
+	}
+}
+
+// A file belongs to this request only. Do not cache it across users or send
+// account credentials, signed URLs or upstream response bodies to the client.
+func (r *reactorCoordinator) preupload(ctx context.Context, key string, world *dto.WorldCreate) ([]*reactorwire.FileRef, string) {
+	batch, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	images := append([]dto.WorldImage{*world.ReferenceImage}, world.CharacterImages...)
+	refs := make([]*reactorwire.FileRef, len(images))
+	logs := make([][]string, len(images))
+	group, work := errgroup.WithContext(batch)
+	group.SetLimit(2)
+	for i := range images {
+		group.Go(func() error {
+			if work.Err() != nil {
+				return work.Err()
+			}
+			ref, detail := r.upload(work, key, i, &images[i], &logs[i])
+			if detail != "" {
+				return errors.New(detail)
+			}
+			refs[i] = ref
+			return nil
+		})
+	}
+	err := group.Wait()
+	for _, attempts := range logs {
+		for _, msg := range attempts {
+			logger.LogInfo(ctx, msg)
 		}
 	}
-	to, err := url.Parse(upload.URL)
-	if err != nil || to.User != nil || to.Host == "" || to.Fragment != "" || upload.ID == "" {
-		return nil, "presign_invalid_response"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, upload.URL, bytes.NewReader(img.Data))
 	if err != nil {
-		return nil, "presign_invalid_response"
+		if batch.Err() == context.DeadlineExceeded {
+			return nil, "upload_timeout"
+		}
+		if batch.Err() != nil {
+			return nil, "upload_cancelled"
+		}
+		return nil, err.Error()
+	}
+	return refs, ""
+}
+
+func (r *reactorCoordinator) upload(ctx context.Context, key string, index int, img *dto.WorldImage, logs *[]string) (*reactorwire.FileRef, string) {
+	ext := ".png"
+	if img.MimeType == "image/jpeg" {
+		ext = ".jpg"
+	}
+	name := fmt.Sprintf("reference-%d%s", index, ext)
+	var upload struct {
+		ID  string `json:"file_id"`
+		URL string `json:"presigned_url"`
+	}
+	for attempt := 1; ; attempt++ {
+		at := time.Now()
+		req, cancel := context.WithTimeout(ctx, 5*time.Second)
+		status, err := r.request(req, http.MethodPost, "/files", map[string]any{"name": name, "mime_type": img.MimeType, "size": len(img.Data)}, &upload, key)
+		timedOut := req.Err() == context.DeadlineExceeded
+		cancel()
+		*logs = append(*logs, common.LogText("Reactor file %d presign attempt=%d bytes=%d status=%d elapsed_ms=%d", index, attempt, len(img.Data), status, time.Since(at).Milliseconds()))
+		if err == nil {
+			if !validReactorID(upload.ID) || strings.ToLower(upload.ID) != upload.ID || upload.URL == "" {
+				return nil, "presign_invalid_response"
+			}
+			break
+		}
+		failure, retry := errors.AsType[reactorFileError](err)
+		if retry && attempt < 2 && waitReactorUpload(ctx, reactorRetryDelay(status, failure.retryAfter)) {
+			continue
+		}
+		if timedOut {
+			return nil, "presign_timeout"
+		}
+		if status == 0 {
+			return nil, "presign_request_failed"
+		}
+		if status/100 == 2 {
+			return nil, "presign_invalid_response"
+		}
+		return nil, reactorHTTPCode("presign", status)
+	}
+	// Retry identical bytes at the same signed destination, never the session.
+	for attempt := 1; ; attempt++ {
+		at := time.Now()
+		req, cancel := context.WithTimeout(ctx, 15*time.Second)
+		delay, detail := r.putFile(req, upload.URL, img)
+		cancel()
+		*logs = append(*logs, common.LogText("Reactor file %d PUT attempt=%d bytes=%d elapsed_ms=%d error=%q", index, attempt, len(img.Data), time.Since(at).Milliseconds(), detail))
+		if detail == "storage_url_check_failed" || detail == "storage_address_blocked" {
+			if destination, err := url.Parse(upload.URL); err == nil {
+				*logs = append(*logs, common.LogText("Reactor upload destination check failed for host %q", destination.Hostname()))
+			}
+		}
+		if detail == "" {
+			break
+		}
+		if attempt >= 3 || delay == 0 || !waitReactorUpload(ctx, max(delay, time.Duration(attempt)*250*time.Millisecond)) {
+			return nil, detail
+		}
+	}
+	return &reactorwire.FileRef{UploadId: upload.ID, Name: name, MimeType: img.MimeType, Size: int64(len(img.Data))}, ""
+}
+
+func (r *reactorCoordinator) putFile(ctx context.Context, address string, img *dto.WorldImage) (time.Duration, string) {
+	to, err := url.Parse(address)
+	if err != nil || to.User != nil || to.Host == "" || to.Fragment != "" {
+		return 0, "presign_invalid_response"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, address, bytes.NewReader(img.Data))
+	if err != nil {
+		return 0, "presign_invalid_response"
 	}
 	req.Header.Set("Content-Type", img.MimeType)
 	base, _ := url.Parse(r.base)
@@ -179,7 +309,7 @@ func (r *reactorCoordinator) upload(ctx context.Context, img *dto.WorldImage) (*
 		resp, err = put.Do(req)
 	} else {
 		if to.Scheme != "https" {
-			return nil, "storage_https_required"
+			return 0, "storage_https_required"
 		}
 		resp, err = service.PutReactorStorage(req)
 	}
@@ -190,26 +320,24 @@ func (r *reactorCoordinator) upload(ctx context.Context, img *dto.WorldImage) (*
 		var network net.Error
 		switch {
 		case errors.Is(err, common.ErrPrivateIPNotAllowed):
-			logger.LogWarn(ctx, common.LogText("Reactor upload destination check failed for host %q", to.Hostname()))
-			return nil, "storage_address_blocked"
+			return 0, "storage_address_blocked"
 		case errors.As(err, &invalidURL):
-			logger.LogWarn(ctx, common.LogText("Reactor upload destination check failed for host %q", to.Hostname()))
-			return nil, "storage_url_check_failed"
+			return 0, "storage_url_check_failed"
 		case errors.Is(err, service.ErrReactorStorageClient):
-			return nil, "storage_client_unavailable"
+			return 0, "storage_client_unavailable"
 		case errors.As(err, &network) && network.Timeout():
-			return nil, "storage_put_timeout"
+			return 250 * time.Millisecond, "storage_put_timeout"
 		case errors.As(err, &dns):
-			return nil, "storage_put_dns_failed"
+			return 0, "storage_put_dns_failed"
 		case errors.As(err, &cert):
-			return nil, "storage_put_tls_failed"
+			return 0, "storage_put_tls_failed"
 		default:
-			return nil, "storage_put_connection_failed"
+			return 250 * time.Millisecond, "storage_put_connection_failed"
 		}
 	}
 	resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Sprintf("storage_put_http_%d", resp.StatusCode)
+		return reactorRetryDelay(resp.StatusCode, resp.Header.Get("Retry-After")), fmt.Sprintf("storage_put_http_%d", resp.StatusCode)
 	}
-	return &reactorwire.FileRef{UploadId: upload.ID, Name: name, MimeType: img.MimeType, Size: int64(len(img.Data))}, ""
+	return 0, ""
 }

@@ -106,6 +106,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { prefillGroupsQueryKeys } from '@/features/models/lib/query-keys'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
@@ -144,6 +145,7 @@ import {
   ADD_MODE_OPTIONS,
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   CHANNEL_STATUS_LABELS,
+  CHANNEL_TYPE_HAPPY_OYSTER,
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_OLLAMA,
   CHANNEL_TYPE_OPTIONS,
@@ -200,7 +202,10 @@ import {
   supportsChannelPluginExtensions,
   supportsNewAPIUpstream,
 } from '../../lib/channel-plugin-extensions'
-import { getChannelTypeConfig } from '../../lib/channel-type-config'
+import {
+  getChannelTypeConfig,
+  happyOysterRegion,
+} from '../../lib/channel-type-config'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -316,6 +321,7 @@ const MODEL_MAPPING_PREVIEW_FALLBACK: Array<{
   target: string
 }> = [{ source: 'client-model', target: 'upstream-model' }]
 
+const CHANNEL_OPTIONS_STALE_TIME_MS = 60_000
 const ADVANCED_CUSTOM_ROUTE_TYPE_PREVIEW_LIMIT = 3
 const UPSTREAM_DETECTED_MODEL_PREVIEW_LIMIT = 8
 const SENSITIVE_FORM_FIELDS = [
@@ -465,6 +471,7 @@ export function ChannelMutateDrawer({
   const queryClient = useQueryClient()
   const { setOpen } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const supplier = currentUser?.role === ROLE.CHANNEL_PROVIDER
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -475,11 +482,13 @@ export function ChannelMutateDrawer({
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.OPERATE
   )
-  const canBindTaskPlugin = hasPermission(
-    currentUser,
-    ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
-    ADMIN_PERMISSION_ACTIONS.BIND
-  )
+  const canBindTaskPlugin =
+    supplier ||
+    hasPermission(
+      currentUser,
+      ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
+      ADMIN_PERMISSION_ACTIONS.BIND
+    )
   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
     useState(false)
@@ -615,21 +624,24 @@ export function ChannelMutateDrawer({
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
-    enabled: open && !showProviderPicker,
+    staleTime: CHANNEL_OPTIONS_STALE_TIME_MS,
+    enabled: open && !showProviderPicker && !supplier,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
     queryKey: ['channel_models'],
     queryFn: async () => requireServerSuccess(await getAllModels()),
-    enabled: open && !showProviderPicker,
+    staleTime: CHANNEL_OPTIONS_STALE_TIME_MS,
+    enabled: open && !showProviderPicker && !supplier,
   })
 
   // Fetch prefill model groups
   const { data: prefillGroupsData } = useQuery({
-    queryKey: ['prefill_groups', 'model'],
+    queryKey: prefillGroupsQueryKeys.list('model'),
     queryFn: async () => requireServerSuccess(await getPrefillGroups('model')),
-    enabled: open && !showProviderPicker,
+    staleTime: CHANNEL_OPTIONS_STALE_TIME_MS,
+    enabled: open && !showProviderPicker && !supplier,
   })
 
   const { copyToClipboard } = useCopyToClipboard()
@@ -654,16 +666,30 @@ export function ChannelMutateDrawer({
   const keyMode = formValues.key_mode
   const currentGroups = formValues.group
   const currentType = formValues.type
-  const baseUrlPlaceholder = [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(
+  const isHappyOyster = currentType === CHANNEL_TYPE_HAPPY_OYSTER
+  const defaultEndpoint = defaultBaseURLs?.[currentType]
+  const needsPublicEndpoint =
+    supplier &&
+    Boolean(defaultEndpoint && !defaultEndpoint.startsWith('https://'))
+  const isInferenceServer = [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(
     currentType
   )
-    ? t(
-        getChannelTypeConfig(currentType).hints?.baseUrl ||
-          FIELD_PLACEHOLDERS.BASE_URL
-      )
-    : defaultBaseURLs?.[currentType] || t(FIELD_PLACEHOLDERS.BASE_URL)
+  let baseUrlPlaceholder = defaultEndpoint || t(FIELD_PLACEHOLDERS.BASE_URL)
+  if (isHappyOyster) {
+    baseUrlPlaceholder = 'https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com'
+  } else if (needsPublicEndpoint || (supplier && isInferenceServer)) {
+    baseUrlPlaceholder = 'https://api.example.com'
+  } else if (isInferenceServer) {
+    baseUrlPlaceholder = t(
+      getChannelTypeConfig(currentType).hints?.baseUrl ||
+        FIELD_PLACEHOLDERS.BASE_URL
+    )
+  }
   const currentStatus = formValues.status
   const currentBaseUrl = formValues.base_url
+  const workspaceRegion = isHappyOyster
+    ? happyOysterRegion(currentBaseUrl)
+    : undefined
   const currentTaskPluginKey = formValues.task_plugin_key
   const currentTaskExtendPluginKeys = formValues.task_extend_plugin_keys
   const currentKey = formValues.key
@@ -789,10 +815,15 @@ export function ChannelMutateDrawer({
       : undefined
 
   // Get all models list
-  const allModelsList = useMemo(
-    () => allModelsData?.data?.map((model) => model.id).filter(Boolean) || [],
-    [allModelsData]
-  )
+  const allModelsList = useMemo(() => {
+    if (isHappyOyster) {
+      return (
+        getChannelTypeConfig(CHANNEL_TYPE_HAPPY_OYSTER).supportedModels ?? []
+      )
+    }
+    if (supplier) return []
+    return allModelsData?.data?.map((model) => model.id).filter(Boolean) || []
+  }, [supplier, allModelsData, isHappyOyster])
 
   // Get basic models for the current channel type
   const basicModels = useMemo(() => {
@@ -808,8 +839,8 @@ export function ChannelMutateDrawer({
 
   // Get prefill groups
   const prefillGroups = useMemo(
-    () => prefillGroupsData?.data || [],
-    [prefillGroupsData]
+    () => (supplier ? [] : prefillGroupsData?.data || []),
+    [supplier, prefillGroupsData]
   )
 
   // Transform groups to multi-select options
@@ -837,6 +868,7 @@ export function ChannelMutateDrawer({
   const taskPluginOptionsQuery = useQuery({
     queryKey: ['task-plugin-options'],
     queryFn: async () => requireServerSuccess(await getTaskPluginOptions()),
+    staleTime: CHANNEL_OPTIONS_STALE_TIME_MS,
     enabled: open && canBindTaskPlugin,
     meta: { errorToast: false },
   })
@@ -1738,6 +1770,17 @@ export function ChannelMutateDrawer({
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
       if (isEditing && !channelData?.data) return
+      if (needsPublicEndpoint && !data.base_url?.trim()) {
+        form.setError(
+          'base_url',
+          {
+            type: 'manual',
+            message: 'Base URL is required for this channel type',
+          },
+          { shouldFocus: true }
+        )
+        return
+      }
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       // Validate key is required when creating
       if (!isEditing && !pluginLogin && !data.key?.trim()) {
@@ -1894,6 +1937,7 @@ export function ChannelMutateDrawer({
       pluginLogin,
       boundTaskPlugin,
       pluginConfigSchema,
+      needsPublicEndpoint,
       providerTarget,
       canEditSensitive,
       sensitiveLocked,
@@ -2185,20 +2229,22 @@ export function ChannelMutateDrawer({
         iconTone='chart-3'
       />
       <div className='grid gap-4 sm:grid-cols-2'>
-        <FormField
-          control={form.control}
-          name='tag'
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>{t('Tag')}</FormLabel>
-              <FormControl>
-                <Input placeholder={t(FIELD_PLACEHOLDERS.TAG)} {...field} />
-              </FormControl>
-              <FormDescription>{t(FIELD_DESCRIPTIONS.TAG)}</FormDescription>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
+        {!supplier && (
+          <FormField
+            control={form.control}
+            name='tag'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Tag')}</FormLabel>
+                <FormControl>
+                  <Input placeholder={t(FIELD_PLACEHOLDERS.TAG)} {...field} />
+                </FormControl>
+                <FormDescription>{t(FIELD_DESCRIPTIONS.TAG)}</FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        )}
 
         <FormField
           control={form.control}
@@ -2793,7 +2839,7 @@ export function ChannelMutateDrawer({
           />
         </div>
 
-        {!isEditing && (
+        {!isEditing && !supplier && (
           <FormField
             control={form.control}
             name='status'
@@ -2989,7 +3035,7 @@ export function ChannelMutateDrawer({
           )}
         />
 
-        {canBindTaskPlugin && (
+        {!supplier && canBindTaskPlugin && (
           <FormField
             control={form.control}
             name='request_plugins'
@@ -3455,7 +3501,7 @@ export function ChannelMutateDrawer({
 
   const modelsSection = (
     <div className='scroll-mt-4'>
-      <ChannelModelsSection>
+      <ChannelModelsSection showGroups={!supplier}>
         <div className='space-y-5'>
           <div className='border-border/60 bg-muted/10 rounded-lg border p-4'>
             {currentType === CHANNEL_TYPE_NEW_API &&
@@ -3849,35 +3895,37 @@ export function ChannelMutateDrawer({
             </div>
           </div>
 
-          <div className='border-border/60 rounded-lg border p-4'>
-            <FormField
-              control={form.control}
-              name='group'
-              render={({ field }) => (
-                <FormItem className='space-y-3'>
-                  <div className='space-y-1'>
-                    <FormLabel required>{t('Groups')}</FormLabel>
-                    <FormDescription>
-                      {t(FIELD_DESCRIPTIONS.GROUP)}
-                    </FormDescription>
-                  </div>
-                  <FormControl>
-                    {isLoadingGroups ? (
-                      <Skeleton className='h-10 w-full' />
-                    ) : (
-                      <MultiSelect
-                        options={groupOptions}
-                        selected={field.value}
-                        onChange={field.onChange}
-                        placeholder={t(FIELD_PLACEHOLDERS.GROUP)}
-                      />
-                    )}
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-          </div>
+          {!supplier && (
+            <div className='border-border/60 rounded-lg border p-4'>
+              <FormField
+                control={form.control}
+                name='group'
+                render={({ field }) => (
+                  <FormItem className='space-y-3'>
+                    <div className='space-y-1'>
+                      <FormLabel required>{t('Groups')}</FormLabel>
+                      <FormDescription>
+                        {t(FIELD_DESCRIPTIONS.GROUP)}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      {isLoadingGroups ? (
+                        <Skeleton className='h-10 w-full' />
+                      ) : (
+                        <MultiSelect
+                          options={groupOptions}
+                          selected={field.value}
+                          onChange={field.onChange}
+                          placeholder={t(FIELD_PLACEHOLDERS.GROUP)}
+                        />
+                      )}
+                    </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+          )}
         </div>
       </ChannelModelsSection>
     </div>
@@ -3907,6 +3955,15 @@ export function ChannelMutateDrawer({
             disabled={sensitiveLocked}
             className='space-y-4 disabled:opacity-60'
           >
+            {supplier && (
+              <Alert>
+                <AlertDescription>
+                  {t(
+                    'Use a public HTTPS endpoint on port 443. Local and private network addresses are blocked.'
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
             {/* Azure (type 3) */}
             {currentType === 3 && (
               <>
@@ -4467,13 +4524,15 @@ export function ChannelMutateDrawer({
               </>
             )}
 
-            {(currentType === 24 || currentType === 83) && (
+            {!supplier && (currentType === 24 || currentType === 83) && (
               <FormField
                 control={form.control}
                 name='world_max_seconds'
                 render={({ field }) => (
                   <FormItem>
-                    <FormLabel>{t('World session maximum duration (seconds)')}</FormLabel>
+                    <FormLabel>
+                      {t('World session maximum duration (seconds)')}
+                    </FormLabel>
                     <FormControl>
                       <Input
                         {...field}
@@ -4482,9 +4541,13 @@ export function ChannelMutateDrawer({
                         max={120}
                         disabled={sensitiveLocked}
                         value={field.value ?? ''}
-                        onChange={(e) => field.onChange(
-                          e.target.value === '' ? undefined : Number(e.target.value)
-                        )}
+                        onChange={(e) =>
+                          field.onChange(
+                            e.target.value === ''
+                              ? undefined
+                              : Number(e.target.value)
+                          )
+                        }
                       />
                     </FormControl>
                     <FormMessage />
@@ -4603,6 +4666,8 @@ export function ChannelMutateDrawer({
                   <FormItem>
                     <FormLabel
                       required={
+                        needsPublicEndpoint ||
+                        isHappyOyster ||
                         currentType === CHANNEL_TYPE_TASK_PLUGIN ||
                         currentType === CHANNEL_TYPE_VLLM ||
                         currentType === CHANNEL_TYPE_SGLANG
@@ -4613,13 +4678,22 @@ export function ChannelMutateDrawer({
                     <FormControl>
                       <Input placeholder={baseUrlPlaceholder} {...field} />
                     </FormControl>
-                    {currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
+                    {isHappyOyster && (
                       <FormDescription>
                         {t(
-                          'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.'
+                          'Use the API host and key from the same Bailian workspace.'
                         )}
                       </FormDescription>
                     )}
+                    {!isHappyOyster &&
+                      !needsPublicEndpoint &&
+                      currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
+                        <FormDescription>
+                          {t(
+                            'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.'
+                          )}
+                        </FormDescription>
+                      )}
                     {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
                       !boundTaskPlugin?.baseUrl && (
                         <FormDescription>
@@ -4683,6 +4757,28 @@ export function ChannelMutateDrawer({
               />
             )}
 
+            {isHappyOyster &&
+              !supplier &&
+              (workspaceRegion === 'custom' || formValues.other) && (
+                <FormField
+                  control={form.control}
+                  name='other'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Region')}</FormLabel>
+                      <FormControl>
+                        <Input placeholder='cn-beijing' {...field} />
+                      </FormControl>
+                      <FormDescription>
+                        {t(
+                          'Set the HappyOyster pricing region to cn-beijing, international or global'
+                        )}
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              )}
             {currentType === CHANNEL_TYPE_ADVANCED_CUSTOM && (
               <FormField
                 control={form.control}
@@ -5169,6 +5265,17 @@ export function ChannelMutateDrawer({
     )
   } else if (isChannelDetailLoading) {
     formContent = <ChannelEditorLoadingState />
+  } else if (supplier) {
+    formContent = (
+      <div className='min-h-0 space-y-5 overflow-y-auto p-4'>
+        {basicSection}
+        {connectionSection}
+        {ollamaOpenAIChatFields}
+        {modelsSection}
+        {modelMappingFields}
+        {notesFields}
+      </div>
+    )
   } else {
     formContent = (
       <ChannelConfiguration
@@ -5425,7 +5532,8 @@ export function ChannelMutateDrawer({
                     {description}
                   </SheetDescription>
                 </div>
-                {viewportWide &&
+                {!supplier &&
+                  viewportWide &&
                   !showProviderPicker &&
                   !channelError &&
                   !isChannelDetailLoading && (

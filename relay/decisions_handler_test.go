@@ -15,6 +15,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/testutil"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
@@ -362,7 +363,7 @@ func TestDecisionsRelayBillingAndLogs(t *testing.T) {
 					captured := make(chan []byte, 2)
 					var attempts atomic.Int32
 					if tc.name == "logging disabled" {
-						t.Setenv("SAVE_REQUEST_RESPONSE", "false")
+						testutil.SetLogOption(t, common.SaveRequestResponse, false)
 					}
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						assert.Equal(t, http.MethodPost, r.Method)
@@ -596,7 +597,7 @@ func setupRelayBillingDatabase(t *testing.T, dialect string) *gorm.DB {
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
-	t.Setenv("SAVE_REQUEST_RESPONSE", "true")
+	testutil.SetLogOption(t, common.SaveRequestResponse, true)
 	return database
 }
 

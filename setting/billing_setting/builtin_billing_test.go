@@ -230,6 +230,9 @@ func TestHappyOysterBuiltinBillingUsesProtocolUsage(t *testing.T) {
 		{"international world", map[string]any{"price_scope": "international", "world_creations": 1, "experience_seconds": 0}, 3850, "international"},
 		{"international travel", map[string]any{"price_scope": "international", "world_creations": 0, "experience_seconds": 60}, 924000, "international"},
 		{"global world and travel", map[string]any{"price_scope": "global", "world_creations": 1, "experience_seconds": 60}, 851544, "global"},
+		{"Beijing world", map[string]any{"price_scope": "global", "region": "cn-beijing", "world_creations": 1, "experience_seconds": 0}, 3534, "cn-beijing"},
+		{"Beijing default travel", map[string]any{"price_scope": "global", "region": "cn-beijing", "world_creations": 0, "experience_seconds": 60}, 848010, "cn-beijing"},
+		{"Beijing maximum travel", map[string]any{"price_scope": "global", "region": "cn-beijing", "world_creations": 0, "experience_seconds": 120}, 1696020, "cn-beijing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cost, trace, err := billingexpr.RunExprWithRequest(expression, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: tc.usage})

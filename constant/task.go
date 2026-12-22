@@ -15,7 +15,17 @@ const (
 	TaskPlatformFAL                           = "fal"
 	TaskPlatformPixverse                      = "pixverse"
 	TaskPlatformLtx                           = "ltx"
+	TaskPlatformSeedWorld                     = "seed_world"
 )
+
+const (
+	SeedWorldModel = "doubao-seed-world-1-0-preview-261215"
+	SeedWorldPath  = "/api/v3/seed_world"
+)
+
+func IsSeedWorldChannel(channelType int) bool {
+	return channelType == ChannelTypeVolcEngine || channelType == ChannelTypeDoubaoVideo
+}
 
 const (
 	SunoActionMusic  = "MUSIC"

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -175,7 +174,7 @@ func relayLiveSession(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPI
 		return types.NewError(err, types.ErrorCodeInvalidRequest)
 	}
 	var requests, responses liveTranscript
-	if os.Getenv("SAVE_REQUEST_RESPONSE") == "true" && common.LogConsumeEnabled {
+	if common.SaveRequestResponse.Enabled() && common.LogConsumeEnabled {
 		limit := common.GetEnvOrDefault("LIVE_LOG_MAX_BYTES", 1<<20)
 		requests = liveTranscript{messages: &info.WsRequestMessages, left: limit}
 		responses = liveTranscript{messages: &info.WsResponseMessages, left: limit}

@@ -1,8 +1,6 @@
 package model
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -10,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -175,6 +174,25 @@ func quotaDataDelta(params *LogQuotaDataCache, createdAt int64) *QuotaData {
 	return quotaData
 }
 
+// The caller already settled the request. Preserve rejected facts for review
+// without attempting another charge or replaying an invalid event.
+func recordSettledQuotaData(params *LogQuotaDataCache) {
+	if params.EventID == "" {
+		params.EventID = uuid.NewString()
+	}
+	if err := LogQuotaData(params); err == nil || !common.DataExportEnabled {
+		return
+	}
+	payload, err := common.Marshal(params)
+	if err == nil {
+		err = spoolQuotaDataEvent(payload, time.Time{}, true)
+	}
+	if err != nil {
+		quotaSpoolFailed.Store(true)
+		common.SysError(common.LogText("Failed to quarantine settled quota data: id=%s, error=%v", params.EventID, err))
+	}
+}
+
 func LogQuotaData(params *LogQuotaDataCache) error {
 	event, err := newQuotaDataEvent(params)
 	if err == nil && !common.DataExportEnabled && common.AlertCollectionEnabled() {
@@ -200,7 +218,7 @@ func RefundQuotaData(task *Task) {
 		username, _ = GetUsernameById(task.UserId, false)
 	}
 	p := task.Properties
-	LogQuotaData(&LogQuotaDataCache{
+	recordSettledQuotaData(&LogQuotaDataCache{
 		EventID:        QuotaDataActionID("task-refund", fmt.Sprintf("%d:%s", task.ID, task.TaskID)),
 		UserId:         task.UserId,
 		Username:       username,
@@ -219,24 +237,6 @@ func RefundQuotaData(task *Task) {
 		// 冲减的是提交时那次请求的金额，请求数不能再加一次。
 		IsSettlementAdjustment: true,
 	})
-}
-
-// SaveQuotaDataCache drains the local spool and database inbox for shutdown and callers
-// of the legacy flush API. Redis events remain recoverable by any live consumer.
-func SaveQuotaDataCache() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	for range 32 {
-		spooled, spoolErr := replayQuotaDataSpool(ctx)
-		count, err := consumeQuotaDataInbox(ctx, true)
-		if err != nil || spoolErr != nil {
-			return errors.Join(err, spoolErr)
-		}
-		if count < quotaDataBatchSize && spooled < quotaDataBatchSize {
-			return nil
-		}
-	}
-	return nil
 }
 
 // GetMonthlyNonProjectQuota 返回某 uid 自 monthStart 起未打项目标签的消耗（原始 quota 单位）。
@@ -327,17 +327,7 @@ func GetQuotaDataStatistics(startTime int64, endTime int64, modelName string, cl
 	statistics := make([]*QuotaDataStatistics, 0)
 	var err error
 
-	// Date logic based on DB type
-	dateField := ""
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		dateField = "strftime('%Y-%m-%d', datetime(created_at, 'unixepoch', '+8 hours'))"
-	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
-		dateField = "DATE_FORMAT(FROM_UNIXTIME(created_at), '%Y-%m-%d')"
-	} else if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		dateField = "TO_CHAR(TO_TIMESTAMP(created_at) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')"
-	} else {
-		dateField = "DATE(created_at)"
-	}
+	dateField := usageAnalysisDateExpr()
 
 	// Build select fields
 	datePart := "'' as date"
@@ -748,7 +738,9 @@ func usageAnalysisDateExpr() string {
 		return "strftime('%Y-%m-%d', datetime(created_at, 'unixepoch', '+8 hours'))"
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
-		return "DATE_FORMAT(FROM_UNIXTIME(created_at), '%Y-%m-%d')"
+		// FROM_UNIXTIME uses the session timezone. Anchor the Unix epoch at
+		// 08:00 in the billing calendar to avoid shifting a credit by one day.
+		return "DATE_FORMAT(TIMESTAMPADD(SECOND, created_at, '1970-01-01 08:00:00'), '%Y-%m-%d')"
 	}
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		return "TO_CHAR(TO_TIMESTAMP(created_at) AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')"
