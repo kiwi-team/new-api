@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -162,6 +163,71 @@ func TestNewStreamScanner_AllowsLargeStreamLine(t *testing.T) {
 	require.True(t, scanner.Scan())
 	assert.Equal(t, "data: "+payload, scanner.Text())
 	require.NoError(t, scanner.Err())
+}
+
+func TestStreamScannerHandler_SSEEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+		end  relaycommon.StreamEndReason
+	}{
+		{
+			name: "multiple data fields including an empty field",
+			body: "\xef\xbb\xbfevent: text\rid: 1\rdata: one\r: ping\rdata\rdata:  two\r\rdata: [DONE]\r\r",
+			want: []string{"one\n\n two"}, end: relaycommon.StreamEndReasonDone,
+		},
+		{
+			name: "multiline object followed by an interrupted event",
+			body: "data: {\"a\":\r\ndata: 1}\r\n\r\ndata: {\"b\":",
+			want: []string{"{\"a\":\n1}"}, end: relaycommon.StreamEndReasonScannerErr,
+		},
+		{
+			name: "legacy JSON line cut off before its line ending",
+			body: `data: {"a":1}`,
+			end:  relaycommon.StreamEndReasonScannerErr,
+		},
+		{
+			name: "complete but malformed JSON still reaches the protocol decoder",
+			body: "data: {\"a\":\n\n",
+			want: []string{`{"a":`}, end: relaycommon.StreamEndReasonEOF,
+		},
+		{
+			name: "legacy JSON lines without blank delimiters",
+			body: "data: {\"a\":1}\ndata: {\"b\":2}\ndata: [DONE]\n",
+			want: []string{`{"a":1}`, `{"b":2}`}, end: relaycommon.StreamEndReasonDone,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, resp, info := setupStreamTest(t, iotest.OneByteReader(strings.NewReader(tc.body)))
+			resp.Header = http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}}
+			var got []string
+			StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+				got = append(got, data)
+			})
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, len(tc.want), info.ReceivedResponseCount)
+			assert.Equal(t, tc.end, info.StreamStatus.EndReason)
+			if tc.end == relaycommon.StreamEndReasonScannerErr {
+				assert.ErrorIs(t, info.StreamStatus.EndError, io.ErrUnexpectedEOF)
+			}
+		})
+	}
+}
+
+func TestStreamScannerHandler_MultilineEventLimit(t *testing.T) {
+	oldBufferMB := constant.StreamScannerMaxBufferMB
+	constant.StreamScannerMaxBufferMB = 1
+	t.Cleanup(func() { constant.StreamScannerMaxBufferMB = oldBufferMB })
+
+	line := "data: " + strings.Repeat("x", 1<<19) + "\n"
+	c, resp, info := setupStreamTest(t, strings.NewReader(line+line+"\n"))
+	StreamScannerHandler(c, resp, info, func(string, *StreamResult) {
+		t.Error("oversized event reached the protocol decoder")
+	}, WithSSEFraming())
+	assert.Equal(t, 0, info.ReceivedResponseCount)
+	assert.Equal(t, relaycommon.StreamEndReasonScannerErr, info.StreamStatus.EndReason)
+	assert.ErrorIs(t, info.StreamStatus.EndError, bufio.ErrTooLong)
 }
 
 func TestStreamScannerHandler_EmptyBody(t *testing.T) {

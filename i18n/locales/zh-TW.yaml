@@ -425,6 +425,7 @@ alert.traffic.increase: "上升"
 alert.traffic.decrease: "下降"
 
 relay.buffered_stream_failed: "上游串流回應彙整失敗"
+relay.stream_interrupted: "上游串流回應在完成前中斷"
 relay.buffered_stream_unsupported: "此上游回應暫不支援串流彙整"
 relay.buffered_stream_too_large: "串流彙整回應超過 64 MiB 上限"
 

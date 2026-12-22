@@ -2,6 +2,7 @@ package channel
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -9,11 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -22,6 +26,241 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
+
+type gzipTestAdaptor struct {
+	Adaptor
+	url string
+}
+
+func (a gzipTestAdaptor) GetRequestURL(*relaycommon.RelayInfo) (string, error) {
+	return a.url, nil
+}
+
+func (gzipTestAdaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *relaycommon.RelayInfo) error {
+	SetupApiRequestHeader(info, c, header)
+	return nil
+}
+
+func TestUpstreamGzipHTTP2ReplayAndLog(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	result := runResetOnFirstStreamServer(ln, true)
+	client, transport := newH2PriorKnowledgeClient(ln)
+	defer transport.CloseIdleConnections()
+	service.InitHttpClient()
+	shared := service.GetHttpClient()
+	old := shared.Transport
+	shared.Transport = client.Transport
+	t.Cleanup(func() { shared.Transport = old })
+
+	disk := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: true, ThresholdMB: 1, MaxSizeMB: 32, Path: t.TempDir()})
+	t.Cleanup(func() { common.SetDiskCacheConfig(disk) })
+	var logs bytes.Buffer
+	originalWriter := gin.DefaultWriter
+	gin.DefaultWriter = &logs
+	t.Cleanup(func() { gin.DefaultWriter = originalWriter })
+
+	payload := []byte(`{"text":"` + strings.Repeat("long context ", 90000) + `","signature":"opaque+/="}`)
+	storage, err := common.CreateBodyStorage(payload)
+	require.NoError(t, err)
+	defer storage.Close()
+	require.True(t, storage.IsDisk())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAnthropic}}
+	resp, err := DoApiRequest(gzipTestAdaptor{url: "http://upstream.test/v1/messages"}, c, info, storage)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	srv := awaitH2ServerResult(t, result)
+	require.NoError(t, srv.err)
+	require.Len(t, srv.attemptBodies, 2)
+	wire := srv.attemptBodies[0]
+	assert.Equal(t, wire, srv.attemptBodies[1])
+	reader, err := gzip.NewReader(bytes.NewReader(wire))
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+	assert.Equal(t, payload, got)
+	raw, err := storage.Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, payload, raw)
+	files, err := os.ReadDir(common.GetDiskCacheDir())
+	require.NoError(t, err)
+	assert.Len(t, files, 1, "only the original storage remains")
+	want := fmt.Sprintf("%.2f KB ---> %.2f KB reduction=%.2f%% level=1 elapsed=", float64(len(payload))/1024, float64(len(wire))/1024, 100*float64(len(payload)-len(wire))/float64(len(payload)))
+	assert.Contains(t, logs.String(), want)
+	assert.Contains(t, logs.String(), " ms")
+	assert.NotContains(t, logs.String(), "opaque")
+}
+
+func TestUpstreamGzipRejection(t *testing.T) {
+	payload := []byte(`{"prompt":"` + strings.Repeat("z", 256<<10) + `"}`)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		retry  bool
+	}{
+		{"unsupported media", http.StatusUnsupportedMediaType, "unsupported gzip", true},
+		{"unsupported encoding", http.StatusBadRequest, `{"error":{"code":"request_body_encoding_unsupported"}}`, true},
+		{"unrelated client error", http.StatusBadRequest, `{"error":{"message":"invalid messages"}}`, false},
+		{"payload too large", http.StatusRequestEntityTooLarge, "too large", false},
+		{"gateway timeout", http.StatusGatewayTimeout, "gateway timeout", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encodings := make(chan string, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				encoding := r.Header.Get("Content-Encoding")
+				encodings <- encoding
+				data, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.EqualValues(t, len(data), r.ContentLength)
+				if encoding == "gzip" {
+					assert.Less(t, len(data), len(payload))
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				assert.Equal(t, payload, data)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			for range 2 {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				c.Request.Header.Set("Content-Type", "application/json")
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609}}
+				resp, err := DoApiRequest(gzipTestAdaptor{url: server.URL}, c, info, bytes.NewReader(payload))
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				if tc.retry {
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+				} else {
+					assert.Equal(t, tc.status, resp.StatusCode)
+					assert.Equal(t, tc.body, string(body))
+				}
+			}
+			close(encodings)
+			var got []string
+			for encoding := range encodings {
+				got = append(got, encoding)
+			}
+			if tc.retry {
+				assert.Equal(t, []string{"gzip", "", ""}, got)
+			} else {
+				assert.Equal(t, []string{"gzip", "gzip"}, got)
+			}
+		})
+	}
+}
+
+func setRequestGzipOptions(t *testing.T, options map[string]string) {
+	t.Helper()
+	common.OptionMapRWMutex.Lock()
+	oldOptions := common.OptionMap
+	common.OptionMap = options
+	common.OptionMapRWMutex.Unlock()
+	common.RefreshRelayRequestGzip()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = oldOptions
+		common.OptionMapRWMutex.Unlock()
+		common.RefreshRelayRequestGzip()
+	})
+}
+
+func TestUpstreamGzipLevelHotReload(t *testing.T) {
+	payload := []byte(`{"text":"` + strings.Repeat("long agent context ", 16000) + `"}`)
+	wire := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "gzip", r.Header.Get("Content-Encoding"))
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		wire <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	var logs bytes.Buffer
+	oldWriter := gin.DefaultWriter
+	gin.DefaultWriter = &logs
+	t.Cleanup(func() { gin.DefaultWriter = oldWriter })
+	for _, level := range []int{1, 9, 3, 1} {
+		setRequestGzipOptions(t, map[string]string{
+			common.RelayRequestGzipEnabledKey: "true",
+			common.RelayRequestGzipLevelKey:   strconv.Itoa(level),
+		})
+		logs.Reset()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		c.Request.Header.Set("Content-Type", "application/json")
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609}}
+		resp, err := DoApiRequest(gzipTestAdaptor{url: server.URL}, c, info, bytes.NewReader(payload))
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		var want bytes.Buffer
+		writer, err := gzip.NewWriterLevel(&want, level)
+		require.NoError(t, err)
+		_, err = writer.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		assert.Equal(t, want.Bytes(), <-wire, "upstream body at level %d", level)
+		assert.Contains(t, logs.String(), fmt.Sprintf("level=%d elapsed=", level))
+	}
+}
+
+func TestUpstreamGzipPreservesExcludedRequests(t *testing.T) {
+	large := `{"prompt":"` + strings.Repeat("same text ", 30000) + `"}`
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		encoding    string
+		channelType int
+		body        string
+		disabled    bool
+		channels    string
+	}{
+		{name: "small request", body: `{"prompt":"hello"}`},
+		{name: "multipart", contentType: "multipart/form-data; boundary=file", body: large},
+		{name: "pre-encoded", encoding: "br", body: large},
+		{name: "signed body", channelType: constant.ChannelTypeTencent, body: large},
+		{name: "disabled", disabled: true, body: large},
+		{name: "outside rollout", channels: "1625", body: large},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setRequestGzipOptions(t, map[string]string{
+				common.RelayRequestGzipEnabledKey:    strconv.FormatBool(!tc.disabled),
+				common.RelayRequestGzipChannelIDsKey: tc.channels,
+			})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				data, err := io.ReadAll(req.Body)
+				assert.NoError(t, err)
+				assert.Equal(t, tc.encoding, req.Header.Get("Content-Encoding"))
+				assert.Equal(t, tc.body, string(data))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+			if tc.contentType != "" {
+				c.Request.Header.Set("Content-Type", tc.contentType)
+			}
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609, ChannelType: tc.channelType}}
+			if tc.encoding != "" {
+				info.HeadersOverride = map[string]any{"Content-Encoding": tc.encoding}
+			}
+			resp, err := DoApiRequest(gzipTestAdaptor{url: srv.URL}, c, info, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		})
+	}
+}
 
 func TestApplyUpstreamBodyMetadataSetsReplayableMetadata(t *testing.T) {
 	t.Parallel()

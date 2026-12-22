@@ -1,4 +1,8 @@
 {
+  "Invalid request gzip channel list, disabling request gzip": "请求 gzip 渠道列表无效，已关闭请求 gzip 压缩",
+  "upstream request gzip channel=%d %.2f KB ---> %.2f KB reduction=%.2f%% level=%d elapsed=%.2f ms": "上游请求 gzip 渠道=%d %.2f KB ---> %.2f KB 压缩率=%.2f%% level=%d 压缩耗时=%.2f ms",
+  "upstream rejected gzip channel=%d status=%d, retrying uncompressed": "上游拒绝 gzip 渠道=%d 状态码=%d，使用未压缩的请求重试",
+  "upstream request gzip failed channel=%d, sending uncompressed": "上游请求 gzip 压缩失败 渠道=%d，使用未压缩的请求",
   "slow request body: server_port=%d elapsed_ms=%d idle_ms=%d bytes=%d content_length=%d in_read=%t": "请求体读取缓慢 server_port=%d elapsed_ms=%d idle_ms=%d bytes=%d content_length=%d in_read=%t",
   "cannot set request body read deadline: %s": "无法设置请求体读取超时 %s",
   "%d quota points": "%d 点额度",

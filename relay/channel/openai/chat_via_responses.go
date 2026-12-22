@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"net/http"
@@ -90,19 +89,22 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 	var finalResponse *dto.OpenAIResponsesResponse
 	var streamErr *types.NewAPIError
 
-	scanner := helper.NewStreamScanner(resp.Body)
-	scanner.Split(bufio.ScanLines)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if len(line) < 6 || line[:5] != "data:" {
-			continue
+	scanner := helper.NewSSEScanner(resp.Body)
+	scanner.AllowJSONLines = true
+	for {
+		data, err := scanner.ReadLine()
+		if err == io.EOF {
+			break
 		}
-		data := line[5:]
+		if err != nil {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+			return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		}
 		data = strings.TrimSpace(data)
-		if data == "" || data == "[DONE]" {
-			if data == "[DONE]" {
-				break
-			}
+		if data == "[DONE]" {
+			break
+		}
+		if data == "" {
 			continue
 		}
 
@@ -143,9 +145,6 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 	}
 	if streamErr != nil {
 		return nil, streamErr
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 	if finalResponse == nil {
 		finalResponse = &dto.OpenAIResponsesResponse{

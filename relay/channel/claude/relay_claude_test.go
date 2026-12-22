@@ -1,15 +1,18 @@
 package claude
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -68,16 +71,22 @@ func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
 
 func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
 	start := `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","usage":{"input_tokens":1000,"output_tokens":1}}}`
 	thinking := `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hello"}}`
 	overloaded := `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
+	partial := `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"unfinished`
+	readErr := errors.New("http2: received GOAWAY")
+	interrupted := "The upstream response stream ended unexpectedly"
 	for _, tc := range []struct {
 		name       string
 		format     types.RelayFormat
 		events     []string
+		tail       string
+		readErr    error
 		wantErr    bool
 		wantRetry  bool
 		wantInput  int
@@ -90,18 +99,30 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 		{name: "converted chat stream gets the error and bills the output", format: types.RelayFormatOpenAI, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{`"error":`, `"overloaded_error"`, "data: [DONE]"}},
 		{name: "converted responses stream bills the output before response.failed", format: types.RelayFormatOpenAIResponses, events: []string{start, thinking, overloaded}, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: response.failed\n"}},
 		{name: "converted responses stream failing before output is free", format: types.RelayFormatOpenAIResponses, events: []string{start, overloaded}, wantBody: []string{"event: response.failed\n"}},
+		{name: "partial first event may retry", format: types.RelayFormatClaude, tail: partial, wantErr: true, wantRetry: true},
+		{name: "partial event after start cannot retry", format: types.RelayFormatClaude, events: []string{start}, tail: partial + "\n", wantErr: true},
+		{name: "read failure mid event", format: types.RelayFormatClaude, events: []string{start, thinking}, tail: partial, readErr: readErr, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: error\n", interrupted, "hello"}},
+		{name: "read failure between events", format: types.RelayFormatClaude, events: []string{start, thinking}, readErr: readErr, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: error\n", interrupted}},
+		{name: "EOF before event delimiter", format: types.RelayFormatClaude, events: []string{start, thinking}, tail: "data: " + overloaded + "\n", wantInput: 1000, wantOutput: 2, wantBody: []string{"event: error\n", interrupted}},
+		{name: "responses stream fails on incomplete event", format: types.RelayFormatOpenAIResponses, events: []string{start, thinking}, tail: partial, wantInput: 1000, wantOutput: 2, wantBody: []string{"event: response.failed\n", interrupted}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			c.Request.Header.Set("Accept-Language", "en")
 			info := &relaycommon.RelayInfo{RelayFormat: tc.format, IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-8"}}
 			info.SetEstimatePromptTokens(1200)
 			var body strings.Builder
 			for _, event := range tc.events {
 				body.WriteString("data: " + event + "\n\n")
 			}
-			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body.String()))}
+			body.WriteString(tc.tail)
+			var reader io.Reader = strings.NewReader(body.String())
+			if tc.readErr != nil {
+				reader = io.MultiReader(reader, iotest.ErrReader(tc.readErr))
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(reader)}
 
 			handler := ClaudeStreamHandler
 			if tc.format == types.RelayFormatOpenAIResponses {
@@ -109,6 +130,25 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 			}
 			usage, apiErr := handler(c, resp, info)
 
+			if tc.tail != "" || tc.readErr != nil {
+				assert.Equal(t, relaycommon.StreamEndReasonScannerErr, info.StreamStatus.EndReason)
+				if tc.readErr != nil {
+					assert.ErrorIs(t, info.StreamStatus.EndError, tc.readErr)
+				} else {
+					assert.ErrorIs(t, info.StreamStatus.EndError, io.ErrUnexpectedEOF)
+				}
+				assert.Equal(t, len(tc.events), info.ReceivedResponseCount)
+				assert.NotContains(t, recorder.Body.String(), "unexpected end of JSON input")
+				assert.NotContains(t, recorder.Body.String(), "GOAWAY")
+				assert.NotContains(t, recorder.Body.String(), "unfinished")
+				assert.NotContains(t, recorder.Body.String(), "response.completed")
+				if tc.wantErr {
+					require.NotNil(t, apiErr)
+					assert.Equal(t, types.ErrorCodeReadResponseBodyFailed, apiErr.GetErrorCode())
+					assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+					assert.Contains(t, apiErr.Error(), interrupted)
+				}
+			}
 			if tc.wantErr {
 				require.NotNil(t, apiErr)
 				assert.Nil(t, usage, "a failure without output is refunded")
@@ -132,6 +172,53 @@ func TestClaudeStreamErrorRetriesOnlyBeforeTheClientGotEvents(t *testing.T) {
 			assert.Equal(t, tc.wantOutput, canonical.CompletionTokens, "settlement must bill the delivered output")
 		})
 	}
+}
+
+func TestClaudeStreamMultilineSSE(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	body := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5",`,
+		`data: "usage":{"input_tokens":20,"output_tokens":1}}}`,
+		"",
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,`,
+		`: heartbeat`,
+		`data:"delta":{"type":"text_delta","text":"你好\nworld"},`,
+		`data: "provider_field":"opaque+/="}`,
+		"",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},`,
+		`data: "usage":{"output_tokens":7}}`,
+		"",
+		`data: {"type":"message_stop"}`,
+		"", "",
+	}, "\r\n")
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-5-5"}}
+	// An upstream can omit Content-Type and split CRLF or a UTF-8 character
+	// across reads. A transport error after message_stop cannot undo it.
+	reader := io.MultiReader(iotest.OneByteReader(strings.NewReader(body)), iotest.ErrReader(io.ErrUnexpectedEOF))
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(reader)}
+	usage, apiErr := ClaudeStreamHandler(c, resp, info)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 20, usage.PromptTokens)
+	assert.Equal(t, 7, usage.CompletionTokens)
+	assert.Equal(t, 4, info.ReceivedResponseCount)
+	assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
+	events := strings.Split(strings.TrimSpace(recorder.Body.String()), "\n\n")
+	require.Len(t, events, 4)
+	lines := strings.Split(events[1], "\n")
+	require.Len(t, lines, 2)
+	assert.Equal(t, "event: content_block_delta", lines[0])
+	payload, ok := strings.CutPrefix(lines[1], "data: ")
+	require.True(t, ok)
+	assert.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好\nworld"},"provider_field":"opaque+/="}`, payload)
+	assert.Contains(t, events[3], "event: message_stop\n")
 }
 
 func TestResponseOpenAI2ClaudeToolUseInputIsObject(t *testing.T) {

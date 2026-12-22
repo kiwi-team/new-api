@@ -2,6 +2,7 @@ package claude
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -1155,6 +1157,17 @@ func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, clau
 	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
 }
 
+// Keep the transport error in StreamStatus. A read error after message_stop
+// must not append another terminal event to an already completed response.
+func claudeStreamReadError(c *gin.Context, status *relaycommon.StreamStatus) *types.NewAPIError {
+	if status == nil || status.EndReason != relaycommon.StreamEndReasonScannerErr || status.ResponseOutcome() != "" {
+		return nil
+	}
+	err := types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayStreamInterrupted)), types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+	status.MarkFailed(string(err.GetErrorCode()), string(err.GetErrorType()), err.StatusCode)
+	return err
+}
+
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	claudeInfo := &ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
@@ -1172,8 +1185,11 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 			return
 		}
 		started = true
-	})
+	}, helper.WithSSEFraming())
 	info.StreamStatus.RequireTerminal()
+	if err == nil {
+		err = claudeStreamReadError(c, info.StreamStatus)
+	}
 	if err != nil {
 		return HandleStartedStreamError(c, info, claudeInfo, started, err)
 	}

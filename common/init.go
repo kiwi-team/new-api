@@ -1,6 +1,7 @@
 package common
 
 import (
+	"compress/gzip"
 	"flag"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -27,6 +29,12 @@ var (
 	RequestUploadTotalLimit  time.Duration
 )
 
+const (
+	RelayRequestGzipEnabledKey    = "RELAY_REQUEST_GZIP_ENABLED"
+	RelayRequestGzipChannelIDsKey = "RELAY_REQUEST_GZIP_CHANNEL_IDS"
+	RelayRequestGzipLevelKey      = "RELAY_REQUEST_GZIP_LEVEL"
+)
+
 // The startup policy is immutable. Invalid canary input must never expand the rollout.
 var RelayHTTP2IsolationMode = "enforce"
 var RelayHTTP2IsolationChannels map[int]bool
@@ -39,19 +47,74 @@ func ParseHTTP2Isolation(mode, channels string) (string, map[int]bool) {
 		log.Print(LogText("Invalid HTTP/2 isolation mode, disabling isolation"))
 		return "off", nil
 	}
+	ids, ok := ParseChannelIDs(channels)
+	if !ok {
+		log.Print(LogText("Invalid HTTP/2 isolation channel list, disabling isolation"))
+		return "off", nil
+	}
+	return mode, ids
+}
+
+func ParseChannelIDs(channels string) (map[int]bool, bool) {
 	if strings.TrimSpace(channels) == "" {
-		return mode, nil
+		return nil, true
 	}
 	ids := make(map[int]bool)
 	for value := range strings.SplitSeq(channels, ",") {
 		id, err := strconv.Atoi(strings.TrimSpace(value))
 		if err != nil || id <= 0 {
-			log.Print(LogText("Invalid HTTP/2 isolation channel list, disabling isolation"))
-			return "off", nil
+			return nil, false
 		}
 		ids[id] = true
 	}
-	return mode, ids
+	return ids, true
+}
+
+type requestGzipPolicy struct {
+	level    int
+	channels map[int]bool
+}
+
+var relayRequestGzip atomic.Pointer[requestGzipPolicy]
+
+// Invalid startup or directly stored values use the original compression level.
+// Option writers use the validity flag to reject invalid changes.
+func ParseRelayRequestGzipLevel(value string) (int, bool) {
+	level, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || level < gzip.BestSpeed || level > gzip.BestCompression {
+		return gzip.BestSpeed, false
+	}
+	return level, true
+}
+
+// Publish the switch, channel list and level together after a write or reload.
+func RefreshRelayRequestGzip() {
+	OptionMapRWMutex.RLock()
+	enabled, configured := OptionMap[RelayRequestGzipEnabledKey]
+	channels := OptionMap[RelayRequestGzipChannelIDsKey]
+	rawLevel := OptionMap[RelayRequestGzipLevelKey]
+	OptionMapRWMutex.RUnlock()
+	level, _ := ParseRelayRequestGzipLevel(rawLevel)
+	ids, valid := ParseChannelIDs(channels)
+	if !valid {
+		log.Print(LogText("Invalid request gzip channel list, disabling request gzip"))
+	}
+	if !valid || (configured && enabled != "true" && enabled != "1") {
+		level = 0
+	}
+	relayRequestGzip.Store(&requestGzipPolicy{level: level, channels: ids})
+}
+
+// RelayRequestGzipLevel returns zero when this channel should send plain requests.
+func RelayRequestGzipLevel(channelID int) int {
+	policy := relayRequestGzip.Load()
+	if policy == nil {
+		return gzip.BestSpeed
+	}
+	if policy.channels != nil && !policy.channels[channelID] {
+		return 0
+	}
+	return policy.level
 }
 
 func printHelp() {
@@ -254,7 +317,7 @@ func positiveUserSessionEnv(name string, fallback int) int {
 }
 
 func initConstantEnv() {
-	constant.StreamingTimeout = GetEnvOrDefault("STREAMING_TIMEOUT", 300)
+	constant.StreamingTimeout = GetEnvOrDefault("STREAMING_TIMEOUT", 600)
 	constant.DifyDebug = GetEnvOrDefaultBool("DIFY_DEBUG", true)
 	constant.MaxFileDownloadMB = GetEnvOrDefault("MAX_FILE_DOWNLOAD_MB", 64)
 	constant.StreamScannerMaxBufferMB = GetEnvOrDefault("STREAM_SCANNER_MAX_BUFFER_MB", 64)

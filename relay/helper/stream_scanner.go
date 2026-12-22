@@ -2,6 +2,7 @@ package helper
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -35,20 +37,21 @@ const (
 	streamMinClientRate = 8 << 10 // bytes per second
 )
 
-func getScannerBufferSize() int {
+func getScannerBufferSize(maxBytes ...int) int {
+	limit := DefaultMaxScannerBufferSize
 	if constant.StreamScannerMaxBufferMB > 0 {
-		return constant.StreamScannerMaxBufferMB << 20
+		limit = constant.StreamScannerMaxBufferMB << 20
 	}
-	return DefaultMaxScannerBufferSize
+	if len(maxBytes) > 0 && maxBytes[0] > 0 {
+		limit = min(limit, maxBytes[0])
+	}
+	return limit
 }
 
 // NewStreamScanner shares relay scanner configuration. Callers buffering bounded
 // task state may additionally cap a line without increasing the configured limit.
 func NewStreamScanner(reader io.Reader, maxBytes ...int) *bufio.Scanner {
-	limit := getScannerBufferSize()
-	if len(maxBytes) > 0 && maxBytes[0] > 0 {
-		limit = min(limit, maxBytes[0])
-	}
+	limit := getScannerBufferSize(maxBytes...)
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, min(InitialScannerBufferSize, limit)), limit)
 	return scanner
@@ -110,6 +113,121 @@ type StreamScannerOption func(*streamScannerConfig)
 
 type streamScannerConfig struct {
 	isFirstResponse func(data string) bool
+	strictSSE       bool
+}
+
+// WithSSEFraming requires a blank line to dispatch an event, even if the
+// provider omits the text/event-stream content type.
+func WithSSEFraming() StreamScannerOption {
+	return func(cfg *streamScannerConfig) { cfg.strictSSE = true }
+}
+
+// SSEScanner assembles data fields into events, bounding both lines and
+// assembled payloads by the configured scanner limit.
+type SSEScanner struct {
+	// AllowJSONLines accepts standalone JSON objects from providers that
+	// omit the blank separator between consecutive data fields.
+	AllowJSONLines bool
+
+	lines           *bufio.Scanner
+	limit           int
+	legacyTextLines bool
+	firstLine       bool
+	skipLF          bool
+	hasData         bool
+	data            strings.Builder
+}
+
+func NewSSEScanner(reader io.Reader, maxBytes ...int) *SSEScanner {
+	r := &SSEScanner{
+		lines:     NewStreamScanner(reader, maxBytes...),
+		limit:     getScannerBufferSize(maxBytes...),
+		firstLine: true,
+	}
+	r.lines.Split(r.splitLine)
+	return r
+}
+
+// SSE accepts CR, LF and CRLF. Consume CR immediately so a CR-only event
+// boundary never waits for the next upstream write.
+func (r *SSEScanner) splitLine(data []byte, atEOF bool) (int, []byte, error) {
+	start := 0
+	if r.skipLF && len(data) > 0 {
+		r.skipLF = false
+		if data[0] == '\n' {
+			start++
+		}
+	}
+	if i := bytes.IndexAny(data[start:], "\r\n"); i >= 0 {
+		end := start + i
+		r.skipLF = data[end] == '\r'
+		return end + 1, data[start:end], nil
+	}
+	if atEOF && len(data) > start {
+		// Unlike bufio.ScanLines, never deliver an unterminated line to
+		// the decoder, including in the one-object-per-line mode. Scanner
+		// preserves a more specific transport error if the reader gave one.
+		return 0, nil, io.ErrUnexpectedEOF
+	}
+	return start, nil, nil
+}
+
+// ReadLine consumes one line so callers can reset their idle timeout on
+// comments and partial events. It returns empty data until an event is ready.
+// A read failure or EOF never flushes pending data.
+func (r *SSEScanner) ReadLine() (string, error) {
+	if !r.lines.Scan() {
+		if err := r.lines.Err(); err != nil {
+			return "", err
+		}
+		if r.hasData {
+			return "", io.ErrUnexpectedEOF
+		}
+		return "", io.EOF
+	}
+	line := r.lines.Bytes()
+	if r.firstLine {
+		line = bytes.TrimPrefix(line, []byte("\xef\xbb\xbf"))
+		r.firstLine = false
+	}
+	if len(line) == 0 {
+		data := r.data.String()
+		r.data.Reset()
+		r.hasData = false
+		return data, nil
+	}
+	field, value, _ := bytes.Cut(line, []byte(":"))
+	if !bytes.Equal(field, []byte("data")) {
+		if !r.hasData && bytes.Equal(bytes.TrimSpace(line), []byte("[DONE]")) {
+			return "[DONE]", nil
+		}
+		return "", nil
+	}
+	value = bytes.TrimPrefix(value, []byte(" "))
+	if r.AllowJSONLines && !r.hasData {
+		v := bytes.TrimSpace(value)
+		if bytes.Equal(v, []byte("[DONE]")) {
+			return "[DONE]", nil
+		}
+		if len(v) > 0 && v[0] == '{' && v[len(v)-1] == '}' && kitutil.Valid(v) {
+			return string(v), nil
+		}
+		if r.legacyTextLines && len(v) > 0 && v[0] != '{' {
+			return string(v), nil
+		}
+	}
+	if r.hasData {
+		if r.data.Len() >= r.limit {
+			return "", bufio.ErrTooLong
+		}
+		r.data.WriteByte('\n')
+	}
+	if len(value) > r.limit-r.data.Len() {
+		return "", bufio.ErrTooLong
+	}
+	r.data.Write(value)
+	r.hasData = true
+	return "", nil
 }
 
 // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
@@ -149,7 +267,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	var (
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner     = NewStreamScanner(resp.Body)
+		scanner     = NewSSEScanner(resp.Body)
 		ticker      = time.NewTicker(streamingTimeout)
 		pingTicker  *time.Ticker
 		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
@@ -200,7 +318,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
 	defer cleanup()
 
-	scanner.Split(bufio.ScanLines)
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	scanner.AllowJSONLines = !cfg.strictSSE
+	scanner.legacyTextLines = !strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
 	SetEventStreamHeaders(c)
 
 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
@@ -295,7 +415,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
-		for scanner.Scan() {
+		var scanErr error
+		for {
+			var data string
+			data, scanErr = scanner.ReadLine()
+			if scanErr != nil {
+				break
+			}
 			// 检查是否需要停止
 			select {
 			case <-stopChan:
@@ -306,18 +432,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			ticker.Reset(streamingTimeout)
-			data := scanner.Text()
+			trimmed := strings.TrimSpace(data)
+			if trimmed == "" {
+				continue
+			}
 			logger.LogDebug(c, "stream scanner data: %s", data)
-
-			data, hasDataPrefix := strings.CutPrefix(data, "data:")
-			data = strings.TrimSpace(data)
-			if !hasDataPrefix && data != "[DONE]" {
-				continue
-			}
-			if data == "" {
-				continue
-			}
-			if data != "[DONE]" {
+			if trimmed != "[DONE]" {
 				common.ObserveTimingProtocol(c.Request.Context(), "first_sse_data_at_ms", false, false)
 				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 					info.SetFirstResponseTime()
@@ -350,11 +470,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
 			return
 		}
-		if err := scanner.Err(); err != nil {
-			if err != io.EOF {
-				logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
-			}
+		if scanErr != io.EOF {
+			logger.LogError(c, common.LogText("scanner error: %s", scanErr.Error()))
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, scanErr)
+			return
 		}
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	})

@@ -206,5 +206,8 @@ func ChangeStoredOption(ctx context.Context, key string, value *string, create b
 	if err == nil && policy != nil {
 		requestPolicySnapshot.Store(policy)
 	}
+	if err == nil && isRequestGzipOption(key) {
+		common.RefreshRelayRequestGzip()
+	}
 	return err
 }

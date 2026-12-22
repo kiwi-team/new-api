@@ -19,6 +19,76 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestRelayRequestGzipOptionsDatabaseMatrix(t *testing.T) {
+	const enabled, channels = "RELAY_REQUEST_GZIP_ENABLED", "RELAY_REQUEST_GZIP_CHANNEL_IDS"
+	const level = "RELAY_REQUEST_GZIP_LEVEL"
+	t.Setenv(enabled, "false")
+	t.Setenv(channels, "1609")
+	t.Setenv(level, "3")
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&Option{}))
+			oldType, oldPolicy := common.MainDatabaseType(), requestPolicySnapshot.Load()
+			common.OptionMapRWMutex.RLock()
+			oldOptions, oldDefaults, oldKeys := common.OptionMap, optionDefaults, persistedOptionKeys
+			common.OptionMapRWMutex.RUnlock()
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				common.OptionMapRWMutex.Lock()
+				common.OptionMap, optionDefaults, persistedOptionKeys = oldOptions, oldDefaults, oldKeys
+				common.OptionMapRWMutex.Unlock()
+				common.RefreshRelayRequestGzip()
+				requestPolicySnapshot.Store(oldPolicy)
+				common.SetMainDatabaseType(oldType)
+				initCol()
+				require.NoError(t, db.Migrator().DropTable(&Option{}))
+			})
+
+			require.NoError(t, db.Create(&Option{Key: enabled, Value: "true"}).Error)
+			InitOptionMap()
+			assert.Equal(t, 3, common.RelayRequestGzipLevel(1609))
+			assert.Zero(t, common.RelayRequestGzipLevel(1625))
+
+			require.NoError(t, UpdateOption(channels, ""))
+			assert.Equal(t, 3, common.RelayRequestGzipLevel(1625), "an explicit empty list overrides the environment")
+			require.NoError(t, UpdateOptionsBulk(map[string]string{enabled: "0", channels: "1625, 1701", level: "9"}))
+			assert.Zero(t, common.RelayRequestGzipLevel(1625))
+			require.NoError(t, UpdateOption(enabled, "1"))
+			assert.Zero(t, common.RelayRequestGzipLevel(1609))
+			assert.Equal(t, 9, common.RelayRequestGzipLevel(1701))
+			require.NoError(t, UpdateOption(level, "1"))
+			assert.Equal(t, 1, common.RelayRequestGzipLevel(1625))
+			require.NoError(t, UpdateOptionsBulk(map[string]string{level: "6"}))
+			assert.Equal(t, 6, common.RelayRequestGzipLevel(1625))
+
+			require.Error(t, UpdateOption(enabled, "invalid"))
+			for _, invalid := range []string{"", "0", "10", "1.5", "fast"} {
+				require.Error(t, UpdateOption(level, invalid))
+			}
+			require.Error(t, UpdateOptionsBulk(map[string]string{enabled: "false", channels: "1625,0"}))
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, 6, common.RelayRequestGzipLevel(1625), "invalid changes must not be persisted")
+			require.NoError(t, db.Save(&Option{Key: level, Value: "-1"}).Error)
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Equal(t, 1, common.RelayRequestGzipLevel(1625), "invalid stored levels fall back to best speed")
+			require.NoError(t, ChangeStoredOption(t.Context(), level, nil, false))
+			assert.Equal(t, 3, common.RelayRequestGzipLevel(1625), "deleting the level restores the environment default")
+			require.NoError(t, db.Save(&Option{Key: channels, Value: "1625,invalid"}).Error)
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Zero(t, common.RelayRequestGzipLevel(1625), "invalid stored lists disable compression")
+
+			require.NoError(t, ChangeStoredOption(t.Context(), channels, nil, false))
+			assert.Equal(t, 3, common.RelayRequestGzipLevel(1609))
+			assert.Zero(t, common.RelayRequestGzipLevel(1625))
+			require.NoError(t, db.Delete(&Option{Key: enabled}).Error)
+			require.NoError(t, LoadOptionsFromDatabase())
+			assert.Zero(t, common.RelayRequestGzipLevel(1609), "deleting an override restores its environment default")
+		})
+	}
+}
+
 func TestChannelValidateSettingsRejectsInvalidHTTPTransport(t *testing.T) {
 	tests := []struct {
 		name    string

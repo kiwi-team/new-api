@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -288,13 +289,27 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	return nil
 }
 
+// Keep JSON on one data line for line-oriented clients. In valid JSON a
+// literal newline is whitespace outside strings, so escaped text, signatures
+// and provider-specific fields survive unchanged. For text, prefix each line.
+func sseDataField(data string) string {
+	if strings.Contains(data, "\n") {
+		if kitutil.Valid(common.StringToByteSlice(data)) {
+			data = strings.ReplaceAll(data, "\n", " ")
+		} else {
+			data = strings.ReplaceAll(data, "\n", "\ndata: ")
+		}
+	}
+	return "data: " + data
+}
+
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 	if requestContextDone(c) {
 		return
 	}
 
 	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s", data)})
+	c.Render(-1, common.CustomEvent{Data: sseDataField(data)})
 	_ = FlushWriter(c)
 }
 
@@ -307,7 +322,7 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
-	event.Data = fmt.Sprintf("data: %s", data)
+	event.Data = sseDataField(data)
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
@@ -323,7 +338,7 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	c.Render(-1, common.CustomEvent{Data: "data: " + str})
+	c.Render(-1, common.CustomEvent{Data: sseDataField(str)})
 	return FlushWriter(c)
 }
 

@@ -430,7 +430,7 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if info.BufferStreamResponse {
 		req.Header.Set("Accept", "text/event-stream")
 	}
-	resp, err := doRequest(c, req, info)
+	resp, err := sendInferenceRequest(c, a, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}

@@ -254,17 +254,10 @@ func aggregateBufferedStream(c *gin.Context, resp *http.Response, info *relaycom
 	timer := time.AfterFunc(idle, func() { timedOut.Store(true); _ = upstreamBody.Close() })
 	defer timer.Stop()
 	limited := &io.LimitedReader{R: upstreamBody, N: int64(limit) + 1}
-	scanner := helper.NewStreamScanner(limited, limit+1)
-	var event strings.Builder
-	total := 0
+	scanner := helper.NewSSEScanner(limited, limit+1)
 	done := false
 	protocolComplete := false
-	consume := func() error {
-		data := strings.TrimSpace(event.String())
-		event.Reset()
-		if data == "" {
-			return nil
-		}
+	consume := func(data string) error {
 		if data == "[DONE]" {
 			done = true
 			return nil
@@ -305,31 +298,28 @@ func aggregateBufferedStream(c *gin.Context, resp *http.Response, info *relaycom
 		return nil
 	}
 	var parseErr error
-	for scanner.Scan() {
-		timer.Reset(idle)
-		line := scanner.Text()
-		total += len(line) + 1
-		if total > limit {
+	for {
+		data, err := scanner.ReadLine()
+		if limited.N == 0 {
 			parseErr = errBufferedStreamTooLarge
 			break
 		}
-		if line == "" {
-			parseErr = consume()
-			if parseErr != nil || done || protocolComplete {
-				break
-			}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			parseErr = err
+			break
+		}
+		timer.Reset(idle)
+		data = strings.TrimSpace(data)
+		if data == "" {
 			continue
 		}
-		if data, ok := strings.CutPrefix(line, "data:"); ok {
-			data, _ = strings.CutPrefix(data, " ")
-			if event.Len() > 0 {
-				event.WriteByte('\n')
-			}
-			event.WriteString(data)
+		parseErr = consume(data)
+		if parseErr != nil || done || protocolComplete {
+			break
 		}
-	}
-	if parseErr == nil && !done && !protocolComplete {
-		parseErr = consume()
 	}
 	if err := c.Request.Context().Err(); err != nil {
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
@@ -338,12 +328,6 @@ func aggregateBufferedStream(c *gin.Context, resp *http.Response, info *relaycom
 	if timedOut.Load() {
 		parseErr = errors.New("buffered upstream stream timed out")
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, parseErr)
-	}
-	if limited.N == 0 && parseErr == nil {
-		parseErr = errBufferedStreamTooLarge
-	}
-	if parseErr == nil {
-		parseErr = scanner.Err()
 	}
 	var result bufferedJSON
 	if parseErr == nil {

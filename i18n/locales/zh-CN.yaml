@@ -425,6 +425,7 @@ alert.traffic.increase: "上涨"
 alert.traffic.decrease: "下降"
 
 relay.buffered_stream_failed: "上游流式响应聚合失败"
+relay.stream_interrupted: "上游流式响应在完成前中断"
 relay.buffered_stream_unsupported: "此上游响应暂不支持流式聚合"
 relay.buffered_stream_too_large: "流式聚合响应超过 64 MiB 上限"
 

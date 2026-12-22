@@ -184,6 +184,8 @@ func TestBufferedStreamFailuresNeverCommitResponse(t *testing.T) {
 		{"missing finish", bridgeSSE(`{"choices":[{"index":0,"delta":{"content":"partial"}}]}`, `[DONE]`), types.RelayFormatOpenAI, false, 4096},
 		{"empty stream", bridgeSSE(`[DONE]`), types.RelayFormatOpenAI, false, 4096},
 		{"scanner failure after finish", bridgeSSE(`{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`), types.RelayFormatOpenAI, true, 4096},
+		{"connection reset during JSON", `data: {"type":"message_start","message":`, types.RelayFormatClaude, true, 4096},
+		{"unterminated message stop", strings.TrimSuffix(bridgeMessages(), "\n"), types.RelayFormatClaude, false, 65536},
 		{"bounded response", bridgeSSE(`{"choices":[{"index":0,"delta":{"content":"too long"},"finish_reason":"stop"}]}`), types.RelayFormatOpenAI, false, 32},
 		{"missing message stop", strings.ReplaceAll(bridgeMessages(), "data: {\"type\":\"message_stop\"}\n\n", ""), types.RelayFormatClaude, false, 65536},
 		{"invalid tool JSON", strings.Replace(bridgeMessages(), `\"hello\"}`, `broken}`, 1), types.RelayFormatClaude, false, 65536},
@@ -197,6 +199,9 @@ func TestBufferedStreamFailuresNeverCommitResponse(t *testing.T) {
 			resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(reader)}
 			_, err := aggregateBufferedStream(c, resp, info, tc.limit)
 			require.Error(t, err)
+			if tc.broken {
+				assert.EqualError(t, err, "connection reset")
+			}
 			assert.False(t, c.Writer.Written())
 			assert.Empty(t, recorder.Body.String())
 			assert.Empty(t, recorder.Header().Get("Content-Type"))

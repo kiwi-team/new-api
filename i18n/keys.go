@@ -451,6 +451,7 @@ const MsgTaskPluginUnknownMetaField = "task_plugin.unknown_meta_field"
 
 const (
 	MsgRelayBufferedStreamFailed      = "relay.buffered_stream_failed"
+	MsgRelayStreamInterrupted         = "relay.stream_interrupted"
 	MsgRelayBufferedStreamUnsupported = "relay.buffered_stream_unsupported"
 	MsgRelayBufferedStreamTooLarge    = "relay.buffered_stream_too_large"
 )

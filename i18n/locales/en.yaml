@@ -424,6 +424,7 @@ alert.traffic.increase: "Increase"
 alert.traffic.decrease: "Decrease"
 
 relay.buffered_stream_failed: "Failed to assemble the upstream streaming response"
+relay.stream_interrupted: "The upstream response stream ended unexpectedly"
 relay.buffered_stream_unsupported: "This upstream response does not support streaming aggregation"
 relay.buffered_stream_too_large: "The buffered streaming response exceeds the 64 MiB limit"
 

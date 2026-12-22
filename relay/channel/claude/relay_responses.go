@@ -160,7 +160,12 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 				return
 			}
 		}
-	})
+	}, helper.WithSSEFraming())
+	if streamErr == nil && !streamFailed {
+		if readErr := claudeStreamReadError(c, info.StreamStatus); readErr != nil && !failResponsesStream(readErr) {
+			return nil, readErr
+		}
+	}
 	if streamErr != nil {
 		return nil, streamErr
 	}

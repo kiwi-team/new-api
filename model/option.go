@@ -76,6 +76,10 @@ func InitOptionMap() {
 	common.OptionMap["AutomaticDisableChannelEnabled"] = strconv.FormatBool(common.AutomaticDisableChannelEnabled)
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	common.OptionMap["LogConsumeEnabled"] = strconv.FormatBool(common.LogConsumeEnabled)
+	common.OptionMap[common.RelayRequestGzipEnabledKey] = strconv.FormatBool(common.GetEnvOrDefaultBool(common.RelayRequestGzipEnabledKey, true))
+	common.OptionMap[common.RelayRequestGzipChannelIDsKey] = common.GetEnvOrDefaultString(common.RelayRequestGzipChannelIDsKey, "")
+	gzipLevel, _ := common.ParseRelayRequestGzipLevel(common.GetEnvOrDefaultString(common.RelayRequestGzipLevelKey, ""))
+	common.OptionMap[common.RelayRequestGzipLevelKey] = strconv.Itoa(gzipLevel)
 	common.OptionMap["UserLogQueryLimitDays"] = strconv.Itoa(common.UserLogQueryLimitDays)
 	// LogHeaderRedactEnabled: 写 logs/error_logs.header 列时是否对 Authorization/Cookie/X-Api-Key 等敏感头脱敏。
 	// 默认 true；运行时读取按 != "false" 判定，老库未写入此 key 也按 true 处理（默认安全）。
@@ -227,6 +231,7 @@ func InitOptionMap() {
 
 	common.OptionMapRWMutex.Unlock()
 	if err := LoadOptionsFromDatabase(); err != nil {
+		common.RefreshRelayRequestGzip()
 		common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
 	}
 }
@@ -280,6 +285,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	common.RefreshRelayRequestGzip()
 	return pricingErr
 }
 
@@ -299,6 +305,20 @@ func validateOptionValue(key string, value string) error {
 	}
 	if err := model_setting.ValidateGeminiFileRoutingOption(key, value); err != nil {
 		return err
+	}
+	switch key {
+	case common.RelayRequestGzipEnabledKey:
+		if value != "true" && value != "false" && value != "1" && value != "0" {
+			return common.NewMessage("Invalid parameters")
+		}
+	case common.RelayRequestGzipChannelIDsKey:
+		if _, valid := common.ParseChannelIDs(value); !valid {
+			return common.NewMessage("Invalid parameters")
+		}
+	case common.RelayRequestGzipLevelKey:
+		if _, valid := common.ParseRelayRequestGzipLevel(value); !valid {
+			return common.NewMessage("Invalid parameters")
+		}
 	}
 	if key == "UserLogQueryLimitDays" {
 		days, err := strconv.Atoi(value)
@@ -361,7 +381,7 @@ func UpdateOption(key string, value string) error {
 	if IsPricingSyncOption(key) || IsStorageOption(key) {
 		return errors.New("Invalid parameters")
 	}
-	if key == "DataExportEnabled" || key == model_setting.GeminiFileRoutingKey || key == model_setting.LargeFileChannelsKey {
+	if key == "DataExportEnabled" || key == model_setting.GeminiFileRoutingKey || key == model_setting.LargeFileChannelsKey || isRequestGzipOption(key) {
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
 	if IsRequestPolicyOption(key) {
@@ -420,14 +440,19 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 			return errors.New("Invalid parameters")
 		}
 	}
+	// A mixed batch can also update ordinary options. Keep publication
+	// serialized with reloads and single-key writes in either path.
+	optionWriteMu.Lock()
+	defer optionWriteMu.Unlock()
 	for key := range values {
 		if IsPasskeyDomainOption(key) {
 			_, err := UpdatePasskeyDomainOptions(values, false, "")
+			if err == nil {
+				refreshRequestGzipIfChanged(values)
+			}
 			return err
 		}
 	}
-	optionWriteMu.Lock()
-	defer optionWriteMu.Unlock()
 	for key, value := range values {
 		if err := validateOptionValue(key, value); err != nil {
 			return err
@@ -486,7 +511,21 @@ func updateOptionsBulk(ctx context.Context, values map[string]string) error {
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}
+	refreshRequestGzipIfChanged(values)
 	return nil
+}
+
+func isRequestGzipOption(key string) bool {
+	return key == common.RelayRequestGzipEnabledKey || key == common.RelayRequestGzipChannelIDsKey || key == common.RelayRequestGzipLevelKey
+}
+
+func refreshRequestGzipIfChanged(values map[string]string) {
+	for key := range values {
+		if isRequestGzipOption(key) {
+			common.RefreshRelayRequestGzip()
+			return
+		}
+	}
 }
 
 func updateOptionMap(key string, value string) (err error) {
