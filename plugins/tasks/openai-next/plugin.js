@@ -1,11 +1,11 @@
 const MUSE = "muse-video-2.0";
 
 export const meta = {
-  apiVersion: 1, key: "openai-next", name: "OpenAI Next", icon: "text:ON", version: "1.2.0",
+  apiVersion: 1, key: "openai-next", name: "OpenAI Next", icon: "text:ON", version: "1.2.1",
   author: { name: "QuantumNous" },
   description: { en: "MAGI-2 and Muse Video 2.0 text and reference videos, plus MAGI-2 keyframes", zh: "MAGI-2 和 Muse Video 2.0 文生视频与参考生视频，支持 MAGI-2 首尾帧" },
   baseUrl: "https://us.api.openai-next.com", models: ["magi-2", MUSE], fetchMode: "per_task",
-  protocols: ["openai_video"], requiredCapabilities: ["s3-video@1"],
+  protocols: ["openai_video"], requiredCapabilities: ["s3-video@1"], videoUrlFallbackModels: [MUSE],
   usageSchema: { seconds: { type: "number", unit: "second", description: { en: "Video generation unit price", zh: "视频生成单价" } } },
   usageExamples: [{ label: "5s", facts: { seconds: 5 } }],
 };

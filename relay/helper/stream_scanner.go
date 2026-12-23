@@ -135,7 +135,13 @@ type SSEScanner struct {
 	firstLine       bool
 	skipLF          bool
 	hasData         bool
+	namedError      bool
 	data            strings.Builder
+}
+
+type sseFrame struct {
+	data       string
+	namedError bool
 }
 
 func NewSSEScanner(reader io.Reader, maxBytes ...int) *SSEScanner {
@@ -194,9 +200,21 @@ func (r *SSEScanner) ReadLine() (string, error) {
 		data := r.data.String()
 		r.data.Reset()
 		r.hasData = false
+		if data == "" {
+			r.namedError = false
+		}
 		return data, nil
 	}
 	field, value, _ := bytes.Cut(line, []byte(":"))
+	if bytes.Equal(field, []byte("event")) {
+		switch string(bytes.TrimSpace(value)) {
+		case "error", "response.error", "response.failed":
+			r.namedError = true
+		default:
+			r.namedError = false
+		}
+		return "", nil
+	}
 	if !bytes.Equal(field, []byte("data")) {
 		if !r.hasData && bytes.Equal(bytes.TrimSpace(line), []byte("[DONE]")) {
 			return "[DONE]", nil
@@ -240,8 +258,16 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
 }
 
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
+	if dataHandler == nil {
+		return
+	}
+	scanStream(c, resp, info, func(frame sseFrame, sr *StreamResult) {
+		dataHandler(frame.data, sr)
+	}, opts...)
+}
 
-	if resp == nil || dataHandler == nil {
+func scanStream(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(sseFrame, *StreamResult), opts ...StreamScannerOption) {
+	if resp == nil {
 		return
 	}
 
@@ -375,7 +401,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	dataChan := make(chan string, 10)
+	dataChan := make(chan sseFrame, 10)
 	sr := newStreamResult(info.StreamStatus)
 
 	wg.Add(1)
@@ -388,13 +414,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
-		for data := range dataChan {
+		for frame := range dataChan {
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
-				common.CaptureUpstreamMessageID(c, common.StringToByteSlice(data))
-				dataHandler(data, sr)
+				common.CaptureUpstreamMessageID(c, common.StringToByteSlice(frame.data))
+				dataHandler(frame, sr)
 			}()
 			if sr.IsStopped() {
 				return
@@ -433,6 +459,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			ticker.Reset(streamingTimeout)
+			frame := sseFrame{data: data, namedError: scanner.namedError}
+			if data != "" {
+				scanner.namedError = false
+			}
 			trimmed := strings.TrimSpace(data)
 			if trimmed == "" {
 				continue
@@ -446,7 +476,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				info.ReceivedResponseCount++
 
 				select {
-				case dataChan <- data:
+				case dataChan <- frame:
 				case <-ctx.Done():
 					return
 				case <-stopChan:

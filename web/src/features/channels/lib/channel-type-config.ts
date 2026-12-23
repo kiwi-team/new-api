@@ -48,6 +48,12 @@ export interface ChannelTypeConfig {
   }
 }
 
+const happyOysterModels = [
+  'happyoyster-1.0-adventure',
+  'happyoyster-1.5-adventure',
+  'happyoyster-1.0-directing',
+]
+
 /**
  * Configuration for each channel type
  */
@@ -63,11 +69,11 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
     id: CHANNEL_TYPE_HAPPY_OYSTER,
     name: CHANNEL_TYPES[CHANNEL_TYPE_HAPPY_OYSTER],
     icon: 'qwen',
-    supportedModels: ['happyoyster-1.0-adventure', 'happyoyster-1.0-directing'],
+    supportedModels: happyOysterModels,
     hints: {
       baseUrl: 'HappyOyster workspace API host, without the OpenAPI path',
       key: 'HappyOyster workspace API key',
-      models: 'happyoyster-1.0-adventure, happyoyster-1.0-directing',
+      models: happyOysterModels.join(', '),
       other:
         'Set the HappyOyster pricing region to cn-beijing, international or global',
     },

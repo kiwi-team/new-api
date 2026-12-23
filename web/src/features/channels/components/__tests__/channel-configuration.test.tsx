@@ -312,7 +312,7 @@ function useWideScreen() {
   } as DOMRect)
 }
 
-test('HappyOyster accepts both models for a Beijing workspace', async () => {
+test('HappyOyster accepts both Adventure versions and Directing for a Beijing workspace', async () => {
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true } })
@@ -343,6 +343,7 @@ test('HappyOyster accepts both models for a Beijing workspace', async () => {
   })
   await user.click(fill)
   expect(models.getByText('happyoyster-1.0-adventure')).toBeVisible()
+  expect(models.getByText('happyoyster-1.5-adventure')).toBeVisible()
   expect(models.getByText('happyoyster-1.0-directing')).toBeVisible()
   expect(models.queryByText('custom-model')).toBeNull()
   await user.click(screen.getByRole('button', { name: 'Create Channel' }))
@@ -351,7 +352,8 @@ test('HappyOyster accepts both models for a Beijing workspace', async () => {
       '/api/channel',
       expect.objectContaining({
         channel: expect.objectContaining({
-          models: 'happyoyster-1.0-adventure,happyoyster-1.0-directing',
+          models:
+            'happyoyster-1.0-adventure,happyoyster-1.5-adventure,happyoyster-1.0-directing',
         }),
       }),
       expect.anything()
@@ -372,6 +374,7 @@ test('HappyOyster uses the configured Beijing region for a proxy host', async ()
   await user.click(screen.getByRole('button', { name: 'Fill Related Models' }))
   const models = within(screen.getByRole('group', { name: 'Models' }))
   expect(models.getByText('happyoyster-1.0-adventure')).toBeVisible()
+  expect(models.getByText('happyoyster-1.5-adventure')).toBeVisible()
   expect(models.getByText('happyoyster-1.0-directing')).toBeVisible()
 })
 

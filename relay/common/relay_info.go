@@ -128,6 +128,7 @@ type RelayInfo struct {
 	//SendLastReasoningResponse bool
 	IsStream               bool
 	ClientIsStream         bool // Immutable client contract, independent of the current upstream attempt.
+	RetryBeforeOutput      bool // Hold text stream setup events so early provider rejections can retry.
 	BufferedResponseJSON   string
 	BufferStreamResponse   bool
 	UpstreamFirstChunkTime time.Time
@@ -371,6 +372,12 @@ func (info *RelayInfo) RequestedImageCount() int {
 }
 
 func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
+	if info.RetryBeforeOutput && info.ChannelMeta != nil {
+		// Discarded SSE events must not determine the winning channel's latency.
+		info.ReceivedResponseCount = 0
+		info.isFirstResponse = true
+		info.FirstResponseTime = info.StartTime.Add(-time.Second)
+	}
 	bufferedTextEntry := info.RelayFormat == types.RelayFormatClaude ||
 		(info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions)
 	if info.BufferStreamResponse {

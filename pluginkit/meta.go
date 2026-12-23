@@ -103,6 +103,9 @@ type Meta struct {
 	UsageExamples        []UsageExample              `json:"usageExamples,omitempty"`
 	UsageProfiles        []UsageProfile              `json:"usageProfiles,omitempty"`
 	Auth                 AuthMeta                    `json:"auth"`
+	// VideoURLFallbackModels lists the s3-video@1 models whose source URL
+	// can be shared with clients when storage is unavailable.
+	VideoURLFallbackModels []string `json:"videoUrlFallbackModels,omitempty"`
 	// Relay is the provider part: the Advanced Custom routes a type-78
 	// channel bound to the plugin serves.
 	Relay []dto.AdvancedCustomRoute `json:"relay,omitempty"`
@@ -392,6 +395,15 @@ func (m Meta) SupportsUpstream(kind string) bool {
 // Other plugins keep the cheaper Go-map path, whose members enumerate sorted.
 func (m Meta) PreservesJSONOrder() bool {
 	return slices.Contains(m.RequiredCapabilities, CapabilityJSONOrder)
+}
+
+// AllowsVideoURLFallback reports whether a failed transfer may publish the
+// upstream URL for this mapped model.
+func (m Meta) AllowsVideoURLFallback(upstreamModel string) bool {
+	folded := asciiFold(upstreamModel)
+	return slices.ContainsFunc(m.VideoURLFallbackModels, func(model string) bool {
+		return asciiFold(model) == folded
+	})
 }
 
 // JSONTextMember names the member of a hook result (a decoded requestBody, a
@@ -774,7 +786,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 }
 
 // A provider without a task part may declare routes only for reads.
-var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "usageSchema", "usageExamples", "usageProfiles", "auth", "channelTypes", "upstreams"}
+var taskOnlyMetaFields = []string{"routes", "protocols", "fetchMode", "submitResponseTypes", "videoUrlFallbackModels", "usageSchema", "usageExamples", "usageProfiles", "auth", "channelTypes", "upstreams"}
 
 // ProviderHooks are the optional credential, relay and channel exports of a
 // plugin.
@@ -836,6 +848,7 @@ func (m Meta) Clone() Meta {
 func cloneMeta(meta Meta) Meta {
 	meta.SubmitResponseTypes = slices.Clone(meta.SubmitResponseTypes)
 	meta.RequiredCapabilities = slices.Clone(meta.RequiredCapabilities)
+	meta.VideoURLFallbackModels = slices.Clone(meta.VideoURLFallbackModels)
 	meta.ChannelTypes = append([]int(nil), meta.ChannelTypes...)
 	meta.Models = append([]string(nil), meta.Models...)
 	meta.AllowedHosts = append([]string(nil), meta.AllowedHosts...)
@@ -936,7 +949,7 @@ func (e *UnknownMetaFieldError) Error() string {
 // metaFields are the top-level meta fields of API v1, the properties of
 // v1.schema.json.
 var metaFields = []string{
-	"requiredCapabilities", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
+	"requiredCapabilities", "videoUrlFallbackModels", "submitResponseTypes", "sortPriority", "website", "apiVersion", "key", "name", "icon",
 	"description", "version", "author", "baseUrl", "channelTypes", "models", "fetchMode", "allowedHosts", "upstreams",
 	"routes", "protocols", "usageSchema", "usageExamples", "usageProfiles", "auth", "relay", "configSchema", "optional",
 	"scope", "samples", "channelConfig", "keyHint",
@@ -1044,6 +1057,10 @@ func decodeMeta(value any) (Meta, error) {
 		}
 	}
 	meta.RequiredCapabilities, err = strictStringSlice(object, "requiredCapabilities")
+	if err != nil {
+		return Meta{}, err
+	}
+	meta.VideoURLFallbackModels, err = strictStringSlice(object, "videoUrlFallbackModels")
 	if err != nil {
 		return Meta{}, err
 	}
@@ -1306,6 +1323,19 @@ func normalizeV1Meta(meta *Meta) error {
 		}
 		seenFold[folded] = struct{}{}
 		models[model] = struct{}{}
+	}
+	if len(meta.VideoURLFallbackModels) > 0 {
+		if !seenCapabilities[CapabilityS3Video] {
+			return fmt.Errorf("plugin meta videoUrlFallbackModels requires %s", CapabilityS3Video)
+		}
+		if err := validateModelScope(meta.VideoURLFallbackModels, "videoUrlFallbackModels"); err != nil {
+			return err
+		}
+		for _, model := range meta.VideoURLFallbackModels {
+			if _, ok := models[model]; !ok {
+				return fmt.Errorf("plugin meta videoUrlFallbackModels model %q is not declared in plugin meta models", model)
+			}
+		}
 	}
 	hosts := make(map[string]struct{}, len(meta.AllowedHosts))
 	for index, host := range meta.AllowedHosts {

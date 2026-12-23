@@ -1,6 +1,9 @@
 package dto
 
 type ErrorLogsRequest struct {
+	StatusCode        *int   `json:"status_code,omitempty"`
+	ErrorCode         string `json:"error_code,omitempty"`
+	NoChannel         bool   `json:"no_channel,omitempty"`
 	Id                int    `json:"id,omitempty"`
 	Ip                string `json:"ip,omitempty"`
 	MessageId         string `json:"message_id,omitempty"`

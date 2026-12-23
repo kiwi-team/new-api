@@ -93,6 +93,12 @@ test.each([
   }
 )
 
+test('error details show the error code separately from its type', () => {
+  renderDetails(true)
+  expect(screen.getByText('bad_gateway')).toBeVisible()
+  expect(screen.getByText('upstream_error')).toBeVisible()
+})
+
 test.each([false, true])(
   'error details expose the recorded IP only when root access is %s',
   (isRoot) => {

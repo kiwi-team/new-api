@@ -660,6 +660,29 @@ func TestUpstreamsManifestContract(t *testing.T) {
 	}
 }
 
+func TestVideoURLFallbackModels(t *testing.T) {
+	const storage = `requiredCapabilities:["s3-video@1"],`
+	for _, tc := range []struct {
+		name, metadata, wantError string
+	}{
+		{"mixed delivery", storage + `videoUrlFallbackModels:["direct"]`, ""},
+		{"storage required", `videoUrlFallbackModels:["direct"]`, "requires s3-video@1"},
+		{"unknown model", storage + `videoUrlFallbackModels:["other"]`, "not declared"},
+		{"duplicate", storage + `videoUrlFallbackModels:["direct","direct"]`, "unique"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin, err := CompilePlugin(routingTestPluginSource("videos", 0, `["direct","stored"]`, tc.metadata, ""), Options{})
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, plugin.Meta.AllowsVideoURLFallback("DIRECT"))
+			assert.False(t, plugin.Meta.AllowsVideoURLFallback("stored"))
+		})
+	}
+}
+
 func TestSubmitResponseTypesContract(t *testing.T) {
 	for _, tc := range []struct {
 		name, metadata, hook string

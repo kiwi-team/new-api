@@ -264,6 +264,13 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	retryPlan := service.GetChannelRetryPlan(c)
+	textStream := relayFormat == types.RelayFormatOpenAIResponses || relayFormat == types.RelayFormatClaude ||
+		(relayFormat == types.RelayFormatOpenAI && relayInfo.RelayMode == relayconstant.RelayModeChatCompletions)
+	if textStream && relayInfo.ClientIsStream {
+		_, pinned, _ := service.GetChannelConstraints(c).ResolvedPin()
+		relayInfo.RetryBeforeOutput = !pinned && !service.ShouldSkipRetryAfterChannelAffinityFailure(c) &&
+			(retryPlan.MaxRetries > 0 || c.GetBool(common.KeyChannelRaceAttempt))
+	}
 	retryParam := &service.RetryParam{
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
@@ -281,6 +288,7 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		ids          common.ResponseIDs
 	}
 	pendingErrors := make([]pendingError, 0, retryPlan.MaxRetries+1)
+	retryingStream := false
 
 	for ; retryParam.GetRetry() <= retryPlan.MaxRetries; retryParam.IncreaseRetry() {
 		if err := c.Request.Context().Err(); err != nil {
@@ -296,8 +304,8 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
-			// Preserve the local capacity/send error if all remaining candidates are unavailable.
-			if service.HTTP2RelayError(newAPIError) == nil {
+			// Exhausting the remaining candidates must not hide the actual failure.
+			if !retryingStream && service.HTTP2RelayError(newAPIError) == nil {
 				newAPIError = channelErr
 			}
 			if len(retryPlan.ChannelIds) > 0 {
@@ -434,6 +442,12 @@ func RelayWithoutRace(c *gin.Context, relayFormat types.RelayFormat) {
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		if decision.Action != "retry" {
 			break
+		}
+		retryingStream = relayInfo.RetryBeforeOutput && relayInfo.StreamStatus.ResponseFailed()
+		if retryingStream && len(retryPlan.ChannelIds) == 0 {
+			// The default weighted selector can otherwise immediately pick the
+			// same rate-limited channel. The exclusion lasts for this request only.
+			service.GetChannelConstraints(c).AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterExcludeChannel, ChannelIDs: []int{channel.Id}})
 		}
 		service.PrepareHTTP2Retry(c, channel.Id, newAPIError)
 	}

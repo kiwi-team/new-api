@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,9 +34,8 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
-
-const happyOysterModel = "happyoyster-1.0-adventure"
 
 func happyOysterRequestModel(c *gin.Context) string {
 	return constant.HappyOysterModel(c.GetString("resolved_task_model"))
@@ -110,7 +111,20 @@ type happyOysterTicketData struct {
 	EncryptedWorldId string `json:"encryptedWorldId"`
 }
 
+type happyOysterTravelBinding struct {
+	Model      string `json:"model"`
+	Resolution string `json:"resolution"`
+}
+
+// Older versions do not guarantee these fields. When 1.5 supplies them,
+// compare them with the World binding before changing routing or billing.
+func (b happyOysterTravelBinding) matches(modelName, resolution string) bool {
+	return modelName != constant.HappyOysterAdventure15 ||
+		((b.Model == "" || b.Model == modelName) && (b.Resolution == "" || strings.EqualFold(b.Resolution, resolution)))
+}
+
 type happyOysterTravelData struct {
+	happyOysterTravelBinding
 	EncryptedTravelId      string `json:"encryptedTravelId"`
 	EncryptedWorldId       string `json:"encryptedWorldId"`
 	Status                 string `json:"status"`
@@ -130,10 +144,12 @@ func (d happyOysterTravelData) validForWorld(encryptedWorldId string) bool {
 }
 
 type happyOysterArtifactsData struct {
+	happyOysterTravelBinding
 	EncryptedTravelId string `json:"encryptedTravelId"`
 	Video             struct {
 		Original struct {
-			DurationSec *int `json:"durationSec"`
+			DurationSec        *int `json:"durationSec"`
+			BillingDurationSec *int `json:"billingDurationSec"`
 		} `json:"original"`
 	} `json:"video"`
 }
@@ -194,30 +210,57 @@ func happyOysterClientTokenAllowsTravel(c *gin.Context, travel *model.HappyOyste
 		token.BaseURL == travel.BaseURL
 }
 
-func happyOysterTemporaryAPIKeyAllows(path string) bool {
-	return path == "/worlds/build-status" || path == "/travels/enter-travel" || path == "/travels/status" || path == "/travels/end"
-}
-
 func happyOysterBody(c *gin.Context) ([]byte, error) {
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
 		return nil, err
 	}
-	return storage.Bytes()
+	body, err := storage.Bytes()
+	if err != nil || happyOysterRequestModel(c) != constant.HappyOysterAdventure15 {
+		return body, err
+	}
+	// Use one canonical set of top-level fields for authorization, billing and
+	// forwarding. Keep extension fields and explicit false/zero values intact.
+	var fields map[string]json.RawMessage
+	if common.UnmarshalNoCopy(body, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("invalid JSON body")
+	}
+	for key := range fields {
+		for _, name := range []string{"model", "resolution", "maxExperienceTimeSec", "ticket", "refWorldId", "encryptedWorldId", "encryptedTravelId"} {
+			if key != name && strings.EqualFold(key, name) {
+				return nil, fmt.Errorf("invalid field name, expected %s", name)
+			}
+		}
+	}
+	switch happyOysterRequestPath(c) {
+	case "/worlds":
+		for _, name := range []string{"model", "resolution"} {
+			if raw, ok := fields[name]; ok && (string(raw) == "null" || string(raw) == `""`) {
+				return nil, fmt.Errorf("%s must be a non-empty string", name)
+			}
+		}
+	case "/travels/enter-travel":
+		delete(fields, "model")
+		delete(fields, "resolution")
+	}
+	return common.Marshal(fields)
 }
 
-func validateHappyOysterFirstFrame(rawURL, encoded string) error {
-	return validateHappyOysterImage(rawURL, encoded, true)
-}
-
-func validateHappyOysterImage(rawURL, encoded string, landscape bool) error {
+func validateHappyOysterImage(rawURL, encoded string, landscape bool, modelName string) error {
 	if rawURL != "" {
 		if len(rawURL) > 4096 {
 			return fmt.Errorf("firstFrameImage.url is too long")
 		}
 		parsed, err := url.Parse(rawURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 			return fmt.Errorf("firstFrameImage.url must be an HTTP or HTTPS URL")
+		}
+		if modelName == constant.HappyOysterAdventure15 {
+			switch strings.ToLower(path.Ext(parsed.Path)) {
+			case "", ".jpg", ".jpeg", ".png", ".webp":
+			default:
+				return fmt.Errorf("firstFrameImage.url must reference a JPEG, PNG, or WebP image")
+			}
 		}
 		return nil
 	}
@@ -235,8 +278,12 @@ func validateHappyOysterImage(rawURL, encoded string, landscape bool) error {
 	if err != nil {
 		return fmt.Errorf("firstFrameImage.base64 is invalid")
 	}
-	if len(data) == 0 || len(data) >= 6<<20 {
-		return fmt.Errorf("firstFrameImage must be smaller than 6 MB")
+	limitMB := 6
+	if modelName == constant.HappyOysterAdventure15 {
+		limitMB = 30
+	}
+	if len(data) == 0 || len(data) >= limitMB<<20 {
+		return fmt.Errorf("firstFrameImage must be smaller than %d MB", limitMB)
 	}
 	mime := http.DetectContentType(data)
 	if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" {
@@ -253,6 +300,9 @@ func validateHappyOysterImage(rawURL, encoded string, landscape bool) error {
 	}
 	if width <= 0 || height <= 0 {
 		return fmt.Errorf("firstFrameImage has invalid image data")
+	}
+	if modelName == constant.HappyOysterAdventure15 && width > 4096*4096/height {
+		return fmt.Errorf("firstFrameImage must not exceed 4096 × 4096 pixels in total")
 	}
 	ratio := float64(width) / float64(height)
 	if landscape && (ratio < 1.5 || ratio > 2.0) {
@@ -363,7 +413,14 @@ func happyOysterPrice(c *gin.Context, info *relaycommon.RelayInfo, configuredSco
 		return 0, fmt.Errorf("HappyOyster billing expression is not configured")
 	}
 	facts := map[string]any{"region": workspace.region, "world_creations": worlds, "experience_seconds": seconds}
-	if happyOysterModel == constant.HappyOysterDirecting {
+	switch happyOysterModel {
+	case constant.HappyOysterAdventure15:
+		resolution := c.GetString("happyoyster_resolution")
+		if resolution == "" {
+			resolution = "480p"
+		}
+		facts["resolution"] = resolution
+	case constant.HappyOysterDirecting:
 		facts = happyOysterDirectingUsage(c.GetString("happyoyster_resolution"), c.GetBool("happyoyster_reference"), worlds, seconds, c.GetInt("happyoyster_instructions"))
 	}
 	facts["price_scope"] = workspace.priceScope
@@ -481,6 +538,17 @@ func HappyOysterCreateWorld(c *gin.Context) {
 			return
 		}
 	} else {
+		if req.Model != "" && req.Model != happyOysterRequestModel(c) {
+			happyOysterBusinessError(c, 400000, "model must match the Adventure endpoint")
+			return
+		}
+		if req.Resolution != "" {
+			req.Resolution = strings.ToLower(req.Resolution)
+			if happyOysterRequestModel(c) != constant.HappyOysterAdventure15 || (req.Resolution != "480p" && req.Resolution != "720p") {
+				happyOysterBusinessError(c, 400000, "resolution must be 480p or 720p and requires Adventure 1.5")
+				return
+			}
+		}
 		if req.Mode != nil && *req.Mode != 1 {
 			happyOysterBusinessError(c, 400000, "mode must be 1 for Adventure")
 			return
@@ -509,7 +577,7 @@ func HappyOysterCreateWorld(c *gin.Context) {
 			happyOysterBusinessError(c, 400000, "uploadMode must be first_frame")
 			return
 		}
-		if err := validateHappyOysterFirstFrame(req.FirstFrameImage.URL, req.FirstFrameImage.Base64); err != nil {
+		if err := validateHappyOysterImage(req.FirstFrameImage.URL, req.FirstFrameImage.Base64, true, happyOysterRequestModel(c)); err != nil {
 			happyOysterBusinessError(c, 400000, err.Error())
 			return
 		}
@@ -622,7 +690,7 @@ func HappyOysterWorldOperation(c *gin.Context) {
 		var err error
 		body, err = happyOysterBody(c)
 		if err != nil {
-			happyOysterError(c, 400, err.Error())
+			happyOysterBusinessError(c, 400000, err.Error())
 			return
 		}
 		var v struct {
@@ -633,6 +701,10 @@ func HappyOysterWorldOperation(c *gin.Context) {
 			return
 		}
 		worldId = v.EncryptedWorldId
+	}
+	if happyOysterRequestModel(c) == constant.HappyOysterAdventure15 && len(c.QueryArray("encryptedWorldId")) > 1 {
+		happyOysterBusinessError(c, 400000, "duplicate encryptedWorldId")
+		return
 	}
 	if worldId == "" || len(worldId) > 512 {
 		happyOysterBusinessError(c, 400000, "encryptedWorldId is required and must not exceed 512 characters")
@@ -645,6 +717,10 @@ func HappyOysterWorldOperation(c *gin.Context) {
 				c.JSON(http.StatusOK, gin.H{"code": 0, "message": nil, "data": gin.H{"encryptedWorldId": worldId, "deleted": false}})
 				return
 			}
+		}
+		if happyOysterRequestModel(c) == constant.HappyOysterAdventure15 {
+			happyOysterBusinessError(c, 403001, "world is not available to this account or model")
+			return
 		}
 		happyOysterError(c, 404, "world not found")
 		return
@@ -700,16 +776,29 @@ func HappyOysterWorldOperation(c *gin.Context) {
 	c.Data(status, "application/json", payload)
 }
 
+func happyOysterTicketError(c *gin.Context, err error) {
+	if happyOysterRequestModel(c) != constant.HappyOysterAdventure15 {
+		happyOysterError(c, 400, "ticket is invalid, expired, or already used")
+	} else if errors.Is(err, model.ErrHappyOysterTicketUsed) {
+		happyOysterBusinessError(c, 401011, "ticket already used")
+	} else if errors.Is(err, gorm.ErrRecordNotFound) {
+		happyOysterBusinessError(c, 401010, "ticket is invalid or expired")
+	} else {
+		happyOysterError(c, http.StatusInternalServerError, "failed to validate ticket")
+	}
+}
+
 func HappyOysterEnterTravel(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	body, err := happyOysterBody(c)
 	if err != nil {
-		happyOysterError(c, 400, err.Error())
+		happyOysterBusinessError(c, 400000, err.Error())
 		return
 	}
 	var req struct {
-		Ticket               string `json:"ticket"`
-		MaxExperienceTimeSec *int   `json:"maxExperienceTimeSec,omitempty"`
+		Ticket               string          `json:"ticket"`
+		MaxExperienceTimeSec json.RawMessage `json:"maxExperienceTimeSec,omitempty"`
+		UserAgent            *string         `json:"userAgent,omitempty"`
 	}
 	if common.Unmarshal(body, &req) != nil {
 		happyOysterBusinessError(c, 400000, "invalid JSON body")
@@ -723,24 +812,47 @@ func HappyOysterEnterTravel(c *gin.Context) {
 		happyOysterBusinessError(c, 400000, "ticket is too long")
 		return
 	}
+	adventure15 := happyOysterRequestModel(c) == constant.HappyOysterAdventure15
 	duration := 60
-	if req.MaxExperienceTimeSec != nil {
-		duration = *req.MaxExperienceTimeSec
-	}
-	if duration != 60 && duration != 90 && duration != 120 {
-		happyOysterBusinessError(c, 400000, "maxExperienceTimeSec must be 60, 90, or 120")
-		return
+	if adventure15 {
+		if req.UserAgent != nil && strings.TrimSpace(*req.UserAgent) == "" {
+			happyOysterBusinessError(c, 400000, "userAgent must not be empty")
+			return
+		}
+		if req.MaxExperienceTimeSec != nil {
+			// The JSON decoder has already checked the syntax. ParseInt also
+			// distinguishes out-of-range integers from strings, floats and null.
+			seconds, parseErr := strconv.ParseInt(string(req.MaxExperienceTimeSec), 10, 64)
+			if parseErr != nil && !errors.Is(parseErr, strconv.ErrRange) {
+				happyOysterBusinessError(c, 400003, "maxExperienceTimeSec must be a JSON integer")
+				return
+			}
+			if seconds < 60 || seconds > 600 {
+				happyOysterBusinessError(c, 400004, "maxExperienceTimeSec must be between 60 and 600")
+				return
+			}
+			duration = int(seconds)
+		}
+	} else if req.MaxExperienceTimeSec != nil {
+		if common.Unmarshal(req.MaxExperienceTimeSec, &duration) != nil || (duration != 60 && duration != 90 && duration != 120) {
+			happyOysterBusinessError(c, 400000, "maxExperienceTimeSec must be 60, 90, or 120")
+			return
+		}
 	}
 	hash := sha256.Sum256([]byte(req.Ticket))
 	userId := common.GetContextKeyInt(c, constant.ContextKeyUserId)
 	ticketHash := hex.EncodeToString(hash[:])
 	ticket, err := model.GetHappyOysterTicket(userId, ticketHash)
 	if err != nil {
-		happyOysterError(c, 400, "ticket is invalid, expired, or already used")
+		happyOysterTicketError(c, err)
 		return
 	}
 	var world model.HappyOysterWorld
 	if model.DB.First(&world, ticket.WorldId).Error != nil || world.Deleted || constant.HappyOysterModel(world.Model) != happyOysterRequestModel(c) {
+		if happyOysterRequestModel(c) == constant.HappyOysterAdventure15 {
+			happyOysterBusinessError(c, 403001, "world is not available to this account or model")
+			return
+		}
 		happyOysterError(c, 404, "world not found")
 		return
 	}
@@ -761,6 +873,14 @@ func HappyOysterEnterTravel(c *gin.Context) {
 	if happyOysterRequestModel(c) == constant.HappyOysterDirecting {
 		duration = 180
 	}
+	if adventure15 {
+		if world.Resolution == "" {
+			world.Resolution = "480p"
+		} else if world.Resolution != "480p" && world.Resolution != "720p" {
+			happyOysterBusinessError(c, 409002, "invalid World resolution")
+			return
+		}
+	}
 	c.Set("happyoyster_resolution", world.Resolution)
 	quota, err := happyOysterPrice(c, info, channel.Other, world.BaseURL, 0, duration)
 	if err != nil {
@@ -776,7 +896,7 @@ func HappyOysterEnterTravel(c *gin.Context) {
 		if info.Billing != nil {
 			info.Billing.Refund(c)
 		}
-		happyOysterError(c, 400, "ticket is invalid, expired, or already used")
+		happyOysterTicketError(c, err)
 		return
 	}
 	// Subscription funding may reserve one quota unit even for a zero-price
@@ -801,7 +921,7 @@ func HappyOysterEnterTravel(c *gin.Context) {
 	}
 	var data happyOysterTravelData
 	decodeErr := common.Unmarshal(envelope.Data, &data)
-	if decodeErr != nil || !data.validForWorld(world.EncryptedWorldId) {
+	if decodeErr != nil || !data.validForWorld(world.EncryptedWorldId) || !data.matches(world.Model, world.Resolution) {
 		_ = service.SettleBilling(c, info, quota)
 		logger.LogWarn(c, "HappyOyster enter-travel success response has invalid routing data: decode_error=%t travel_id_length=%d world_id_present=%t world_id_matches=%t", decodeErr != nil, len(data.EncryptedTravelId), data.EncryptedWorldId != "", data.EncryptedWorldId == "" || data.EncryptedWorldId == world.EncryptedWorldId)
 		_, _ = happyOysterLog(c, info, quota, "HappyOyster travel returned invalid routing data", world.EncryptedWorldId, "", happyOysterLogPayload{})
@@ -809,9 +929,13 @@ func HappyOysterEnterTravel(c *gin.Context) {
 		return
 	}
 	adoptedDuration := duration
-	if data.MaxExperienceTimeSec != nil && happyOysterRequestModel(c) == constant.HappyOysterAdventure {
+	if data.MaxExperienceTimeSec != nil && happyOysterRequestModel(c) != constant.HappyOysterDirecting {
 		adoptedDuration = *data.MaxExperienceTimeSec
-		if adoptedDuration != 60 && adoptedDuration != 90 && adoptedDuration != 120 {
+		valid := adoptedDuration == 60 || adoptedDuration == 90 || adoptedDuration == 120
+		if adventure15 {
+			valid = adoptedDuration >= 60 && adoptedDuration <= duration
+		}
+		if !valid {
 			_ = service.SettleBilling(c, info, quota)
 			_, _ = happyOysterLog(c, info, quota, "HappyOyster travel returned invalid duration", world.EncryptedWorldId, data.EncryptedTravelId, happyOysterLogPayload{})
 			happyOysterError(c, 502, "upstream returned an invalid maxExperienceTimeSec")
@@ -850,7 +974,7 @@ func HappyOysterTravelOperation(c *gin.Context) {
 	if c.Request.Method == http.MethodPost {
 		body, err = happyOysterBody(c)
 		if err != nil {
-			happyOysterError(c, 400, err.Error())
+			happyOysterBusinessError(c, 400000, err.Error())
 			return
 		}
 		var v happyOysterControlRequest
@@ -859,19 +983,27 @@ func HappyOysterTravelOperation(c *gin.Context) {
 			return
 		}
 		travelId = v.EncryptedTravelId
-		if happyOysterRequestModel(c) == constant.HappyOysterDirecting {
+		if happyOysterRequestModel(c) != constant.HappyOysterAdventure {
 			if err := v.validate(happyOysterRequestPath(c)); err != nil {
 				happyOysterBusinessError(c, 400000, err.Error())
 				return
 			}
 		}
 	}
-	if travelId == "" || len(travelId) > 512 {
+	if happyOysterRequestModel(c) == constant.HappyOysterAdventure15 && len(c.QueryArray("encryptedTravelId")) > 1 {
+		happyOysterBusinessError(c, 400000, "duplicate encryptedTravelId")
+		return
+	}
+	if strings.TrimSpace(travelId) == "" || len(travelId) > 512 {
 		happyOysterBusinessError(c, 400000, "encryptedTravelId is required and must not exceed 512 characters")
 		return
 	}
 	travel, err := model.GetHappyOysterTravel(userId, travelId, happyOysterRequestModel(c))
 	if err != nil {
+		if happyOysterRequestModel(c) == constant.HappyOysterAdventure15 {
+			happyOysterBusinessError(c, 404000, "travel not found")
+			return
+		}
 		happyOysterError(c, 404, "travel not found")
 		return
 	}
@@ -880,7 +1012,11 @@ func HappyOysterTravelOperation(c *gin.Context) {
 		return
 	}
 	suffix := happyOysterRequestPath(c)
-	if suffix == "/travels/instruct" && travel.CreationModel != "simple" {
+	if suffix == "/travels/instruct" && travel.Model == constant.HappyOysterAdventure15 && travel.Status != "pending" && travel.Status != "running" {
+		happyOysterBusinessError(c, 409000, "travel is not accepting instructions")
+		return
+	}
+	if suffix == "/travels/instruct" && travel.Model == constant.HappyOysterDirecting && travel.CreationModel != "simple" {
 		happyOysterBusinessError(c, 403006, "instruction injection requires simple creationModel")
 		return
 	}
@@ -893,7 +1029,8 @@ func HappyOysterTravelOperation(c *gin.Context) {
 		happyOysterError(c, 503, err.Error())
 		return
 	}
-	if suffix == "/travels/instruct" {
+	// Adventure instructions use upstream idempotency and have no per-command charge.
+	if suffix == "/travels/instruct" && travel.Model == constant.HappyOysterDirecting {
 		happyOysterInstruct(c, travel, channel, key, body)
 		return
 	}
@@ -902,44 +1039,84 @@ func HappyOysterTravelOperation(c *gin.Context) {
 		happyOysterError(c, 502, err.Error())
 		return
 	}
-	if status >= 200 && status < 300 && envelope.successful() && (suffix == "/travels/status" || suffix == "/travels/end") {
-		var data happyOysterTravelData
-		if common.Unmarshal(envelope.Data, &data) == nil {
-			updates := map[string]any{}
-			if data.Status != "" {
-				updates["status"] = data.Status
+	if status >= 200 && status < 300 && envelope.successful() {
+		switch suffix {
+		case "/travels/status", "/travels/end":
+			var data happyOysterTravelData
+			if common.Unmarshal(envelope.Data, &data) == nil {
+				applyHappyOysterTravelStatus(c, travel, data)
 			}
-			if data.DurationSec != nil {
-				updates["duration_seconds"] = *data.DurationSec
-				updates["duration_known"] = true
-			}
-			if data.Status == "failed" {
-				updates["error_code"], updates["error_message"] = data.ErrorCode, data.ErrorMessage
-			}
-			if data.EndedAt != "" {
-				updates["ended_at"] = data.EndedAt
-			}
-			if len(updates) != 0 {
-				model.DB.Model(travel).Updates(updates)
-			}
-			if data.Status == "failed" {
-				duration := 0
-				if data.DurationSec != nil {
-					duration = *data.DurationSec
-				}
-				happyOysterSettleTravel(c, travel, duration, data.Status)
-			} else if data.Status == "completed" && data.DurationSec != nil && travel.Model != constant.HappyOysterDirecting {
-				happyOysterSettleTravel(c, travel, *data.DurationSec, data.Status)
-			}
-		}
-	}
-	if status >= 200 && status < 300 && envelope.successful() && suffix == "/travels/artifacts" {
-		var data happyOysterArtifactsData
-		if common.Unmarshal(envelope.Data, &data) == nil && data.Video.Original.DurationSec != nil {
-			happyOysterSettleTravel(c, travel, *data.Video.Original.DurationSec, "completed")
+		case "/travels/artifacts":
+			settleHappyOysterArtifacts(c, travel, envelope.Data)
 		}
 	}
 	c.Data(status, "application/json", payload)
+}
+
+// applyHappyOysterTravelStatus reports whether polling must fetch the artifacts
+// to settle a completed Travel. Foreground requests never block on that fetch.
+func applyHappyOysterTravelStatus(ctx context.Context, travel *model.HappyOysterTravel, data happyOysterTravelData) bool {
+	if (data.EncryptedTravelId != "" && data.EncryptedTravelId != travel.EncryptedTravelId) ||
+		(data.EncryptedWorldId != "" && data.EncryptedWorldId != travel.EncryptedWorldId) ||
+		!data.matches(travel.Model, travel.Resolution) {
+		return false
+	}
+	updates := map[string]any{}
+	if data.Status != "" {
+		updates["status"] = data.Status
+	}
+	if data.DurationSec != nil && *data.DurationSec >= 0 {
+		updates["duration_seconds"], updates["duration_known"] = *data.DurationSec, true
+	}
+	if data.Status == "failed" {
+		updates["error_code"], updates["error_message"] = data.ErrorCode, data.ErrorMessage
+	}
+	if data.EndedAt != "" {
+		updates["ended_at"] = data.EndedAt
+	}
+	if len(updates) != 0 {
+		model.DB.Model(travel).Updates(updates)
+	}
+	switch data.Status {
+	case "failed":
+		duration := 0
+		if travel.Model != constant.HappyOysterAdventure15 && data.DurationSec != nil {
+			duration = *data.DurationSec
+		}
+		happyOysterSettleTravel(ctx, travel, duration, data.Status)
+	case "completed":
+		if constant.HappyOysterModel(travel.Model) != constant.HappyOysterAdventure || data.DurationSec == nil {
+			return true
+		}
+		happyOysterSettleTravel(ctx, travel, *data.DurationSec, data.Status)
+	}
+	return false
+}
+
+func settleHappyOysterArtifacts(ctx context.Context, travel *model.HappyOysterTravel, raw json.RawMessage) {
+	var data happyOysterArtifactsData
+	if common.Unmarshal(raw, &data) != nil || (data.EncryptedTravelId != "" && data.EncryptedTravelId != travel.EncryptedTravelId) {
+		return
+	}
+	original := data.Video.Original
+	seconds := original.DurationSec
+	if travel.Model == constant.HappyOysterAdventure15 {
+		if !data.matches(travel.Model, travel.Resolution) {
+			return
+		}
+		// Billing duration is shared by all renditions. Null means settlement
+		// is still pending, even when the playback duration is already known.
+		seconds = original.BillingDurationSec
+		if seconds == nil || *seconds < 0 || *seconds > travel.MaxExperienceSeconds {
+			return
+		}
+		if original.DurationSec != nil && *original.DurationSec >= 0 {
+			travel.DurationSeconds, travel.DurationKnown = *original.DurationSec, true
+		}
+	}
+	if seconds != nil {
+		happyOysterSettleTravel(ctx, travel, *seconds, "completed")
+	}
 }
 
 func happyOysterSettleTravel(ctx context.Context, travel *model.HappyOysterTravel, seconds int, status string) {
@@ -999,14 +1176,21 @@ func happyOysterSettleTravel(ctx context.Context, travel *model.HappyOysterTrave
 			}
 		}
 	}
-	if err := model.FinishHappyOysterSettlement(travel.Id, actual, seconds, status); err != nil {
+	if err := model.FinishHappyOysterSettlement(travel, actual, seconds, status); err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("HappyOyster settlement persistence failed: travel_id=%d: %v", travel.Id, err))
 		return
 	}
 	other := model.NewLogOther()
 	other.SetPublic("world_id", travel.EncryptedWorldId)
 	other.SetPublic("travel_id", travel.EncryptedTravelId)
-	other.SetPublic("duration_sec", seconds)
+	if travel.Model == constant.HappyOysterAdventure15 {
+		other.SetPublic("billing_duration_sec", seconds)
+		if travel.DurationKnown {
+			other.SetPublic("duration_sec", travel.DurationSeconds)
+		}
+	} else {
+		other.SetPublic("duration_sec", seconds)
+	}
 	other.SetPublic("pre_consumed_quota", travel.PreConsumedQuota)
 	other.SetPublic("actual_quota", actual)
 	logType, amount := model.LogTypeConsume, delta
@@ -1061,38 +1245,12 @@ func RunHappyOysterPollingOnce(ctx context.Context) int {
 		if common.Unmarshal(envelope.Data, &data) != nil {
 			continue
 		}
-		updates := map[string]any{}
-		if data.Status != "" {
-			updates["status"] = data.Status
-		}
-		if data.DurationSec != nil {
-			updates["duration_seconds"] = *data.DurationSec
-			updates["duration_known"] = true
-		}
-		if data.Status == "failed" {
-			updates["error_code"], updates["error_message"] = data.ErrorCode, data.ErrorMessage
-		}
-		if data.EndedAt != "" {
-			updates["ended_at"] = data.EndedAt
-		}
-		if len(updates) != 0 {
-			model.DB.Model(&travel).Updates(updates)
-		}
-		if data.Status == "failed" {
-			duration := 0
-			if data.DurationSec != nil {
-				duration = *data.DurationSec
-			}
-			happyOysterSettleTravel(ctx, &travel, duration, data.Status)
-		} else if data.Status == "completed" && data.DurationSec != nil && travel.Model != constant.HappyOysterDirecting {
-			happyOysterSettleTravel(ctx, &travel, *data.DurationSec, data.Status)
-		} else if data.Status == "completed" {
+		if applyHappyOysterTravelStatus(ctx, &travel, data) {
 			artifactStatus, artifactPayload, artifactErr := happyoyster.Do(req, travel.BaseURL, key, channel.GetSetting().Proxy, channel.GetSetting(), http.MethodGet, "/travels/artifacts", query, nil, travel.Model)
 			if artifactErr == nil && artifactStatus >= 200 && artifactStatus < 300 {
 				_, artifactEnvelope, _, decodeErr := decodeHappyOysterResponse(artifactPayload)
-				var artifacts happyOysterArtifactsData
-				if decodeErr == nil && artifactEnvelope.successful() && common.Unmarshal(artifactEnvelope.Data, &artifacts) == nil && artifacts.Video.Original.DurationSec != nil {
-					happyOysterSettleTravel(ctx, &travel, *artifacts.Video.Original.DurationSec, "completed")
+				if decodeErr == nil && artifactEnvelope.successful() {
+					settleHappyOysterArtifacts(ctx, &travel, artifactEnvelope.Data)
 				}
 			}
 		}
@@ -1106,6 +1264,10 @@ func HappyOysterListTravels(c *gin.Context) { happyOysterList(c, false) }
 func happyOysterList(c *gin.Context, worlds bool) {
 	if _, scoped := happyOysterClientToken(c); scoped {
 		happyOysterBusinessError(c, 403003, "temporary API keys cannot call this endpoint")
+		return
+	}
+	if requested, present := c.GetQuery("model"); present && happyOysterRequestModel(c) == constant.HappyOysterAdventure15 && requested != constant.HappyOysterAdventure15 {
+		happyOysterBusinessError(c, 400000, "model must match the Adventure endpoint")
 		return
 	}
 	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
@@ -1145,7 +1307,14 @@ func happyOysterList(c *gin.Context, worlds bool) {
 			if mode == 2 {
 				perspective, upload = nil, nil
 			}
-			items = append(items, gin.H{"encryptedWorldId": row.EncryptedWorldId, "name": row.Name, "status": row.Status, "mode": mode, "previewUrl": nil, "createdAt": time.Unix(row.CreatedAt, 0).UTC().Format(time.RFC3339), "perspective": perspective, "creationModel": row.CreationModel, "uploadMode": upload})
+			item := gin.H{"encryptedWorldId": row.EncryptedWorldId, "name": row.Name, "status": row.Status, "mode": mode, "previewUrl": nil, "createdAt": time.Unix(row.CreatedAt, 0).UTC().Format(time.RFC3339), "perspective": perspective, "creationModel": row.CreationModel, "uploadMode": upload}
+			if row.Model == constant.HappyOysterAdventure15 {
+				item["model"], item["resolution"] = row.Model, nil
+				if row.Resolution != "" {
+					item["resolution"] = row.Resolution
+				}
+			}
+			items = append(items, item)
 		}
 		c.JSON(200, gin.H{"code": 0, "message": nil, "data": gin.H{"items": items, "pagination": gin.H{"page": page, "pageSize": size, "total": total, "hasMore": int64(page*size) < total}}})
 		return
@@ -1160,6 +1329,10 @@ func happyOysterList(c *gin.Context, worlds bool) {
 			return
 		}
 		if _, err := model.GetHappyOysterWorld(userId, worldId, happyOysterRequestModel(c)); err != nil {
+			if happyOysterRequestModel(c) == constant.HappyOysterAdventure15 {
+				happyOysterBusinessError(c, 403001, "world is not available to this account or model")
+				return
+			}
 			happyOysterError(c, 403, "world is not available to this account")
 			return
 		}
@@ -1184,6 +1357,12 @@ func happyOysterList(c *gin.Context, worlds bool) {
 			mode = 2
 		}
 		item := gin.H{"encryptedTravelId": row.EncryptedTravelId, "status": row.Status, "mode": mode, "encryptedWorldId": row.EncryptedWorldId, "durationSec": duration, "createdAt": time.Unix(row.CreatedAt, 0).UTC().Format(time.RFC3339), "endedAt": endedAt}
+		if row.Model == constant.HappyOysterAdventure15 {
+			item["model"], item["billingDurationSec"] = row.Model, row.BillingDurationSeconds
+			if row.Status != "completed" {
+				item["durationSec"] = nil
+			}
+		}
 		if row.Status == "failed" {
 			item["errorCode"], item["errorMessage"] = row.ErrorCode, row.ErrorMessage
 		}
@@ -1246,6 +1425,9 @@ func HappyOysterIssueTemporaryAPIKey(c *gin.Context) {
 		ChannelId: channelId, ChannelMultiKeyIndex: common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex), ChannelAccountHash: happyOysterAccountHash(baseURL, key),
 		BaseURL: baseURL, Scopes: "world:build-status,travel:enter,travel:status,travel:end", ExpiresAt: response.ExpiresAt,
 	}
+	if record.Model == constant.HappyOysterAdventure15 {
+		record.Scopes += ",travel:instruct"
+	}
 	if record.Model == constant.HappyOysterDirecting {
 		record.Scopes += ",travel:rewind,travel:pause,travel:resume,travel:instruct,travel:update-script"
 	}
@@ -1261,7 +1443,11 @@ func HappyOysterIssueTemporaryAPIKey(c *gin.Context) {
 func happyOysterLog(c *gin.Context, info *relaycommon.RelayInfo, quota int, content, worldId, travelId string, payload happyOysterLogPayload) (string, int) {
 	happyOysterModel := happyOysterRequestModel(c)
 	other := model.NewLogOther()
-	other.SetPublic("protocol", strings.Replace(happyOysterModel, "-1.0", "", 1))
+	protocol := "happyoyster-adventure"
+	if happyOysterModel == constant.HappyOysterDirecting {
+		protocol = "happyoyster-directing"
+	}
+	other.SetPublic("protocol", protocol)
 	other.SetPublic("world_id", worldId)
 	if travelId != "" {
 		other.SetPublic("travel_id", travelId)

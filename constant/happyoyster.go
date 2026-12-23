@@ -1,9 +1,20 @@
 package constant
 
+import "slices"
+
 const (
-	HappyOysterAdventure = "happyoyster-1.0-adventure"
-	HappyOysterDirecting = "happyoyster-1.0-directing"
+	HappyOysterAdventure   = "happyoyster-1.0-adventure"
+	HappyOysterAdventure15 = "happyoyster-1.5-adventure"
+	HappyOysterDirecting   = "happyoyster-1.0-directing"
 )
+
+func HappyOysterModels() []string {
+	return []string{HappyOysterAdventure, HappyOysterAdventure15, HappyOysterDirecting}
+}
+
+func IsHappyOysterModel(name string) bool {
+	return slices.Contains(HappyOysterModels(), name)
+}
 
 func HappyOysterModel(name string) string {
 	if name == "" {
@@ -26,6 +37,9 @@ func HappyOysterClientScope(name, path string) string {
 		return "travel:status"
 	case "/travels/end":
 		return "travel:end"
+	}
+	if name == HappyOysterAdventure15 && path == "/travels/instruct" {
+		return "travel:instruct"
 	}
 	if name == HappyOysterDirecting {
 		switch path {

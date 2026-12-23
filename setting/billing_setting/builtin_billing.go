@@ -139,6 +139,13 @@ var builtinBillingExpr = map[string]string{
 	// USD per world and per 480p second (2026-12-20). Beijing and Virginia
 	// currently cost the same. Keep earlier snapshots without a region valid.
 	"happyoyster-1.0-adventure": `u("price_scope") == "international" ? tier("international", u("world_creations") * 0.0077 + u("experience_seconds") * 0.0308) : u("region") == "cn-beijing" ? tier("cn-beijing", u("world_creations") * 0.007067 + u("experience_seconds") * 0.028267) : tier("global", u("world_creations") * 0.007067 + u("experience_seconds") * 0.028267)`,
+	// https://www.alibabacloud.com/help/en/model-studio/model-pricing (2026-12-23)
+	// Adventure 1.5 charges once per world and per settled second at the World resolution.
+	"happyoyster-1.5-adventure": `u("price_scope") == "international" ?
+		(u("resolution") == "720p" ? tier("international-720p", u("world_creations") * 0.0077 + u("experience_seconds") * 0.0462) :
+			tier("international-480p", u("world_creations") * 0.0077 + u("experience_seconds") * 0.0308)) :
+		(u("resolution") == "720p" ? tier("global-720p", u("world_creations") * 0.007067 + u("experience_seconds") * 0.042400) :
+			tier("global-480p", u("world_creations") * 0.007067 + u("experience_seconds") * 0.028267))`,
 	// https://api-docs.deepseek.com/quick_start/pricing (2026-10-17). Off-peak
 	// is half the peak price. deepseek-v4-flash and deepseek-v4-flash-vision-exp
 	// run on V4.1 Flash and bill at the Flash price. Images bill as input

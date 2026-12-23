@@ -318,6 +318,93 @@ func hasHostDiagnosticCode(diagnostics []types.ConversionDiagnostic, code string
 	return false
 }
 
+func TestPreviewChatRequestPreservesClaudeCacheControl(t *testing.T) {
+	const ephemeral = `{"type":"ephemeral"}`
+	const oneHour = `{"type":"ephemeral","ttl":"1h"}`
+	for _, tc := range []struct {
+		name string
+		body string
+		want map[string]string
+	}{
+		{
+			name: "function and text blocks",
+			body: `{"model":"claude-opus-5-6","max_tokens":1024,
+				"tools":[
+					{"type":"function","function":{"name":"first"}},
+					{"type":"function","function":{"name":"lookup"},"cache_control":{"type":"ephemeral","ttl":"1h"}}
+				],
+				"messages":[
+					{"role":"system","content":[{"type":"text","text":"instructions","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+					{"role":"user","content":[{"type":"text","text":"intro"},{"type":"text","text":"context","cache_control":{"type":"ephemeral"}}]},
+					{"role":"assistant","content":[{"type":"text","text":"answer","cache_control":{"type":"ephemeral"}}]},
+					{"role":"user","content":"continue"}
+				]}`,
+			want: map[string]string{
+				"tools.1.cache_control":              oneHour,
+				"system.0.cache_control":             oneHour,
+				"messages.0.content.1.cache_control": ephemeral,
+				"messages.1.content.0.cache_control": ephemeral,
+			},
+		},
+		{
+			name: "streaming with automatic caching and explicit breakpoints",
+			body: `{"model":"claude-opus-5-6","max_tokens":1024,"stream":true,"cache_control":{"type":"ephemeral"},
+				"messages":[
+					{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="},"cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+					{"role":"assistant","tool_calls":[{"type":"function","id":"call_1","function":{"name":"lookup","arguments":"{}"},"cache_control":{"type":"ephemeral"}}]},
+					{"role":"tool","tool_call_id":"call_1","content":"done"}
+				]}`,
+			want: map[string]string{
+				"cache_control":                      ephemeral,
+				"messages.0.content.0.cache_control": oneHour,
+				"messages.1.content.0.cache_control": ephemeral,
+			},
+		},
+		{
+			name: "hosted search, developer instruction and document",
+			body: `{"model":"claude-opus-5-6","max_tokens":1024,
+				"tools":[{"type":"function","function":{"name":"googleSearch"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
+				"messages":[
+					{"role":"developer","content":[{"type":"text","text":"instructions","cache_control":{"type":"ephemeral"}}]},
+					{"role":"user","content":[{"type":"file","file":{"file_data":"data:text/plain;base64,YWJj"},"cache_control":{"type":"ephemeral","ttl":"5m"}}]}
+				]}`,
+			want: map[string]string{
+				"tools.0.cache_control":              oneHour,
+				"system.0.cache_control":             ephemeral,
+				"messages.0.content.0.cache_control": `{"type":"ephemeral","ttl":"5m"}`,
+			},
+		},
+		{
+			name: "OpenAI cache key alone does not enable Claude caching",
+			body: `{"model":"claude-opus-5-6","max_tokens":1024,"prompt_cache_key":"prefix","messages":[{"role":"user","content":"hello"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			t.Cleanup(func() {
+				service.CleanupFileSources(c)
+				common.CleanupBodyStorage(c)
+			})
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			req, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+			require.NoError(t, err)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://example.invalid")
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAI, req, nil)
+			require.NoError(t, err)
+			preview, apiErr := PreviewChatRequest(c, info)
+			require.Nil(t, apiErr)
+			assert.Equal(t, "/v1/messages", preview.Path)
+			require.Equal(t, len(tc.want), strings.Count(string(preview.Body), `"cache_control"`), string(preview.Body))
+			for path, want := range tc.want {
+				assert.JSONEq(t, want, ojson.GetBytes(preview.Body, path).Raw, path)
+			}
+		})
+	}
+}
+
 func TestGeminiThinkingControlsConvertBestEffort(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	settings := model_setting.GetGeminiSettings()

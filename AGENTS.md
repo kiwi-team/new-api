@@ -52,6 +52,11 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 - After an affected merge, run the relevant anchor tests listed in that record. Compilation alone is insufficient because the prior regressions compiled successfully while silently dropping UI controls, routing rules, or log payloads.
 - Record newly discovered post-merge regressions and their regression tests in `MERGE_CONFLICT_RESOLUTION.md` so the next merge treats them as protected behavior.
 
+**Claude prompt caching for Chat Completions (mandatory)**
+
+- Merges, refactors, and feature updates MUST preserve the gateway's `cache_control` extension when converting `/v1/chat/completions` to Claude Messages. Keep each explicit marker and its TTL at the request level or on the corresponding system/developer, user, assistant, image, document, tool definition, or tool-use block. Preserve unmarked content and never infer Claude caching from `prompt_cache_key` alone.
+- For affected changes, run `go test ./relay -run '^TestPreviewChatRequestPreservesClaudeCacheControl$' -count=1` from the repository root. Keep the test checking the final `/v1/messages` JSON for streaming and non-streaming requests, including tools after reassembly. See the 2026-12-23 regression in [MERGE_CONFLICT_RESOLUTION.md](MERGE_CONFLICT_RESOLUTION.md).
+
 **Claude usage returned by Chat Completions (mandatory):**
 
 - For Claude-native responses converted to `/v1/chat/completions`, client-facing `usage.prompt_tokens` MUST include ordinary input, cache reads, and cache writes: `input_tokens + cache_read_input_tokens + cache_creation_total`. `prompt_tokens_details.cached_tokens` remains the cache-read subset, not an additional count to add to `prompt_tokens`.

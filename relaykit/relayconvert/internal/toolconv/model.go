@@ -51,14 +51,15 @@ type (
 )
 
 type Definition struct {
-	Kind       Kind
-	Execution  Execution
-	NativeType string
-	Name       string
-	Function   *Function
-	WebSearch  *WebSearch
-	Raw        json.RawMessage
-	Group      int
+	Kind         Kind
+	Execution    Execution
+	NativeType   string
+	Name         string
+	Function     *Function
+	WebSearch    *WebSearch
+	Raw          json.RawMessage
+	Group        int
+	CacheControl json.RawMessage
 	// Namespace is the Responses tool namespace the definition was declared
 	// in. Name and Function.Name already hold the flattened upstream name.
 	Namespace string

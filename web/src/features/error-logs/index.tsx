@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { Download, Search } from 'lucide-react'
+import { ChevronDown, Download, Search, X } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -27,6 +27,11 @@ import { StaticDataTable } from '@/components/data-table'
 import { SectionPageLayout } from '@/components/layout'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -43,12 +48,17 @@ import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/com
 import { LogFilterCombobox } from '@/features/usage-logs/components/log-filter-combobox'
 import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatRequestBodySize, formatTimestampToDate } from '@/lib/format'
+import {
+  formatNumber,
+  formatRequestBodySize,
+  formatTimestampToDate,
+} from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { exportErrorLogsCsv, getErrorLogs } from './api'
 import { ErrorLogDetailSheet } from './components/error-log-detail-sheet'
+import { ErrorLogOverview } from './components/error-log-overview'
 import {
   EXPORT_MAX_RANGE_HOURS,
   errorLogRowKey,
@@ -56,7 +66,7 @@ import {
   isRangeExportable,
   statusTone,
 } from './lib'
-import type { ErrorLog, ErrorLogFilters } from './types'
+import type { ErrorLog, ErrorLogFilters, ErrorLogFocus } from './types'
 
 const route = getRouteApi('/_authenticated/error-logs/')
 const PAGE_SIZE = 20
@@ -86,6 +96,8 @@ export function ErrorLogsPage() {
   const [messageId, setMessageId] = useState('')
   const [upstreamRequestId, setUpstreamRequestId] = useState('')
   const [upstreamMessageId, setUpstreamMessageId] = useState('')
+  const [statusCode, setStatusCode] = useState('')
+  const [errorCode, setErrorCode] = useState('')
   const [logId, setLogId] = useState('')
   const [ip, setIp] = useState('')
   const [channelId, setChannelId] = useState('')
@@ -97,6 +109,19 @@ export function ErrorLogsPage() {
   const [sessionId, setSessionId] = useState('')
   const [selected, setSelected] = useState<ErrorLog | null>(null)
   const clientUidKeyword = useDebounce(clientUserId.trim(), 300)
+  const moreFilterCount = [
+    statusCode,
+    errorCode,
+    logId,
+    ip,
+    messageId,
+    upstreamRequestId,
+    upstreamMessageId,
+    mtSessionId,
+    traceId,
+    trajId,
+    sessionId,
+  ].filter((value) => value.trim()).length
 
   // Filters apply on submit so typing an id does not fire a query per key.
   const [filters, setFilters] = useState<ErrorLogFilters>(() => ({
@@ -108,11 +133,20 @@ export function ErrorLogsPage() {
       : undefined,
   }))
 
+  // A drill-down narrows the list only, leaving the overview available
+  // for comparison and one-click switching between groups.
+  const [focus, setFocus] = useState<ErrorLogFocus>()
+  const listFilters = focus ? { ...filters, ...focus.filters } : filters
+  const handleFocus = (next?: ErrorLogFocus) => {
+    setFocus(next)
+    void navigate({ search: { page: 1 } })
+  }
+
   const logsQuery = useQuery({
-    queryKey: ['error-logs', 'list', page, filters],
+    queryKey: ['error-logs', 'list', page, listFilters],
     queryFn: async () => {
       const result = await getErrorLogs({
-        ...filters,
+        ...listFilters,
         p: page,
         page_size: PAGE_SIZE,
       })
@@ -125,7 +159,6 @@ export function ErrorLogsPage() {
         total: result.data?.total ?? 0,
       }
     },
-    placeholderData: (previous) => previous,
   })
   const { data: channelOptions = [] } = useQuery({
     queryKey: ['error-logs', 'filter-options', 'channels'],
@@ -150,6 +183,8 @@ export function ErrorLogsPage() {
     end_timestamp: timeRange.end
       ? Math.floor(timeRange.end.getTime() / 1000)
       : undefined,
+    status_code: statusCode,
+    error_code: errorCode.trim(),
     model_name: modelName.trim(),
     request_id: requestId.trim(),
     message_id: messageId.trim(),
@@ -178,12 +213,17 @@ export function ErrorLogsPage() {
       exact: true,
       refetchType: 'all',
     })
+    void queryClient.invalidateQueries({
+      queryKey: ['error-logs', 'summary', nextFilters],
+      exact: true,
+    })
     setFilters(nextFilters)
-    void navigate({ search: { page: 1 } })
+    handleFocus()
   }
 
   const handleExport = async () => {
-    if (!isRangeExportable(timeRange.start, timeRange.end)) {
+    const target = focus ? listFilters : buildFilters()
+    if (!isRangeExportable(target.start_timestamp, target.end_timestamp)) {
       toast.warning(
         t('Export is limited to a {{hours}} hour range', {
           hours: EXPORT_MAX_RANGE_HOURS,
@@ -192,7 +232,7 @@ export function ErrorLogsPage() {
       return
     }
     try {
-      const blob = await exportErrorLogsCsv(buildFilters())
+      const blob = await exportErrorLogsCsv(target)
       const url = window.URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -224,212 +264,247 @@ export function ErrorLogsPage() {
           )}
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
-          <div className='flex h-full min-h-0 flex-col gap-4'>
-            <div className='flex flex-wrap items-end gap-3'>
-              <div className='w-full sm:w-auto sm:min-w-[24rem]'>
-                <CompactDateTimeRangePicker
-                  start={timeRange.start}
-                  end={timeRange.end}
-                  onChange={setTimeRange}
-                />
+          <div className='flex h-full min-h-0 flex-col gap-3 overflow-y-auto'>
+            <Collapsible className='shrink-0'>
+              <div className='grid grid-cols-2 items-end gap-2 sm:grid-cols-3 lg:flex lg:flex-wrap'>
+                <div className='col-span-2 min-w-0 lg:w-[20rem]'>
+                  <CompactDateTimeRangePicker
+                    className='sm:text-xs'
+                    start={timeRange.start}
+                    end={timeRange.end}
+                    onChange={setTimeRange}
+                  />
+                </div>
+                <div className='grid min-w-0 gap-1.5 lg:min-w-24 lg:flex-1'>
+                  <Label htmlFor='el-model'>{t('Model name')}</Label>
+                  <Input
+                    id='el-model'
+                    value={modelName}
+                    onChange={(event) => setModelName(event.target.value)}
+                  />
+                </div>
+                <div className='grid min-w-0 gap-1.5 lg:min-w-24 lg:flex-1'>
+                  <Label htmlFor='el-request'>{t('Request ID')}</Label>
+                  <Input
+                    id='el-request'
+                    value={requestId}
+                    onChange={(event) => setRequestId(event.target.value)}
+                  />
+                </div>
+                <div className='grid min-w-0 gap-1.5 lg:min-w-24 lg:flex-1'>
+                  <Label htmlFor='el-channel'>{t('Channel ID')}</Label>
+                  <LogFilterCombobox
+                    id='el-channel'
+                    placeholder={t('Channel ID')}
+                    options={channelOptions}
+                    value={channelId}
+                    onValueChange={setChannelId}
+                  />
+                </div>
+                <div className='grid min-w-0 gap-1.5 lg:min-w-24 lg:flex-1'>
+                  <Label htmlFor='el-token'>{t('Key ID')}</Label>
+                  <LogFilterCombobox
+                    id='el-token'
+                    placeholder={t('Key ID')}
+                    options={tokenOptions}
+                    value={tokenId}
+                    onValueChange={setTokenId}
+                  />
+                </div>
+                <div className='grid min-w-0 gap-1.5 lg:min-w-24 lg:flex-1'>
+                  <Label htmlFor='el-uid'>{t('Client UID')}</Label>
+                  <LogFilterCombobox
+                    id='el-uid'
+                    placeholder={t('Client UID')}
+                    options={clientUidOptions}
+                    value={clientUserId}
+                    onValueChange={setClientUserId}
+                  />
+                </div>
+                <div className='flex flex-wrap items-center gap-1'>
+                  <CollapsibleTrigger
+                    render={
+                      <Button
+                        variant='outline'
+                        size='sm'
+                        className='group mb-0.5'
+                      />
+                    }
+                  >
+                    {t('More filters')}
+                    {moreFilterCount > 0 && (
+                      <span>({formatNumber(moreFilterCount, locale)})</span>
+                    )}
+                    <ChevronDown
+                      aria-hidden
+                      className='transition-transform group-aria-expanded:rotate-180'
+                    />
+                  </CollapsibleTrigger>
+                  <Button
+                    className='mb-0.5'
+                    size='sm'
+                    onClick={handleSearch}
+                    disabled={logsQuery.isFetching}
+                  >
+                    <Search className='h-4 w-4' />
+                    {t('Query')}
+                  </Button>
+                </div>
               </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-model'>{t('Model name')}</Label>
-                <Input
-                  id='el-model'
-                  className='w-40'
-                  value={modelName}
-                  onChange={(event) => setModelName(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-id'>{t('ID')}</Label>
-                <Input
-                  id='el-id'
-                  className='w-36'
-                  inputMode='numeric'
-                  value={logId}
-                  onChange={(event) => setLogId(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-ip'>{t('IP Address')}</Label>
-                <Input
-                  id='el-ip'
-                  className='w-48'
-                  value={ip}
-                  onChange={(event) => setIp(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-request'>{t('Request ID')}</Label>
-                <Input
-                  id='el-request'
-                  className='w-48'
-                  value={requestId}
-                  onChange={(event) => setRequestId(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-message'>{t('Message ID')}</Label>
-                <Input
-                  id='el-message'
-                  className='w-48'
-                  value={messageId}
-                  onChange={(event) => setMessageId(event.target.value)}
-                />
-              </div>
-              {isRoot && (
-                <>
+              <CollapsibleContent>
+                <div className='grid grid-cols-2 items-end gap-3 pt-3 sm:grid-cols-3 xl:grid-cols-5'>
                   <div className='grid gap-1.5'>
-                    <Label htmlFor='el-upstream-request'>
-                      {t('Upstream Request ID')}
-                    </Label>
+                    <Label htmlFor='el-status'>{t('Status code')}</Label>
                     <Input
-                      id='el-upstream-request'
-                      className='w-48'
-                      value={upstreamRequestId}
-                      onChange={(event) =>
-                        setUpstreamRequestId(event.target.value)
-                      }
+                      id='el-status'
+                      inputMode='numeric'
+                      value={statusCode}
+                      onChange={(event) => {
+                        const value = event.target.value.trim()
+                        if (/^\d{0,3}$/.test(value)) setStatusCode(value)
+                      }}
                     />
                   </div>
                   <div className='grid gap-1.5'>
-                    <Label htmlFor='el-upstream-message'>
-                      {t('Upstream Message ID')}
-                    </Label>
+                    <Label htmlFor='el-code'>{t('Error code')}</Label>
                     <Input
-                      id='el-upstream-message'
-                      className='w-48'
-                      value={upstreamMessageId}
-                      onChange={(event) =>
-                        setUpstreamMessageId(event.target.value)
-                      }
+                      id='el-code'
+                      value={errorCode}
+                      onChange={(event) => setErrorCode(event.target.value)}
                     />
                   </div>
-                </>
-              )}
-              <div className='grid w-48 gap-1.5'>
-                <Label htmlFor='el-channel'>{t('Channel ID')}</Label>
-                <LogFilterCombobox
-                  id='el-channel'
-                  placeholder={t('Channel ID')}
-                  options={channelOptions}
-                  value={channelId}
-                  onValueChange={setChannelId}
-                />
-              </div>
-              <div className='grid w-48 gap-1.5'>
-                <Label htmlFor='el-token'>{t('Key ID')}</Label>
-                <LogFilterCombobox
-                  id='el-token'
-                  placeholder={t('Key ID')}
-                  options={tokenOptions}
-                  value={tokenId}
-                  onValueChange={setTokenId}
-                />
-              </div>
-              <div className='grid w-48 gap-1.5'>
-                <Label htmlFor='el-uid'>{t('Client UID')}</Label>
-                <LogFilterCombobox
-                  id='el-uid'
-                  placeholder={t('Client UID')}
-                  options={clientUidOptions}
-                  value={clientUserId}
-                  onValueChange={setClientUserId}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-mt-session'>{t('MT Session ID')}</Label>
-                <Input
-                  id='el-mt-session'
-                  className='w-48'
-                  value={mtSessionId}
-                  onChange={(event) => setMtSessionId(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-trace'>{t('Trace ID')}</Label>
-                <Input
-                  id='el-trace'
-                  className='w-48'
-                  value={traceId}
-                  onChange={(event) => setTraceId(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-traj'>{t('Traj ID')}</Label>
-                <Input
-                  id='el-traj'
-                  className='w-48'
-                  value={trajId}
-                  onChange={(event) => setTrajId(event.target.value)}
-                />
-              </div>
-              <div className='grid gap-1.5'>
-                <Label htmlFor='el-session'>{t('Session ID')}</Label>
-                <Input
-                  id='el-session'
-                  className='w-48'
-                  value={sessionId}
-                  onChange={(event) => setSessionId(event.target.value)}
-                />
-              </div>
-              <Button
-                className='mb-0.5'
-                size='sm'
-                onClick={handleSearch}
-                disabled={logsQuery.isFetching}
-              >
-                <Search className='h-4 w-4' />
-                {t('Query')}
-              </Button>
-            </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-id'>{t('ID')}</Label>
+                    <Input
+                      id='el-id'
+                      inputMode='numeric'
+                      value={logId}
+                      onChange={(event) => setLogId(event.target.value)}
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-ip'>{t('IP Address')}</Label>
+                    <Input
+                      id='el-ip'
+                      value={ip}
+                      onChange={(event) => setIp(event.target.value)}
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-message'>{t('Message ID')}</Label>
+                    <Input
+                      id='el-message'
+                      value={messageId}
+                      onChange={(event) => setMessageId(event.target.value)}
+                    />
+                  </div>
+                  {isRoot && (
+                    <>
+                      <div className='grid gap-1.5'>
+                        <Label htmlFor='el-upstream-request'>
+                          {t('Upstream Request ID')}
+                        </Label>
+                        <Input
+                          id='el-upstream-request'
+                          value={upstreamRequestId}
+                          onChange={(event) =>
+                            setUpstreamRequestId(event.target.value)
+                          }
+                        />
+                      </div>
+                      <div className='grid gap-1.5'>
+                        <Label htmlFor='el-upstream-message'>
+                          {t('Upstream Message ID')}
+                        </Label>
+                        <Input
+                          id='el-upstream-message'
+                          value={upstreamMessageId}
+                          onChange={(event) =>
+                            setUpstreamMessageId(event.target.value)
+                          }
+                        />
+                      </div>
+                    </>
+                  )}
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-mt-session'>{t('MT Session ID')}</Label>
+                    <Input
+                      id='el-mt-session'
+                      value={mtSessionId}
+                      onChange={(event) => setMtSessionId(event.target.value)}
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-trace'>{t('Trace ID')}</Label>
+                    <Input
+                      id='el-trace'
+                      value={traceId}
+                      onChange={(event) => setTraceId(event.target.value)}
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-traj'>{t('Traj ID')}</Label>
+                    <Input
+                      id='el-traj'
+                      value={trajId}
+                      onChange={(event) => setTrajId(event.target.value)}
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <Label htmlFor='el-session'>{t('Session ID')}</Label>
+                    <Input
+                      id='el-session'
+                      value={sessionId}
+                      onChange={(event) => setSessionId(event.target.value)}
+                    />
+                  </div>
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
 
-            <div className='min-h-0 flex-1 overflow-auto'>
+            {isRoot && (
+              <div className='min-w-0 shrink-0'>
+                <ErrorLogOverview
+                  filters={filters}
+                  focus={focus}
+                  onFocus={handleFocus}
+                />
+              </div>
+            )}
+            {focus && (
+              <div className='flex shrink-0 items-center gap-2 text-xs'>
+                <span className='text-muted-foreground'>
+                  {t('List filter')}
+                </span>
+                <Button
+                  variant='secondary'
+                  size='xs'
+                  className='min-w-0'
+                  aria-label={t('Clear filters')}
+                  onClick={() => handleFocus()}
+                >
+                  <span className='truncate'>{focus.label}</span>
+                  <X aria-hidden />
+                </Button>
+              </div>
+            )}
+            <div className='min-h-72 min-w-0 flex-1 overflow-auto'>
               <StaticDataTable
                 tableClassName='min-w-max'
                 data={logsQuery.data?.items ?? []}
                 getRowKey={errorLogRowKey}
-                emptyContent={t('No error logs for this range')}
+                emptyContent={
+                  logsQuery.isPending
+                    ? t('Loading...')
+                    : t('No error logs for this range')
+                }
                 emptyClassName='text-muted-foreground py-8'
                 columns={[
                   { id: 'id', header: t('ID'), cell: (log) => log.id },
                   {
-                    id: 'request-path',
-                    header: t('Request Path'),
-                    cellClassName: 'font-mono text-xs',
-                    cell: (log) => log.request_path || '-',
-                  },
-                  {
-                    id: 'ip',
-                    header: t('IP Address'),
-                    cellClassName: 'font-mono text-xs',
-                    cell: (log) => log.ip || '-',
-                  },
-                  {
                     id: 'time',
                     header: t('Time'),
                     cell: (log) => formatTimestampToDate(log.created_at),
-                  },
-                  {
-                    id: 'model',
-                    header: t('Model name'),
-                    cellClassName: 'font-medium',
-                    cell: (log) => log.model_name || '-',
-                  },
-                  {
-                    id: 'channel',
-                    header: t('Channel'),
-                    cell: (log) =>
-                      log.channel_name
-                        ? `${log.channel_name} (#${log.channel_id})`
-                        : '-',
-                  },
-                  {
-                    id: 'token',
-                    header: t('Key'),
-                    cell: (log) => log.token_name || '-',
                   },
                   {
                     id: 'status',
@@ -447,18 +522,77 @@ export function ErrorLogsPage() {
                       ),
                   },
                   {
+                    id: 'code',
+                    header: t('Error code'),
+                    cell: (log) => (
+                      <span
+                        className='block max-w-52 truncate font-mono text-xs'
+                        title={log.code}
+                      >
+                        {log.code && log.code !== '<nil>' ? log.code : '-'}
+                      </span>
+                    ),
+                  },
+                  {
                     id: 'message',
                     header: t('Message'),
                     cell: (log) => (
-                      <span className='block max-w-md truncate'>
+                      <span
+                        className='block max-w-xs truncate'
+                        title={log.message}
+                      >
                         {log.message || '-'}
                       </span>
                     ),
                   },
                   {
+                    id: 'model',
+                    header: t('Model name'),
+                    cellClassName: 'font-medium',
+                    cell: (log) => log.model_name || '-',
+                  },
+                  {
+                    id: 'channel',
+                    header: t('Channel'),
+                    cell: (log) =>
+                      log.channel_name
+                        ? `${log.channel_name} (#${log.channel_id})`
+                        : '-',
+                  },
+                  {
                     id: 'latency',
                     header: t('Latency'),
                     cell: (log) => formatUseTime(log.use_time_ms),
+                  },
+                  {
+                    id: 'actions',
+                    header: t('Actions'),
+                    cell: (log) => (
+                      <Button
+                        variant='outline'
+                        size='sm'
+                        onClick={() => setSelected(log)}
+                      >
+                        {t('Details')}
+                      </Button>
+                    ),
+                  },
+                  {
+                    id: 'request-path',
+                    header: t('Request Path'),
+                    cellClassName: 'font-mono text-xs',
+                    cell: (log) => log.request_path || '-',
+                  },
+                  {
+                    id: 'ip',
+                    header: t('IP Address'),
+                    cellClassName: 'font-mono text-xs',
+                    cell: (log) => log.ip || '-',
+                  },
+                  {
+                    id: 'token',
+                    header: t('Key'),
+                    cell: (log) => log.token_name || '-',
                   },
                   {
                     id: 'request-body-size',
@@ -483,26 +617,13 @@ export function ErrorLogsPage() {
                         '-'
                       ),
                   },
-                  {
-                    id: 'actions',
-                    header: t('Actions'),
-                    cell: (log) => (
-                      <Button
-                        variant='outline'
-                        size='sm'
-                        onClick={() => setSelected(log)}
-                      >
-                        {t('Details')}
-                      </Button>
-                    ),
-                  },
                 ]}
               />
             </div>
 
-            <div className='flex items-center justify-between'>
+            <div className='flex shrink-0 flex-wrap items-center justify-between gap-y-2'>
               <span className='text-muted-foreground text-sm'>
-                {t('Total')}: {total}
+                {t('Total')}: {formatNumber(total, locale)}
               </span>
               <Pagination>
                 <PaginationContent>
@@ -520,7 +641,8 @@ export function ErrorLogsPage() {
                   </PaginationItem>
                   <PaginationItem>
                     <span className='px-3 text-sm'>
-                      {page} / {pageCount}
+                      {formatNumber(page, locale)} /{' '}
+                      {formatNumber(pageCount, locale)}
                     </span>
                   </PaginationItem>
                   <PaginationItem>

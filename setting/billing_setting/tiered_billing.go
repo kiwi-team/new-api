@@ -235,15 +235,19 @@ func SmokeTestModelExpr(modelName, exprStr string) error {
 			"experience_720p_seconds":           {Type: "number", Unit: "second"},
 		})
 	}
-	if modelName != "happyoyster-1.0-adventure" {
+	if modelName != "happyoyster-1.0-adventure" && modelName != "happyoyster-1.5-adventure" {
 		return smokeTestExpr(exprStr)
 	}
-	return SmokeTestTaskExpr(exprStr, map[string]jsplugin.UsageFieldSchema{
+	schema := map[string]jsplugin.UsageFieldSchema{
 		"price_scope":        {Type: "string", Enum: []string{"international", "global"}},
 		"region":             {Type: "string", Enum: []string{"cn-beijing", "ap-southeast-1", "us-east-1", "custom"}},
 		"world_creations":    {Type: "number", Unit: "count"},
 		"experience_seconds": {Type: "number", Unit: "second"},
-	})
+	}
+	if modelName == "happyoyster-1.5-adventure" {
+		schema["resolution"] = jsplugin.UsageFieldSchema{Type: "string", Enum: []string{"480p", "720p"}}
+	}
+	return SmokeTestTaskExpr(exprStr, schema)
 }
 
 func smokeTestExpr(exprStr string) error {

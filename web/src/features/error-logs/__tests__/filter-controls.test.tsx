@@ -25,6 +25,7 @@ import {
   RouterProvider,
 } from '@tanstack/react-router'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -33,14 +34,53 @@ import {
   within,
 } from '@testing-library/react'
 import type { AxiosResponse } from 'axios'
+import i18next from 'i18next'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
+import { formatNumber } from '@/lib/format'
 import { Route as errorLogsRoute } from '@/routes/_authenticated/error-logs/index'
 import { useAuthStore } from '@/stores/auth-store'
 
 const originalAdapter = api.defaults.adapter
 const listRequests = vi.fn()
+const summaryRequests = vi.fn()
+const exportRequests = vi.fn()
+const overview = {
+  total: 1200,
+  requests: 1101,
+  client_uids: 16,
+  channels: 3,
+  server_errors: 900,
+  rate_limited: 300,
+  start: 100,
+  end: 129,
+  bucket_seconds: 10,
+  trend: [250, 700, 250],
+  top_errors: [
+    {
+      status_code: 502,
+      error_code: 'network',
+      sample: 'Connection closed',
+      total: 900,
+      requests: 801,
+    },
+    {
+      status_code: 429,
+      error_code: '',
+      sample: 'Please retry',
+      total: 300,
+      requests: 300,
+    },
+  ],
+  top_channels: [
+    { channel_id: 9, channel_name: 'Main upstream', total: 900 },
+    { channel_id: 0, channel_name: '', total: 300 },
+  ],
+  top_models: [{ model_name: 'test-model', total: 890 }],
+}
+let summaryResponse: unknown
 const queryClients: QueryClient[] = []
 let logMessage: string
 
@@ -92,6 +132,7 @@ async function renderPage() {
 describe('error log filter controls', () => {
   beforeEach(() => {
     logMessage = 'Initial upstream failure'
+    summaryResponse = { success: true, data: overview }
     vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
     useAuthStore.getState().auth.setUser({
       id: 1,
@@ -119,6 +160,14 @@ describe('error log filter controls', () => {
           },
         })
       }
+      if (config.url === '/api/log/error-logs/export') {
+        exportRequests(config.params)
+        return apiResponse(config, new Blob(['sample']))
+      }
+      if (config.url === '/api/log/error-logs/summary') {
+        summaryRequests(config.params)
+        return apiResponse(config, summaryResponse)
+      }
       if (config.url === '/api/log/error-logs') {
         listRequests(config.params)
         return apiResponse(config, {
@@ -129,7 +178,9 @@ describe('error log filter controls', () => {
                   {
                     id: 401,
                     created_at: 1_793_750_400,
-                    message: logMessage,
+                    message: config.params.error_code
+                      ? 'Focused failure'
+                      : logMessage,
                     request_path: '/v1/messages',
                     ip: '2001:db8::42',
                   },
@@ -160,6 +211,7 @@ describe('error log filter controls', () => {
     useAuthStore.getState().auth.setUser({ id: 2, username: 'admin', role: 10 })
     await renderPage()
     expect(await screen.findByText('Forbidden')).toBeVisible()
+    expect(summaryRequests).not.toHaveBeenCalled()
     expect(screen.queryByLabelText('Upstream Message ID')).toBeNull()
     expect(screen.queryByLabelText('Upstream Request ID')).toBeNull()
   })
@@ -168,6 +220,10 @@ describe('error log filter controls', () => {
     await renderPage()
     const query = screen.getByRole('button', { name: 'Query' })
     await waitFor(() => expect(query).toBeEnabled())
+    const more = screen.getByRole('button', { name: 'More filters' })
+    expect(more).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(more)
+    expect(more).toHaveAttribute('aria-expanded', 'true')
     fireEvent.change(screen.getByLabelText('Upstream Request ID'), {
       target: { value: ' req-provider ' },
     })
@@ -219,6 +275,7 @@ describe('error log filter controls', () => {
     expect(await screen.findByRole('cell', { name: '401' })).toBeVisible()
     expect(screen.getByRole('cell', { name: '/v1/messages' })).toBeVisible()
     expect(screen.getByRole('cell', { name: '2001:db8::42' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'More filters' }))
     fireEvent.change(screen.getByLabelText('ID'), {
       target: { value: ' 401 ' },
     })
@@ -378,6 +435,9 @@ describe('error log filter controls', () => {
     logMessage = 'Filtered upstream failure'
     fireEvent.click(queryButton)
     expect(await screen.findByText('Filtered upstream failure')).toBeVisible()
+    expect(summaryRequests).toHaveBeenLastCalledWith(
+      expect.objectContaining({ request_id: 'req-latest' })
+    )
     expect(listRequests).toHaveBeenLastCalledWith(
       expect.objectContaining({ p: 1, request_id: 'req-latest' })
     )
@@ -427,5 +487,202 @@ describe('error log filter controls', () => {
     expect(listRequests).toHaveBeenLastCalledWith(
       expect.objectContaining({ p: 1 })
     )
+  })
+
+  test('status and error code inputs apply to both the overview and list only after Query', async () => {
+    await renderPage()
+    await screen.findByText('Initial upstream failure')
+    fireEvent.click(screen.getByRole('button', { name: 'More filters' }))
+    const status = screen.getByLabelText('Status code')
+    fireEvent.change(status, { target: { value: '5xx' } })
+    expect(status).toHaveValue('')
+    fireEvent.change(status, { target: { value: ' 502 ' } })
+    fireEvent.change(screen.getByLabelText('Error code'), {
+      target: { value: ' network ' },
+    })
+    expect(summaryRequests).toHaveBeenCalledTimes(1)
+    expect(listRequests).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Query' }))
+    await screen.findByText('Focused failure')
+    for (const requests of [listRequests, summaryRequests]) {
+      expect(requests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status_code: '502', error_code: 'network' })
+      )
+    }
+  })
+
+  test('changing the interface language updates counts without repeating the query', async () => {
+    await renderPage()
+    await screen.findByText('Distinct request IDs')
+    try {
+      for (const language of [
+        'zhCN',
+        'zhTW',
+        'fr',
+        'ja',
+        'ru',
+        'vi',
+        'en',
+        'invalid_locale!',
+      ]) {
+        await act(async () => {
+          await i18next.changeLanguage(language)
+        })
+        const expected = formatNumber(1101, toIntlLocale(language))
+        expect(
+          screen.getByText(expected, { normalizer: (value) => value })
+        ).toBeVisible()
+      }
+      expect(summaryRequests).toHaveBeenCalledTimes(1)
+    } finally {
+      await act(async () => {
+        await i18next.changeLanguage('en')
+      })
+    }
+  })
+
+  test('exporting a peak uses the displayed list range and submitted filters', async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+      () => undefined
+    )
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL = () => 'blob:export'
+        static revokeObjectURL = vi.fn()
+      }
+    )
+    try {
+      await renderPage()
+      fireEvent.click(await screen.findByRole('button', { name: /Peak/ }))
+      await screen.findByText('List filter')
+      fireEvent.change(screen.getByLabelText('Request ID'), {
+        target: { value: 'unsent' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Export CSV' }))
+      await waitFor(() =>
+        expect(exportRequests).toHaveBeenCalledWith({
+          start_timestamp: 110,
+          end_timestamp: 119,
+        })
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  test('the overview counts the entire range and selecting an error resets only list pagination', async () => {
+    await renderPage()
+    expect(await screen.findByText('1,200')).toBeVisible()
+    expect(screen.getByText('1,101')).toBeVisible()
+    expect(screen.getByText('Distinct client UIDs')).toBeVisible()
+    expect(summaryRequests).toHaveBeenCalledWith({
+      start_timestamp: expect.any(Number),
+      end_timestamp: expect.any(Number),
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ p: 2 })
+      )
+    )
+    const error = screen.getByRole('button', { name: /network/ })
+    fireEvent.click(error)
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          p: 1,
+          status_code: '502',
+          error_code: 'network',
+        })
+      )
+    )
+    expect(error).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('1,200')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /No error code/ }))
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status_code: '429', error_code: '<nil>' })
+      )
+    )
+    expect(await screen.findByText('Focused failure')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+    expect(await screen.findByText('Initial upstream failure')).toBeVisible()
+    expect(screen.queryByText('List filter')).toBeNull()
+    expect(summaryRequests).toHaveBeenCalledTimes(1)
+  })
+
+  test('selecting a peak, a channel or a model shows the matching logs and Query restores the full scope', async () => {
+    await renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /Peak/ }))
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ start_timestamp: 110, end_timestamp: 119 })
+      )
+    )
+    fireEvent.click(screen.getByRole('button', { name: /No channel assigned/ }))
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ no_channel: 'true' })
+      )
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Main upstream/ }))
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ channel: 9 })
+      )
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'Models' }))
+    fireEvent.click(await screen.findByRole('button', { name: /test-model/ }))
+    await waitFor(() =>
+      expect(listRequests).toHaveBeenLastCalledWith(
+        expect.objectContaining({ model_name: 'test-model' })
+      )
+    )
+    const query = screen.getByRole('button', { name: 'Query' })
+    await waitFor(() => expect(query).toBeEnabled())
+    fireEvent.click(query)
+    await waitFor(() => expect(summaryRequests).toHaveBeenCalledTimes(2))
+    expect(screen.queryByText('List filter')).toBeNull()
+    expect(listRequests).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ model_name: expect.anything() })
+    )
+  })
+
+  test('overview failures keep the list usable and a retry can display an empty result', async () => {
+    summaryResponse = { success: false, message: 'Unavailable' }
+    await renderPage()
+    expect(
+      await screen.findByText('Could not load error overview')
+    ).toBeVisible()
+    expect(await screen.findByText('Initial upstream failure')).toBeVisible()
+    summaryResponse = {
+      success: true,
+      data: {
+        ...overview,
+        total: 0,
+        requests: 0,
+        trend: [0],
+        top_errors: [],
+        top_channels: [],
+        top_models: [],
+      },
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Distinct request IDs')).toBeVisible()
+    expect(screen.queryByText('Error trend')).toBeNull()
+  })
+
+  test('the overview can collapse while totals and the error list remain visible', async () => {
+    await renderPage()
+    const toggle = await screen.findByRole('button', { name: 'Error overview' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /network/ })).toBeNull()
+    )
+    expect(screen.getByText('1,200')).toBeVisible()
+    expect(screen.getByText('Initial upstream failure')).toBeVisible()
   })
 })

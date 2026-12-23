@@ -21,7 +21,7 @@ func Do(ctx *http.Request, baseURL, key, proxy string, settings dto.ChannelSetti
 	if len(models) > 0 {
 		name = constant.HappyOysterModel(models[0])
 	}
-	if name != constant.HappyOysterAdventure && name != constant.HappyOysterDirecting {
+	if !constant.IsHappyOysterModel(name) {
 		return 0, nil, fmt.Errorf("unsupported HappyOyster model")
 	}
 	return do(ctx, baseURL, key, proxy, settings, method, constant.HappyOysterAPIPath(name)+path, query, body)

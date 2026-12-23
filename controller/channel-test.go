@@ -151,7 +151,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	if channel.Type == constant.ChannelTypeHappyOyster {
 		// World creation is billable. Probe the native list endpoint and never
 		// return the workspace's private world metadata to the console.
-		if (testModel != constant.HappyOysterAdventure && testModel != constant.HappyOysterDirecting) || !channel.SupportsModel(testModel) {
+		if !constant.IsHappyOysterModel(testModel) || !channel.SupportsModel(testModel) {
 			err := common.NewMessage("Invalid parameters")
 			return testResult{context: c, localErr: err, newAPIError: types.NewError(err, types.ErrorCodeInvalidRequest)}
 		}

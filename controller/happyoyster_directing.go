@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -58,6 +59,7 @@ type happyOysterScript struct {
 }
 
 type happyOysterCreateRequest struct {
+	Model           string             `json:"model,omitempty"`
 	Async           *bool              `json:"async,omitempty"`
 	Mode            *int               `json:"mode,omitempty"`
 	Perspective     string             `json:"perspective,omitempty"`
@@ -145,7 +147,7 @@ func (img happyOysterImage) validate(landscape bool) error {
 	if (img.URL == "") == (img.Base64 == "") {
 		return fmt.Errorf("image must contain exactly one of url or base64")
 	}
-	return validateHappyOysterImage(img.URL, img.Base64, landscape)
+	return validateHappyOysterImage(img.URL, img.Base64, landscape, constant.HappyOysterDirecting)
 }
 
 var happyOysterSubjectLabel = regexp.MustCompile(`^\[character_[A-Za-z0-9_]+\]$`)

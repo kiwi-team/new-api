@@ -245,6 +245,32 @@ func TestHappyOysterBuiltinBillingUsesProtocolUsage(t *testing.T) {
 	}
 }
 
+func TestHappyOysterAdventure15BuiltinBilling(t *testing.T) {
+	const name = "happyoyster-1.5-adventure"
+	expression, ok := billing_setting.GetBuiltinBillingExpr(name)
+	require.True(t, ok)
+	require.NoError(t, billing_setting.SmokeTestModelExpr(name, expression))
+	for _, tc := range []struct {
+		scope, region, resolution string
+		worlds, seconds           int
+		usd                       float64
+	}{
+		{"global", "cn-beijing", "720p", 1, 0, 0.007067},
+		{"global", "cn-beijing", "480p", 0, 60, 1.69602},
+		{"global", "cn-beijing", "720p", 0, 125, 5.3},
+		{"global", "us-east-1", "720p", 0, 600, 25.44},
+		{"international", "ap-southeast-1", "480p", 1, 0, 0.0077},
+		{"international", "ap-southeast-1", "480p", 0, 60, 1.848},
+		{"international", "ap-southeast-1", "720p", 0, 600, 27.72},
+	} {
+		cost, _, err := billingexpr.RunExprWithRequest(expression, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: map[string]any{
+			"price_scope": tc.scope, "region": tc.region, "resolution": tc.resolution, "world_creations": tc.worlds, "experience_seconds": tc.seconds,
+		}})
+		require.NoError(t, err)
+		assert.InDelta(t, tc.usd, cost, 1e-10, "%+v", tc)
+	}
+}
+
 func TestHappyOysterDirectingBuiltinBilling(t *testing.T) {
 	expression, ok := billing_setting.GetBuiltinBillingExpr("happyoyster-1.0-directing")
 	require.True(t, ok)

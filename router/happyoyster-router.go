@@ -10,7 +10,7 @@ import (
 const happyOysterAPIPath = "/api/v2/apps/happyoyster-1.0-adventure/openapi/v1"
 
 func SetHappyOysterRouter(router *gin.Engine) {
-	for _, modelName := range []string{constant.HappyOysterAdventure, constant.HappyOysterDirecting} {
+	for _, modelName := range constant.HappyOysterModels() {
 		group := router.Group(constant.HappyOysterAPIPath(modelName))
 		group.Use(
 			middleware.RouteTag("relay"),
@@ -33,6 +33,9 @@ func SetHappyOysterRouter(router *gin.Engine) {
 			group.POST("/travels/end", controller.HappyOysterTravelOperation)
 			group.GET("/travels", controller.HappyOysterListTravels)
 			group.GET("/travels/artifacts", controller.HappyOysterTravelOperation)
+			if modelName == constant.HappyOysterAdventure15 {
+				group.POST("/travels/instruct", controller.HappyOysterTravelOperation)
+			}
 			if modelName == constant.HappyOysterDirecting {
 				for _, operation := range []string{"rewind", "pause", "resume", "instruct", "update-script"} {
 					group.POST("/travels/"+operation, controller.HappyOysterTravelOperation)
@@ -48,7 +51,7 @@ func SetHappyOysterRouter(router *gin.Engine) {
 		middleware.TokenAuth(),
 		func(c *gin.Context) {
 			name := c.DefaultQuery("model", constant.HappyOysterAdventure)
-			if name != constant.HappyOysterAdventure && name != constant.HappyOysterDirecting {
+			if !constant.IsHappyOysterModel(name) {
 				c.AbortWithStatusJSON(400, gin.H{"code": 400000, "message": "unsupported HappyOyster model", "data": nil})
 				return
 			}

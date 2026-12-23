@@ -109,7 +109,7 @@ func init() {
 			})
 		}
 	}
-	for _, name := range []string{constant.HappyOysterAdventure, constant.HappyOysterDirecting} {
+	for _, name := range constant.HappyOysterModels() {
 		openAIModels = append(openAIModels, dto.OpenAIModels{Id: name, Object: "model", Created: 1626777600, OwnedBy: "HappyOyster"})
 	}
 	openAIModels = append(openAIModels, dto.OpenAIModels{Id: constant.ABotWorldHaloModel, Object: "model", Created: 1626777600, OwnedBy: "Reactor"})
@@ -124,7 +124,7 @@ func init() {
 			continue
 		}
 		if i == constant.ChannelTypeHappyOyster {
-			channelId2Models[i] = []string{constant.HappyOysterAdventure, constant.HappyOysterDirecting}
+			channelId2Models[i] = constant.HappyOysterModels()
 			continue
 		}
 		apiType, success := common.ChannelType2APIType(i)

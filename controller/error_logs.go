@@ -94,6 +94,52 @@ func GetErrorLogBody(c *gin.Context) {
 	})
 }
 
+func errorLogFilters(c *gin.Context) *hostdto.ErrorLogsRequest {
+	start, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	end, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	channel, _ := strconv.Atoi(c.Query("channel"))
+	token, _ := strconv.Atoi(c.Query("token_id"))
+	req := &hostdto.ErrorLogsRequest{
+		Id:                logIDFilter(c),
+		Ip:                strings.TrimSpace(c.Query("ip")),
+		MessageId:         c.Query("message_id"),
+		UpstreamMessageId: c.Query("upstream_message_id"),
+		UpstreamRequestId: c.Query("upstream_request_id"),
+		RequestId:         c.Query("request_id"),
+		ChannelId:         channel,
+		NoChannel:         c.Query("no_channel") == "true",
+		ErrorCode:         c.Query("error_code"),
+		ModelName:         c.Query("model_name"),
+		StartTime:         start,
+		EndTime:           end,
+		TokenId:           token,
+		ClientUserId:      strings.ReplaceAll(c.Query("client_user_id"), " ", "+"),
+		MtSessionId:       strings.TrimSpace(c.Query("mt_session_id")),
+		TraceId:           strings.TrimSpace(c.Query("trace_id")),
+		TrajId:            strings.TrimSpace(c.Query("traj_id")),
+		SessionId:         strings.TrimSpace(c.Query("session_id")),
+	}
+	if status, err := strconv.Atoi(c.Query("status_code")); err == nil {
+		req.StatusCode = &status
+	}
+	return req
+}
+
+func GetErrorLogSummary(c *gin.Context) {
+	if c.GetInt("role") < common.RoleRootUser {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer cancel()
+	summary, err := model.GetErrorLogSummary(ctx, errorLogFilters(c))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, summary)
+}
+
 func GetAllErrorLogs(c *gin.Context) {
 	if c.GetInt("role") < common.RoleRootUser {
 		c.AbortWithStatus(http.StatusForbidden)
@@ -107,51 +153,15 @@ func GetAllErrorLogs(c *gin.Context) {
 	if pageSize < 0 {
 		pageSize = common.ItemsPerPage
 	}
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	modelName := c.Query("model_name")
-	requestId := c.Query("request_id")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	tokenId, _ := strconv.Atoi(c.Query("token_id"))
-	clientUserId := c.Query("client_user_id")
-	clientUserId = strings.ReplaceAll(clientUserId, " ", "+")
-	// extra 嵌套字段筛选；TrimSpace 防止前端漏掉或用户复制时带空白
-	mtSessionId := strings.TrimSpace(c.Query("mt_session_id"))
-	traceId := strings.TrimSpace(c.Query("trace_id"))
-	trajId := strings.TrimSpace(c.Query("traj_id"))
-	sessionId := strings.TrimSpace(c.Query("session_id"))
-	logs, total, err := model.GetAllErrorLog(&hostdto.ErrorLogsRequest{
-		Id:                logIDFilter(c),
-		Ip:                strings.TrimSpace(c.Query("ip")),
-		MessageId:         c.Query("message_id"),
-		UpstreamMessageId: c.Query("upstream_message_id"),
-		UpstreamRequestId: c.Query("upstream_request_id"),
-		RequestId:         requestId,
-		ChannelId:         channel,
-		ModelName:         modelName,
-		StartTime:         startTimestamp,
-		EndTime:           endTimestamp,
-		Page:              p,
-		PageSize:          pageSize,
-		TokenId:           tokenId,
-		ClientUserId:      clientUserId,
-		MtSessionId:       mtSessionId,
-		TraceId:           traceId,
-		TrajId:            trajId,
-		SessionId:         sessionId,
-	})
+	req := errorLogFilters(c)
+	req.Page, req.PageSize = p, pageSize
+	logs, total, err := model.GetAllErrorLog(req)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": err.Error(),
 		})
 		return
-	}
-	// header 字段仅 root 可见;其他用户(包括 admin)列表里清掉。
-	if c.GetInt("role") < common.RoleRootUser {
-		for i := range logs {
-			logs[i].Header = nil
-		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -172,19 +182,8 @@ func ExportErrorLogsCSV(c *gin.Context) {
 		c.AbortWithStatus(http.StatusForbidden)
 		return
 	}
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	modelName := c.Query("model_name")
-	requestId := c.Query("request_id")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	tokenId, _ := strconv.Atoi(c.Query("token_id"))
-	clientUserId := c.Query("client_user_id")
-	// uid 可能含 +，URL 解码后 + 会被还原成空格，这里还原回来
-	clientUserId = strings.ReplaceAll(clientUserId, " ", "+")
-	mtSessionId := strings.TrimSpace(c.Query("mt_session_id"))
-	traceId := strings.TrimSpace(c.Query("trace_id"))
-	trajId := strings.TrimSpace(c.Query("traj_id"))
-
+	req := errorLogFilters(c)
+	startTimestamp, endTimestamp := req.StartTime, req.EndTime
 	if startTimestamp == 0 || endTimestamp == 0 {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "请指定导出时间范围"})
 		return
@@ -199,23 +198,7 @@ func ExportErrorLogsCSV(c *gin.Context) {
 		return
 	}
 
-	logs, err := model.GetErrorLogsForExport(&hostdto.ErrorLogsRequest{
-		Id:                logIDFilter(c),
-		Ip:                strings.TrimSpace(c.Query("ip")),
-		MessageId:         c.Query("message_id"),
-		UpstreamMessageId: c.Query("upstream_message_id"),
-		UpstreamRequestId: c.Query("upstream_request_id"),
-		RequestId:         requestId,
-		ChannelId:         channel,
-		ModelName:         modelName,
-		StartTime:         startTimestamp,
-		EndTime:           endTimestamp,
-		TokenId:           tokenId,
-		ClientUserId:      clientUserId,
-		MtSessionId:       mtSessionId,
-		TraceId:           traceId,
-		TrajId:            trajId,
-	})
+	logs, err := model.GetErrorLogsForExport(req)
 	if err != nil {
 		common.ApiError(c, err)
 		return

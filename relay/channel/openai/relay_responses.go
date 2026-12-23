@@ -80,21 +80,24 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
-
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-
-		// 检查当前数据是否包含 completed 状态和 usage 信息
-		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
+	rejection := helper.ScanTextStream(c, resp, info, types.RelayFormatOpenAIResponses, func(data string, sr *helper.StreamResult) {
+		// Compatible providers may use a numeric HTTP code in an error event.
+		var frame struct {
+			dto.ResponsesStreamResponse
+			Code dto.StringValue `json:"code"`
+		}
+		if err := common.UnmarshalJsonStr(data, &frame); err != nil {
 			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
 			sr.Error(err)
 			return
 		}
+		streamResponse := &frame.ResponsesStreamResponse
+		streamResponse.Code = string(frame.Code)
 		if streamResponse.Response != nil {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
-		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+		accumulator.Observe(streamResponse, common.StringToByteSlice(data))
+		if err := helper.ResponseChunkData(c, *streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
 		}
@@ -104,6 +107,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	if rejection != nil {
+		return nil, rejection
+	}
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
 	return accumulator.Finish(), nil

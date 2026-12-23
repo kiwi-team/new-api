@@ -12,9 +12,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
-
-	//"github.com/QuantumNous/new-api//types"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"gorm.io/gorm"
 )
 
 type ErrorLog struct {
@@ -81,40 +80,46 @@ func GetSelfErrorLogBody(id int, scopeUserId int, scopeUids []string) (string, e
 	return body, err
 }
 
-func GetAllErrorLog(req *dto.ErrorLogsRequest) ([]*ErrorLog, int64, error) {
-	var errorLogs []*ErrorLog
-	var err error
-	channelId := req.ChannelId
-	page := req.Page
-	pageSize := req.PageSize
-	if page <= 1 {
-		page = 1
+const errorLogWindow = 7 * 86400
+
+func errorLogTimeRange(req *dto.ErrorLogsRequest) (int64, int64, error) {
+	start, end := req.StartTime, req.EndTime
+	now := common.GetTimestamp()
+	if start <= 0 {
+		start = now - errorLogWindow
 	}
-	if pageSize <= 0 {
-		pageSize = 10
+	if end <= 0 {
+		end = now
 	}
-	num := pageSize
-	startIdx := (page - 1) * num
-	query := LOG_DB.Model(&ErrorLog{})
+	if end < start || end-start > errorLogWindow {
+		return 0, 0, errors.New("错误日志最多只支持查询7天的范围")
+	}
+	return start, end, nil
+}
+
+// Keep summary, drill-down pages and CSV exports on exactly the same predicates.
+func errorLogQuery(db *gorm.DB, req *dto.ErrorLogsRequest, start, end int64) *gorm.DB {
+	query := db.Model(&ErrorLog{})
 	if req.Id != 0 {
 		query = query.Where("id = ?", req.Id)
 	}
 	if req.Ip != "" {
 		query = query.Where("ip = ?", req.Ip)
 	}
-	if channelId > 0 {
-		query = query.Where("channel_id = ? ", channelId)
+	if req.ChannelId > 0 {
+		query = query.Where("channel_id = ?", req.ChannelId)
 	}
-	if req.EndTime-req.StartTime > 7*86400 {
-		return nil, 0, errors.New("错误日志最多只支持查询7天的范围")
+	query = query.Where("created_at >= ? AND created_at <= ?", start, end)
+	if req.NoChannel {
+		query = query.Where("channel_id = 0")
 	}
-	if req.StartTime > 0 {
-		query = query.Where("created_at >= ?", req.StartTime)
-	} else {
-		query = query.Where("created_at >= ?", common.GetTimestamp()-7*86400)
+	if req.StatusCode != nil {
+		query = query.Where("status_code = ?", *req.StatusCode)
 	}
-	if req.EndTime > 0 {
-		query = query.Where("created_at <= ?", req.EndTime)
+	if req.ErrorCode == "<nil>" {
+		query = query.Where("(code IS NULL OR code = '' OR code = ?)", "<nil>")
+	} else if req.ErrorCode != "" {
+		query = query.Where("code = ?", req.ErrorCode)
 	}
 	if req.RequestId != "" {
 		query = query.Where("request_id = ?", req.RequestId)
@@ -144,8 +149,30 @@ func GetAllErrorLog(req *dto.ErrorLogsRequest) ([]*ErrorLog, int64, error) {
 	if req.SessionId != "" {
 		query = query.Where("session_id = ?", req.SessionId)
 	}
+	return query
+}
+
+func GetAllErrorLog(req *dto.ErrorLogsRequest) ([]*ErrorLog, int64, error) {
+	var errorLogs []*ErrorLog
+	from, to, err := errorLogTimeRange(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	page := req.Page
+	pageSize := req.PageSize
+	if page <= 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	num := pageSize
+	startIdx := (page - 1) * num
+	query := errorLogQuery(LOG_DB, req, from, to)
 	var total int64
-	_ = query.Count(&total)
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
 	// 不返回body字段，减少数据传输量
 	err = query.Omit("body", "timing").Order("id desc").Limit(num).Offset(startIdx).Find(&errorLogs).Error
 	tokenIds := make([]int, 0)
@@ -180,43 +207,7 @@ func GetAllErrorLog(req *dto.ErrorLogsRequest) ([]*ErrorLog, int64, error) {
 // 调用方（控制器）已校验时间范围 ≤ 24 小时，这里仅负责按条件查询。
 // 与列表查询不同：导出需要 body 字段，故不 Omit。
 func GetErrorLogsForExport(req *dto.ErrorLogsRequest) ([]*ErrorLog, error) {
-	query := LOG_DB.Model(&ErrorLog{})
-	if req.Id != 0 {
-		query = query.Where("id = ?", req.Id)
-	}
-	if req.Ip != "" {
-		query = query.Where("ip = ?", req.Ip)
-	}
-	if req.ChannelId > 0 {
-		query = query.Where("channel_id = ?", req.ChannelId)
-	}
-	if req.StartTime > 0 {
-		query = query.Where("created_at >= ?", req.StartTime)
-	}
-	if req.EndTime > 0 {
-		query = query.Where("created_at <= ?", req.EndTime)
-	}
-	if req.RequestId != "" {
-		query = query.Where("request_id = ?", req.RequestId)
-	}
-	if req.UpstreamRequestId != "" {
-		query = query.Where("upstream_request_id = ?", req.UpstreamRequestId)
-	}
-	query = applyMessageIDFilters(query, req.MessageId, req.UpstreamMessageId)
-	if req.ModelName != "" {
-		query = query.Where("model_name = ?", req.ModelName)
-	}
-	if req.TokenId > 0 {
-		query = query.Where("token_id = ?", req.TokenId)
-	}
-	if req.ClientUserId != "" {
-		query = query.Where("client_user_id = ?", req.ClientUserId)
-	}
-	query = applyLogExtraFilters(query, "error_logs.extra", req.MtSessionId, req.TraceId, req.TrajId)
-	if req.SessionId != "" {
-		query = query.Where("session_id = ?", req.SessionId)
-	}
-
+	query := errorLogQuery(LOG_DB, req, req.StartTime, req.EndTime)
 	var errorLogs []*ErrorLog
 	if err := query.Omit("timing").Order("id asc").Find(&errorLogs).Error; err != nil {
 		return nil, err

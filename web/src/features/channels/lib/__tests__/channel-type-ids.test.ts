@@ -78,10 +78,11 @@ const BACKEND_CHANNEL_IDS = {
 } as const
 
 describe('channel type IDs match the backend', () => {
-  test('HappyOyster keeps ID 82 and offers both world models', () => {
+  test('HappyOyster keeps ID 82 and offers both Adventure versions and Directing', () => {
     assert.equal(getChannelTypeLabel(82), 'HappyOyster')
     assert.deepEqual(getChannelTypeConfig(82).supportedModels, [
       'happyoyster-1.0-adventure',
+      'happyoyster-1.5-adventure',
       'happyoyster-1.0-directing',
     ])
   })

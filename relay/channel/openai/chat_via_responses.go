@@ -291,7 +291,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	rejection := helper.ScanTextStream(c, resp, info, types.RelayFormatOpenAIResponses, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			stopStream(sr, streamErr)
 			return
@@ -336,6 +336,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	})
 
+	if rejection != nil {
+		return nil, rejection
+	}
 	if streamErr != nil {
 		if !upstreamFailed || state.UsageText() == "" {
 			return nil, streamErr

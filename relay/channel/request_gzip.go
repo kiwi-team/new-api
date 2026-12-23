@@ -48,6 +48,15 @@ func canGzipRequest(a Adaptor, req *http.Request, info *relaycommon.RelayInfo) b
 		relayconstant.RelayModeAudioTranslation, relayconstant.RelayModeVideoSubmit:
 		return false
 	}
+	// These chat endpoints parse gzip bytes as JSON or return a bare 400.
+	// Check the outbound path since adaptors can convert other client formats
+	// to chat, and the same channels also serve Messages and Responses.
+	if strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/chat/completions") {
+		switch info.GetChannelType() {
+		case constant.ChannelTypeAli, constant.ChannelTypeZhipu_v4, constant.ChannelTypeVolcEngine, constant.ChannelTypeDeepSeek:
+			return false
+		}
+	}
 	// These adaptors can sign a digest of the original bytes before the
 	// request reaches this layer. SDK requests own their encoding policy.
 	if _, signed := a.(RequestSigner); signed || info.ChannelType == constant.ChannelTypeTencent ||
@@ -151,7 +160,7 @@ func rejectedRequestGzip(resp *http.Response) bool {
 		return false
 	}
 	// Preserve unrelated 400 responses, including read errors, for the normal
-	// upstream error handler. Only inspect bounded structured error codes.
+	// upstream error handler. Only inspect bounded structured errors.
 	reader := bufio.NewReaderSize(resp.Body, limit)
 	resp.Body = struct {
 		io.Reader
@@ -163,12 +172,20 @@ func rejectedRequestGzip(resp *http.Response) bool {
 	}
 	var result struct {
 		Error struct {
-			Code string `json:"code"`
-			Type string `json:"type"`
+			Code    any    `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if common.Unmarshal(data, &result) != nil {
 		return false
 	}
-	return result.Error.Code == "request_body_encoding_unsupported" || result.Error.Type == "request_body_encoding_unsupported"
+	if result.Error.Code == "request_body_encoding_unsupported" || result.Error.Type == "request_body_encoding_unsupported" {
+		return true
+	}
+	// Some JSON decoders report gzip's first byte (0x1f) instead of an
+	// encoding error. Never match arbitrary JSON failures or nested field errors.
+	msg := strings.TrimSpace(result.Error.Message)
+	return msg == `JSON decode error: invalid character '\x1f' looking for beginning of value` ||
+		strings.HasPrefix(msg, "JSON parse error: Illegal character ((CTRL-CHAR, code 31)):")
 }

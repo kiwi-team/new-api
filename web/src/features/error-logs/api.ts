@@ -23,6 +23,7 @@ import type {
   ApiResponse,
   ErrorLogFilters,
   ErrorLogListResponse,
+  ErrorLogSummary,
 } from './types'
 
 function toParams(filters: ErrorLogFilters) {
@@ -42,6 +43,23 @@ export async function getErrorLogs(
     params: { p, page_size, ...toParams(filters) },
   })
   return res.data
+}
+
+export async function getErrorLogSummary(
+  filters: ErrorLogFilters,
+  signal: AbortSignal
+): Promise<ErrorLogSummary> {
+  const res = await api.get<ApiResponse<ErrorLogSummary>>(
+    '/api/log/error-logs/summary',
+    // React Query deduplicates by filter. A remount must not reuse a
+    // cancelled request from the HTTP client's independent GET cache.
+    { params: toParams(filters), signal, disableDuplicate: true }
+  )
+  const data = requireServerSuccess(res.data).data
+  if (!data || !Array.isArray(data.trend)) {
+    throw new Error('Invalid error log summary')
+  }
+  return data
 }
 
 /**

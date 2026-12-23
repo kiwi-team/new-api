@@ -98,7 +98,7 @@ func TestUpstreamGzipHTTP2ReplayAndLog(t *testing.T) {
 }
 
 func TestUpstreamGzipRejection(t *testing.T) {
-	payload := []byte(`{"prompt":"` + strings.Repeat("z", 256<<10) + `"}`)
+	payload := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("z", 256<<10) + `"}]}`)
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -107,6 +107,12 @@ func TestUpstreamGzipRejection(t *testing.T) {
 	}{
 		{"unsupported media", http.StatusUnsupportedMediaType, "unsupported gzip", true},
 		{"unsupported encoding", http.StatusBadRequest, `{"error":{"code":"request_body_encoding_unsupported"}}`, true},
+		{"gzip magic byte", http.StatusBadRequest, `{"error":{"code":"invalid_parameter_error","message":"JSON decode error: invalid character '\\x1f' looking for beginning of value"}}`, true},
+		{"gzip control character", http.StatusBadRequest, `{"error":{"code":400,"message":"JSON parse error: Illegal character ((CTRL-CHAR, code 31)): only regular white space (\\r, \\n, \\t) is allowed between tokens"}}`, true},
+		{"different byte", http.StatusBadRequest, `{"error":{"code":"invalid_parameter_error","message":"JSON decode error: invalid character '<' looking for beginning of value"}}`, false},
+		{"nested json", http.StatusBadRequest, `{"error":{"message":"tool arguments: JSON decode error: invalid character '\\x1f' looking for beginning of value"}}`, false},
+		{"generic parse error", http.StatusBadRequest, `{"error":{"code":"InvalidParameter","message":"we could not parse the JSON body of your request"}}`, false},
+		{"empty response", http.StatusBadRequest, "", false},
 		{"unrelated client error", http.StatusBadRequest, `{"error":{"message":"invalid messages"}}`, false},
 		{"payload too large", http.StatusRequestEntityTooLarge, "too large", false},
 		{"gateway timeout", http.StatusGatewayTimeout, "gateway timeout", false},
@@ -131,10 +137,10 @@ func TestUpstreamGzipRejection(t *testing.T) {
 			defer server.Close()
 			for range 2 {
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
-				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 				c.Request.Header.Set("Content-Type", "application/json")
-				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609}}
-				resp, err := DoApiRequest(gzipTestAdaptor{url: server.URL}, c, info, bytes.NewReader(payload))
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609, ChannelType: constant.ChannelTypeOpenAI}}
+				resp, err := DoApiRequest(gzipTestAdaptor{url: server.URL + "/v1/chat/completions"}, c, info, bytes.NewReader(payload))
 				require.NoError(t, err)
 				body, err := io.ReadAll(resp.Body)
 				require.NoError(t, err)
@@ -199,8 +205,8 @@ func TestUpstreamGzipLevelHotReload(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		c.Request.Header.Set("Content-Type", "application/json")
-		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609}}
-		resp, err := DoApiRequest(gzipTestAdaptor{url: server.URL}, c, info, bytes.NewReader(payload))
+		info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 1609, ChannelType: constant.ChannelTypeAli}}
+		resp, err := DoApiRequest(gzipTestAdaptor{url: server.URL + "/apps/anthropic/v1/messages"}, c, info, bytes.NewReader(payload))
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
 		var want bytes.Buffer
@@ -221,6 +227,7 @@ func TestUpstreamGzipPreservesExcludedRequests(t *testing.T) {
 		contentType string
 		encoding    string
 		channelType int
+		path        string
 		body        string
 		disabled    bool
 		channels    string
@@ -229,6 +236,10 @@ func TestUpstreamGzipPreservesExcludedRequests(t *testing.T) {
 		{name: "multipart", contentType: "multipart/form-data; boundary=file", body: large},
 		{name: "pre-encoded", encoding: "br", body: large},
 		{name: "signed body", channelType: constant.ChannelTypeTencent, body: large},
+		{name: "DashScope chat", channelType: constant.ChannelTypeAli, path: "/compatible-mode/v1/chat/completions", body: large},
+		{name: "Zhipu chat", channelType: constant.ChannelTypeZhipu_v4, path: "/api/paas/v4/chat/completions", body: large},
+		{name: "VolcEngine chat", channelType: constant.ChannelTypeVolcEngine, path: "/api/v3/chat/completions", body: large},
+		{name: "DeepSeek chat", channelType: constant.ChannelTypeDeepSeek, path: "/v1/chat/completions", body: large},
 		{name: "disabled", disabled: true, body: large},
 		{name: "outside rollout", channels: "1625", body: large},
 	} {
@@ -255,7 +266,7 @@ func TestUpstreamGzipPreservesExcludedRequests(t *testing.T) {
 			if tc.encoding != "" {
 				info.HeadersOverride = map[string]any{"Content-Encoding": tc.encoding}
 			}
-			resp, err := DoApiRequest(gzipTestAdaptor{url: srv.URL}, c, info, strings.NewReader(tc.body))
+			resp, err := DoApiRequest(gzipTestAdaptor{url: srv.URL + tc.path}, c, info, strings.NewReader(tc.body))
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 		})

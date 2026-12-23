@@ -1178,7 +1178,7 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	}
 	var err *types.NewAPIError
 	started := false
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	rejection := helper.ScanTextStream(c, resp, info, types.RelayFormatClaude, func(data string, sr *helper.StreamResult) {
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
@@ -1186,6 +1186,9 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		}
 		started = true
 	}, helper.WithSSEFraming())
+	if rejection != nil {
+		return nil, rejection
+	}
 	info.StreamStatus.RequireTerminal()
 	if err == nil {
 		err = claudeStreamReadError(c, info.StreamStatus)

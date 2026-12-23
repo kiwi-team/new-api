@@ -177,6 +177,9 @@ export function ErrorLogDetailSheet({
               }
             />
             <Field label={t('Error type')} value={log.type || '-'} />
+            {log.code && log.code !== '<nil>' && (
+              <Field label={t('Error code')} value={log.code} />
+            )}
             {extra.mt_session_id && (
               <Field
                 label={t('MT Session ID')}

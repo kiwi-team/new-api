@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -92,6 +93,9 @@ type HappyOysterTravel struct {
 	EndedAt              string `json:"ended_at" gorm:"type:varchar(64)"`
 	CreatedAt            int64  `json:"created_at"`
 	UpdatedAt            int64  `json:"updated_at"`
+
+	// Adventure 1.5 reports a separate nullable duration for billing.
+	BillingDurationSeconds *int `json:"billing_duration_sec"`
 }
 
 type HappyOysterClientToken struct {
@@ -154,14 +158,26 @@ func GetHappyOysterTravel(userId int, encryptedId string, models ...string) (*Ha
 	return &travel, err
 }
 
+var ErrHappyOysterTicketUsed = errors.New("HappyOyster ticket already used")
+
+func (t *HappyOysterTicket) validateForEntry() error {
+	if t.State != HappyOysterTicketIssued {
+		return ErrHappyOysterTicketUsed
+	}
+	if t.ExpiresAt <= time.Now().Unix() {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
 func ClaimHappyOysterTicket(userId int, ticketHash string) (*HappyOysterTicket, error) {
 	var ticket HappyOysterTicket
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockForUpdate(tx).Where("user_id = ? AND ticket_hash = ?", userId, ticketHash).First(&ticket).Error; err != nil {
 			return err
 		}
-		if ticket.State != HappyOysterTicketIssued || ticket.ExpiresAt <= time.Now().Unix() {
-			return gorm.ErrRecordNotFound
+		if err := ticket.validateForEntry(); err != nil {
+			return err
 		}
 		ticket.State = HappyOysterTicketUnknown
 		ticket.UpdatedAt = time.Now().Unix()
@@ -172,8 +188,10 @@ func ClaimHappyOysterTicket(userId int, ticketHash string) (*HappyOysterTicket, 
 
 func GetHappyOysterTicket(userId int, ticketHash string) (*HappyOysterTicket, error) {
 	var ticket HappyOysterTicket
-	err := DB.Where("user_id = ? AND ticket_hash = ? AND state = ? AND expires_at > ?", userId, ticketHash, HappyOysterTicketIssued, time.Now().Unix()).First(&ticket).Error
-	return &ticket, err
+	if err := DB.Where("user_id = ? AND ticket_hash = ?", userId, ticketHash).First(&ticket).Error; err != nil {
+		return nil, err
+	}
+	return &ticket, ticket.validateForEntry()
 }
 
 func GetHappyOysterClientToken(tokenHash string) (*HappyOysterClientToken, error) {
@@ -189,10 +207,23 @@ func ClaimHappyOysterSettlement(travelId int64) (bool, error) {
 	return result.RowsAffected == 1, result.Error
 }
 
-func FinishHappyOysterSettlement(travelId int64, actualQuota, duration int, status string) error {
+func FinishHappyOysterSettlement(travel *HappyOysterTravel, actualQuota, seconds int, status string) error {
+	updates := map[string]any{"actual_quota": actualQuota, "status": status, "settlement_state": HappyOysterSettlementDone, "updated_at": time.Now().Unix()}
+	if travel.Model == constant.HappyOysterAdventure15 {
+		// A failed Travel has no settled artifact. A completed one may
+		// legitimately have zero billable seconds.
+		if status == "completed" {
+			updates["billing_duration_seconds"] = seconds
+		}
+		if travel.DurationKnown {
+			updates["duration_seconds"], updates["duration_known"] = travel.DurationSeconds, true
+		}
+	} else {
+		updates["duration_seconds"], updates["duration_known"] = seconds, true
+	}
 	return DB.Model(&HappyOysterTravel{}).
-		Where("id = ? AND settlement_state = ?", travelId, HappyOysterSettlementRunning).
-		Updates(map[string]any{"actual_quota": actualQuota, "duration_seconds": duration, "duration_known": true, "status": status, "settlement_state": HappyOysterSettlementDone, "updated_at": time.Now().Unix()}).Error
+		Where("id = ? AND settlement_state = ?", travel.Id, HappyOysterSettlementRunning).
+		Updates(updates).Error
 }
 
 func RetryHappyOysterSettlement(travelId int64) {

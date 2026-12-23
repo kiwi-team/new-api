@@ -26,7 +26,9 @@ export type ErrorLogExtra = {
   [key: string]: unknown
 }
 
-export function parseErrorLogExtra(extra: string | null | undefined): ErrorLogExtra {
+export function parseErrorLogExtra(
+  extra: string | null | undefined
+): ErrorLogExtra {
   if (!extra) return {}
   try {
     const parsed = JSON.parse(extra)
@@ -62,10 +64,10 @@ export function errorLogRowKey(log: ErrorLog): number {
 export const EXPORT_MAX_RANGE_HOURS = 24
 
 export function isRangeExportable(
-  start: Date | undefined,
-  end: Date | undefined
+  start: number | undefined,
+  end: number | undefined
 ): boolean {
   if (!start || !end) return false
-  const hours = (end.getTime() - start.getTime()) / 3_600_000
-  return hours > 0 && hours <= EXPORT_MAX_RANGE_HOURS
+  // The API uses inclusive Unix seconds. A peak may span just one second.
+  return end >= start && end - start <= EXPORT_MAX_RANGE_HOURS * 3600
 }

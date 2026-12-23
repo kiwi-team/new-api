@@ -568,10 +568,11 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 				))
 			}
 			tools = append(tools, &dto.Tool{
-				Name:        definition.Function.Name,
-				Description: definition.Function.Description,
-				InputSchema: inputSchema,
-				Strict:      definition.Function.Strict,
+				Name:         definition.Function.Name,
+				Description:  definition.Function.Description,
+				InputSchema:  inputSchema,
+				Strict:       definition.Function.Strict,
+				CacheControl: definition.CacheControl,
 			})
 		case KindWebSearch:
 			if set.Source == types.RelayFormatGemini {
@@ -603,6 +604,9 @@ func attachClaudeRequest(request any, set Set, options *convmeta.Options) (any, 
 				return nil, diagnostics, fmt.Errorf("tools[%d].response_inclusion requires Claude web_search_20260318", index)
 			}
 			tool := map[string]any{"type": toolType, "name": "web_search"}
+			if len(definition.CacheControl) > 0 {
+				tool["cache_control"] = definition.CacheControl
+			}
 			if webSearch != nil {
 				if webSearch.Location != nil {
 					location := locationMap(webSearch.Location)

@@ -19,7 +19,12 @@ For commercial licensing, please contact support@quantumnous.com
 import assert from 'node:assert/strict'
 import { after, describe, test } from 'node:test'
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  defaultScheduler,
+  notifyManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { Window } from 'happy-dom'
 
 const domWindow = new Window()
@@ -115,36 +120,50 @@ async function renderList() {
   api.defaults.adapter = async (config) => ({
     data: {
       success: true,
-      data: {
-        items: [
-          {
-            id: 11,
-            user_id: 3,
-            created_at: 1_785_254_400,
-            channel_id: 9,
-            channel_name: 'upstream',
-            token_id: 7,
-            token_name: 'key',
-            model_name: 'model',
-            message: 'upstream refused',
-            type: 'upstream_error',
-            param: '',
-            code: 'bad_gateway',
-            request_id: REQUEST_ID,
-            status_code: 502,
-            use_time_ms: 1200,
-            request_body_size: 1_572_864,
-            ip: '10.0.0.1',
-            client_user_id: 'uid-1',
-            client_scenairo: 'PersonalExperiment',
-            session_id: SESSION_ID,
-            extra: JSON.stringify({ mt_session_id: 'mt-should-not-be-listed' }),
-          },
-        ],
-        total: 1,
-        page: 1,
-        page_size: 20,
-      },
+      data:
+        config.url === '/api/log/error-logs/summary'
+          ? {
+              total: 1,
+              trend: [1],
+              start: 1,
+              end: 1,
+              bucket_seconds: 1,
+              top_errors: [],
+              top_channels: [],
+              top_models: [],
+            }
+          : {
+              items: [
+                {
+                  id: 11,
+                  user_id: 3,
+                  created_at: 1_785_254_400,
+                  channel_id: 9,
+                  channel_name: 'upstream',
+                  token_id: 7,
+                  token_name: 'key',
+                  model_name: 'model',
+                  message: 'upstream refused',
+                  type: 'upstream_error',
+                  param: '',
+                  code: 'bad_gateway',
+                  request_id: REQUEST_ID,
+                  status_code: 502,
+                  use_time_ms: 1200,
+                  request_body_size: 1_572_864,
+                  ip: '10.0.0.1',
+                  client_user_id: 'uid-1',
+                  client_scenairo: 'PersonalExperiment',
+                  session_id: SESSION_ID,
+                  extra: JSON.stringify({
+                    mt_session_id: 'mt-should-not-be-listed',
+                  }),
+                },
+              ],
+              total: 1,
+              page: 1,
+              page_size: 20,
+            },
     },
     status: 200,
     statusText: 'OK',
@@ -210,7 +229,12 @@ async function renderList() {
 }
 
 describe('error log list columns', () => {
-  after(() => domWindow.close())
+  // flushUntil advances microtasks, whereas the default notification scheduler uses timers.
+  notifyManager.setScheduler(queueMicrotask)
+  after(() => {
+    notifyManager.setScheduler(defaultScheduler)
+    domWindow.close()
+  })
 
   test('lists the request body size in MB', async () => {
     const rendered = await renderList()
@@ -234,6 +258,7 @@ describe('error log list columns', () => {
       `expected no Session ID column, got ${rendered.headers.join(', ')}`
     )
     assert.ok(rendered.bodyText.includes(REQUEST_ID))
+    assert.ok(rendered.bodyText.includes('bad_gateway'))
     assert.ok(!rendered.bodyText.includes(SESSION_ID))
     assert.ok(!rendered.bodyText.includes('mt-should-not-be-listed'))
 

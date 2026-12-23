@@ -591,6 +591,7 @@ func TestLogIPRootEndpointsRejectLowerRoles(t *testing.T) {
 			handler gin.HandlerFunc
 		}{
 			{"error list", GetAllErrorLogs},
+			{"error summary", GetErrorLogSummary},
 			{"error CSV", ExportErrorLogsCSV},
 			{"request CSV", ExportLogsCSV},
 		} {
@@ -819,3 +820,92 @@ CREATE TABLE IF NOT EXISTS logs (
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(toDateTime(created_at))
 ORDER BY (created_at, request_id)`
+
+func TestErrorLogSummaryDatabaseMatrix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		kind, env string
+		typ       common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "AUDIT_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "AUDIT_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+		{"clickhouse", "AUDIT_CLICKHOUSE_DSN", common.DatabaseTypeClickHouse},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dsn := os.Getenv(tc.env)
+			if tc.env != "" && dsn == "" {
+				t.Skip(tc.env + " is not configured")
+			}
+			db, _ := newAuditTestDatabase(t, tc.kind, dsn)
+			main, mainType := db, tc.typ
+			if tc.kind == "clickhouse" {
+				main, _ = newAuditTestDatabase(t, "sqlite", "")
+				mainType = common.DatabaseTypeSQLite
+				require.NoError(t, db.Set("gorm:table_options", "ENGINE=MergeTree ORDER BY id").AutoMigrate(&model.ErrorLog{}))
+			} else {
+				require.NoError(t, db.AutoMigrate(&model.ErrorLog{}))
+			}
+			useLogExportDatabases(t, main, db, mainType, tc.typ)
+			require.NoError(t, main.AutoMigrate(&model.Token{}))
+			versionQuery := "SELECT version()"
+			if tc.kind == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("%s %s", tc.kind, version)
+			logs := []model.ErrorLog{
+				{Id: 1, CreatedAt: 100, SessionId: "a", RequestId: "retry", ClientUserId: "uid", StatusCode: 502, Code: "network", ChannelId: 3, ModelName: "m", Message: "original", Body: "secret"},
+				{Id: 2, CreatedAt: 109, SessionId: "a", RequestId: "retry", ClientUserId: "uid", StatusCode: 502, Code: "network", ChannelId: 4, ModelName: "m", Message: "latest"},
+				{Id: 3, CreatedAt: 110, SessionId: "a", RequestId: "other", StatusCode: 429, Code: "<nil>"},
+				{Id: 4, CreatedAt: 340, SessionId: "a", StatusCode: 429},
+				{Id: 5, CreatedAt: 341, SessionId: "a", RequestId: "outside", StatusCode: 502, Code: "network"},
+				{Id: 6, CreatedAt: 210, SessionId: "b", RequestId: "excluded", StatusCode: 502, Code: "network"},
+				{Id: 7, CreatedAt: 312, SessionId: "a", RequestId: "another", StatusCode: 400, Code: "network", ChannelId: 3, ModelName: "m"},
+			}
+			require.NoError(t, db.Create(&logs).Error)
+			const filters = "start_timestamp=100&end_timestamp=340&session_id=a"
+			response := callLogHandler(t, GetErrorLogSummary, 1, common.RoleRootUser, filters+"&p=2&page_size=1")[0]
+			require.Equal(t, true, response["success"], response)
+			data := response["data"].(map[string]any)
+			assert.EqualValues(t, 5, data["total"])
+			assert.EqualValues(t, 3, data["requests"])
+			assert.EqualValues(t, 1, data["client_uids"])
+			assert.EqualValues(t, 2, data["channels"])
+			assert.EqualValues(t, 2, data["server_errors"])
+			assert.EqualValues(t, 2, data["rate_limited"])
+			assert.EqualValues(t, 10, data["bucket_seconds"])
+			trend := data["trend"].([]any)
+			require.Len(t, trend, 24)
+			assert.EqualValues(t, 2, trend[0])
+			assert.EqualValues(t, 1, trend[1])
+			assert.EqualValues(t, 0, trend[2])
+			assert.EqualValues(t, 1, trend[23])
+			groups := data["top_errors"].([]any)
+			require.Len(t, groups, 3)
+			assert.Equal(t, map[string]any{"status_code": float64(502), "error_code": "network", "sample": "latest", "requests": float64(1), "total": float64(2)}, groups[0])
+			assert.EqualValues(t, 2, groups[1].(map[string]any)["total"])
+			assert.Equal(t, "", groups[1].(map[string]any)["error_code"])
+			assert.EqualValues(t, 3, data["top_models"].([]any)[0].(map[string]any)["total"])
+			assert.Len(t, data["top_channels"], 3)
+
+			for query, want := range map[string]int{"&status_code=429&error_code=%3Cnil%3E&no_channel=true": 2, "&status_code=502&error_code=network&channel=3": 1, "&model_name=m": 3, "&channel=99": 0} {
+				for _, handler := range []gin.HandlerFunc{GetAllErrorLogs, GetErrorLogSummary} {
+					res := callLogHandler(t, handler, 1, common.RoleRootUser, filters+query)[0]
+					require.Equal(t, true, res["success"], res)
+					assert.EqualValues(t, want, res["data"].(map[string]any)["total"], query)
+				}
+				w := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(w)
+				ctx.Set("role", common.RoleRootUser)
+				ctx.Request = httptest.NewRequest(http.MethodGet, "/api/log/error-logs/export?"+filters+query, nil)
+				ExportErrorLogsCSV(ctx)
+				rows, err := csv.NewReader(w.Body).ReadAll()
+				require.NoError(t, err)
+				assert.Len(t, rows, want+1, query)
+			}
+			assert.Equal(t, false, callLogHandler(t, GetErrorLogSummary, 1, common.RoleRootUser, "start_timestamp=1&end_timestamp=604802")[0]["success"])
+		})
+	}
+}

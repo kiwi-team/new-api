@@ -2,6 +2,7 @@ package jsplugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,6 +119,8 @@ func (a *TaskAdaptor) PassthroughSubmitErrors() bool {
 	return a.submit != nil && a.submit.PassthroughSubmitErrors
 }
 
+// RequiresStoredVideo identifies the plugin's default storage policy. All its
+// models, including videoUrlFallbackModels, use the same URL-only poll snapshot.
 func (a *TaskAdaptor) RequiresStoredVideo() bool {
 	return slices.Contains(a.plugin.Meta.RequiredCapabilities, pluginruntime.CapabilityS3Video)
 }
@@ -204,7 +207,8 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 			return taskErr
 		}
 	}
-	if a.RequiresStoredVideo() {
+	upstreamModel := cmp.Or(info.GetUpstreamModelName(), info.GetOriginModelName())
+	if a.RequiresStoredVideo() && !a.plugin.Meta.AllowsVideoURLFallback(upstreamModel) {
 		if err := service.CheckTaskVideoStorage(c.Request.Context()); err != nil {
 			return service.TaskErrorWrapperLocal(err, "video_storage_unavailable", http.StatusServiceUnavailable)
 		}
@@ -1122,10 +1126,8 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			if task == nil || resp == nil || resp.StatusCode/100 != 2 {
 				return nil, fmt.Errorf("successful video poll requires a task and a successful response")
 			}
-			result.Url = taskcommon.ExternalResultURL(task)
-			if result.Url == "" {
-				result.Url, err = service.ArchiveTaskVideo(a.RequestTimingContext(), task, parsed.URL, maxInlineFileBytes())
-			}
+			upstreamModel, _ := ctx["upstreamModel"].(string)
+			result.Url, err = a.videoResultURL(task, upstreamModel, parsed.URL)
 			if err != nil {
 				return nil, err
 			}
@@ -1135,7 +1137,7 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 			return nil, err
 		}
 	} else if parsed.StoreVideoURL != "" && parsed.Status == model.TaskStatusSuccess && task != nil && resp != nil && resp.StatusCode/100 == 2 {
-		result.Url = a.optionalStoredVideoURL(task, parsed.StoreVideoURL, parsed.URL)
+		result.Url = optionalStoredVideoURL(a.RequestTimingContext(), task, parsed.StoreVideoURL, parsed.URL)
 	}
 	if pluginState := []byte(parsed.State); pluginState != nil {
 		if len(pluginState) > maxTaskPluginPersistedJSONBytes {
@@ -1166,7 +1168,25 @@ func (a *TaskAdaptor) ParseTaskResult(task *model.Task, resp *http.Response, bod
 	return result, nil
 }
 
-func (a *TaskAdaptor) optionalStoredVideoURL(task *model.Task, source, fallback string) string {
+func (a *TaskAdaptor) videoResultURL(task *model.Task, upstreamModel, source string) (string, error) {
+	if !a.plugin.Meta.AllowsVideoURLFallback(upstreamModel) {
+		if existing := taskcommon.ExternalResultURL(task); existing != "" {
+			return existing, nil
+		}
+		return service.ArchiveTaskVideo(a.RequestTimingContext(), task, source, maxInlineFileBytes())
+	}
+	u, err := url.Parse(source)
+	if err != nil || !strings.HasPrefix(source, "https://") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return "", errors.New("invalid direct video URL")
+	}
+	// A stalled media host must not hold a status query or the serial poller
+	// for the full five-minute archive timeout when the source can be shared.
+	ctx, cancel := context.WithTimeout(a.RequestTimingContext(), 5*time.Second)
+	defer cancel()
+	return optionalStoredVideoURL(ctx, task, source, source), nil
+}
+
+func optionalStoredVideoURL(ctx context.Context, task *model.Task, source, fallback string) string {
 	if stored := taskcommon.ExternalResultURL(task); stored != "" {
 		return stored
 	}
@@ -1174,7 +1194,6 @@ func (a *TaskAdaptor) optionalStoredVideoURL(task *model.Task, source, fallback 
 	if task.PrivateData.BillingPending {
 		return fallback
 	}
-	ctx := a.RequestTimingContext()
 	stored, err := service.ArchiveTaskVideo(ctx, task, source, maxInlineFileBytes())
 	if err == nil {
 		return stored

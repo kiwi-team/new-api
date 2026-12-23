@@ -422,8 +422,17 @@ func TestHeyGenArchivesCompletedVideoWhenS3IsConfigured(t *testing.T) {
 
 func TestOpenAINextMuseVideo(t *testing.T) {
 	h := newRelayHarness(t)
-	const images = `["https://media.example/one.webp","data:image/png;base64,aW1hZ2U=","https://media.example/three","https://media.example/four"]`
 	const video = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42"
+	const textRequest = `{"model":"muse-video-2.0","prompt":"Rain","mute_voice":false}`
+	const textUpstream = `{"model":"muse-video-2.0","prompt":"Rain","seconds":4,"aspect_ratio":"16:9","mute_voice":false}`
+	const images = `["https://media.example/one.webp","data:image/png;base64,aW1hZ2U=","https://media.example/three","https://media.example/four"]`
+	engine := gin.New()
+	SetVideoRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	oldFactory, oldLimit := service.GetTaskAdaptorFunc, constant.TaskQueryLimit
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor { return relay.GetTaskAdaptor(platform) }
+	constant.TaskQueryLimit = 10
+	t.Cleanup(func() { service.GetTaskAdaptorFunc, constant.TaskQueryLimit = oldFactory, oldLimit })
 	formType, form := multipartRequest(t, map[string]string{
 		"model": "muse-video-2.0", "prompt": "@Image1 turns", "mute_voice": "false",
 		"mode": "reference-to-video", "size": "720x1280", "reference_images": `["https://media.example/one"]`,
@@ -431,36 +440,45 @@ func TestOpenAINextMuseVideo(t *testing.T) {
 	for _, tc := range []struct {
 		name, contentType, request, upstream, action, terminal string
 		quota                                                  int
+		storage                                                string
+		background                                             bool
 	}{
 		{
-			"text", "application/json", `{"model":"muse-video-2.0","prompt":"Rain","mute_voice":false}`,
-			`{"model":"muse-video-2.0","prompt":"Rain","seconds":4,"aspect_ratio":"16:9","mute_voice":false}`,
-			"text_to_video", "completed", 160_000,
+			"no storage", "application/json", textRequest, textUpstream,
+			"text_to_video", "completed", 160_000, "", false,
 		},
 		{
-			"references", "application/json", `{"model":"muse-video-2.0","prompt":"@Image2 follows @Image1","reference_images":` + images + `,"seconds":30,"aspect_ratio":"21:9","mute_voice":true}`,
+			"download failure", "application/json", textRequest, textUpstream,
+			"text_to_video", "completed", 160_000, "download failed", false,
+		},
+		{
+			"background upload failure", "application/json", textRequest, textUpstream,
+			"text_to_video", "completed", 160_000, "upload failed", true,
+		},
+		{
+			"mapped references with storage", "application/json", `{"model":"muse-alias","prompt":"@Image2 follows @Image1","reference_images":` + images + `,"seconds":30,"aspect_ratio":"21:9","mute_voice":true}`,
 			`{"model":"muse-video-2.0","prompt":"@Image2 follows @Image1","reference_images":` + images + `,"seconds":30,"aspect_ratio":"21:9","mute_voice":true}`,
-			"reference_to_video", "completed", 1_200_000,
+			"reference_to_video", "completed", 1_200_000, "stored", true,
 		},
 		{
 			"mapped model", "application/json", `{"model":"muse-alias","prompt":"@Image1 turns","references":[{"type":"image","url":"https://media.example/one"}],"metadata":{"duration":"8","aspect_ratio":"3:4","mute_voice":true}}`,
 			`{"model":"muse-video-2.0","prompt":"@Image1 turns","reference_images":["https://media.example/one"],"seconds":8,"aspect_ratio":"3:4","mute_voice":true}`,
-			"reference_to_video", "cancelled", 320_000,
+			"reference_to_video", "cancelled", 320_000, "", false,
 		},
 		{
 			"multipart converted to JSON", formType, form,
 			`{"model":"muse-video-2.0","prompt":"@Image1 turns","reference_images":["https://media.example/one"],"seconds":4,"aspect_ratio":"9:16","mute_voice":false}`,
-			"reference_to_video", "failed", 160_000,
+			"reference_to_video", "failed", 160_000, "", false,
 		},
 		{
 			"expired", "application/json", `{"model":"muse-video-2.0","prompt":"Night","seconds":"6"}`,
 			`{"model":"muse-video-2.0","prompt":"Night","seconds":6,"aspect_ratio":"16:9"}`,
-			"text_to_video", "expired", 240_000,
+			"text_to_video", "expired", 240_000, "", false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var polls, writes atomic.Int32
-			var baseURL string
+			var polls, downloads, writes atomic.Int32
+			var videoURL string
 			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasPrefix(r.URL.Path, "/v1/videos") {
 					assert.Equal(t, "Bearer provider-key", r.Header.Get("Authorization"))
@@ -475,15 +493,20 @@ func TestOpenAINextMuseVideo(t *testing.T) {
 					_, _ = io.WriteString(w, `{"id":"vendor-job","status":"queued","progress":0}`)
 				case r.Method == http.MethodGet && r.URL.Path == "/v1/videos/vendor-job":
 					if polls.Add(1) == 1 {
-						_, _ = io.WriteString(w, `{"id":"vendor-job","task_id":"internal-id","status":"in_progress","progress":42}`)
+						_, _ = io.WriteString(w, `{"id":"vendor-job","task_id":"internal-id","status":"in_progress","progress":92}`)
 					} else if tc.terminal == "completed" {
-						fmt.Fprintf(w, `{"id":"vendor-job","status":"completed","video_url":%q}`, baseURL+"/source?temporary=1")
+						fmt.Fprintf(w, `{"id":"vendor-job","status":"completed","video_url":%q,"session_id":"private"}`, videoURL)
 					} else {
 						fmt.Fprintf(w, `{"id":"vendor-job","status":%q,"error":{"message":"Render stopped"}}`, tc.terminal)
 					}
-				case r.Method == http.MethodGet && r.URL.Path == "/source":
+				case r.Method == http.MethodGet && r.URL.Path == "/source.mp4":
+					downloads.Add(1)
 					assert.Empty(t, r.Header.Get("Authorization"))
-					assert.Equal(t, "1", r.URL.Query().Get("temporary"))
+					assert.Equal(t, "a+b", r.URL.Query().Get("signature"))
+					if tc.storage == "download failed" {
+						http.Error(w, "download unavailable", http.StatusBadGateway)
+						return
+					}
 					w.Header().Set("Content-Type", "video/mp4")
 					_, _ = io.WriteString(w, video)
 				case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/videos/"):
@@ -491,6 +514,10 @@ func TestOpenAINextMuseVideo(t *testing.T) {
 					body, err := io.ReadAll(r.Body)
 					assert.NoError(t, err)
 					assert.Contains(t, string(body), video)
+					if tc.storage == "upload failed" {
+						http.Error(w, "write denied", http.StatusForbidden)
+						return
+					}
 					w.Header().Set("ETag", `"test"`)
 				default:
 					t.Errorf("unexpected %s %s", r.Method, r.URL)
@@ -498,12 +525,14 @@ func TestOpenAINextMuseVideo(t *testing.T) {
 				}
 			}))
 			t.Cleanup(upstream.Close)
-			baseURL = upstream.URL
+			videoURL = upstream.URL + "/source.mp4?expires=123&signature=a%2Bb"
 			configureVideoStorageFixture(t, upstream)
-			common.OptionMap["S3Bucket"] = "video-tests"
+			if tc.storage != "" {
+				common.OptionMap["S3Bucket"] = "video-tests"
+			}
 			channel := h.pluginChannel("openai-next", "provider-key")
 			mapping := `{"muse-alias":"muse-video-2.0"}`
-			channel.Models, channel.ModelMapping, channel.BaseURL = "muse-video-2.0,muse-alias", &mapping, &baseURL
+			channel.Models, channel.ModelMapping, channel.BaseURL = "muse-video-2.0,muse-alias", &mapping, &upstream.URL
 			h.install(t, channel)
 
 			var token model.Token
@@ -521,39 +550,76 @@ func TestOpenAINextMuseVideo(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, tc.action, task.Action)
 
-			get := func() kitdto.OpenAIVideo {
-				req := httptest.NewRequest(http.MethodGet, "/v1/videos/"+job.ID, nil)
+			get := func(path string) []byte {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodGet, path+job.ID, nil)
 				req.Header.Set("Authorization", "Bearer "+relayTestToken)
 				rec := httptest.NewRecorder()
-				h.gateway.Config.Handler.ServeHTTP(rec, req)
+				engine.ServeHTTP(rec, req)
 				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				return rec.Body.Bytes()
+			}
+			getVideo := func() kitdto.OpenAIVideo {
+				t.Helper()
 				var result kitdto.OpenAIVideo
-				require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+				require.NoError(t, common.Unmarshal(get("/v1/videos/"), &result))
 				assert.Equal(t, job.ID, result.ID)
 				assert.Equal(t, job.ID, result.TaskID)
 				assert.Equal(t, job.Model, result.Model)
 				return result
 			}
-			progress := get()
+			progress := getVideo()
 			assert.Equal(t, "in_progress", progress.Status)
-			assert.Equal(t, 42, progress.Progress)
-			final := get()
+			assert.Equal(t, 92, progress.Progress)
+			if tc.background {
+				service.RunTaskPollingOnce(t.Context(), nil)
+				require.EqualValues(t, 2, polls.Load(), "the background poll must fetch the result before the client refreshes")
+			}
+			wantURL := videoURL
+			if tc.terminal == "completed" {
+				var response dto.TaskResponse[dto.VideoTaskResponse]
+				require.NoError(t, common.Unmarshal(get("/v1/video/generations/"), &response))
+				assert.Equal(t, "succeeded", response.Data.Status)
+				if tc.storage == "stored" {
+					require.True(t, strings.HasPrefix(response.Data.Url, "https://video-tests.s3.us-east-1.amazonaws.com/videos/"), response.Data.Url)
+					wantURL = response.Data.Url
+				} else {
+					assert.Equal(t, videoURL, response.Data.Url)
+				}
+				assert.Equal(t, "mp4", response.Data.Format)
+			}
+			final := getVideo()
 			require.NoError(t, model.DB.First(&token, h.tokenID).Error)
 			if tc.terminal == "completed" {
 				assert.Equal(t, "completed", final.Status)
-				assert.True(t, strings.HasPrefix(final.VideoUrl, "https://video-tests.s3.us-east-1.amazonaws.com/videos/"), final.VideoUrl)
-				assert.Equal(t, final.VideoUrl, final.Url)
-				assert.Equal(t, final.VideoUrl, get().VideoUrl)
-				assert.EqualValues(t, 1, writes.Load())
+				assert.Equal(t, wantURL, final.VideoUrl)
+				assert.Equal(t, wantURL, final.Url)
+				assert.Equal(t, 100, final.Progress)
+				task, ok, err = model.GetByTaskId(h.userID, job.ID)
+				require.NoError(t, err)
+				require.True(t, ok)
+				assert.Equal(t, model.TaskStatusSuccess, string(task.Status))
+				assert.Equal(t, wantURL, task.GetResultURL())
+				assert.JSONEq(t, fmt.Sprintf(`{"url":%q}`, wantURL), string(task.Data))
 				assert.Equal(t, tc.quota, before-token.RemainQuota)
 			} else {
 				assert.Equal(t, "failed", final.Status)
 				require.NotNil(t, final.Error)
 				assert.Equal(t, "Render stopped", final.Error.Message)
-				assert.Zero(t, writes.Load())
 				assert.Equal(t, before, token.RemainQuota)
 			}
 			assert.EqualValues(t, 2, polls.Load())
+			switch tc.storage {
+			case "":
+				assert.Zero(t, downloads.Load())
+				assert.Zero(t, writes.Load())
+			case "download failed":
+				assert.EqualValues(t, 1, downloads.Load())
+				assert.Zero(t, writes.Load())
+			default:
+				assert.EqualValues(t, 1, downloads.Load())
+				assert.EqualValues(t, 1, writes.Load())
+			}
 		})
 	}
 }

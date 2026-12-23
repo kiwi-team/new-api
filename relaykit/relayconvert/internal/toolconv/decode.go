@@ -58,12 +58,14 @@ func extractOpenAIChatRequest(request any) (any, Set, error) {
 	for index, tool := range source.Tools {
 		if tool.Type == "function" || tool.Type == "" {
 			if definition, ok := decodeOpenAIChatPseudoHostedTool(tool.Function.Name); ok {
+				definition.CacheControl = tool.CacheControl
 				set.Definitions = append(set.Definitions, definition)
 				continue
 			}
 			set.Definitions = append(set.Definitions, Definition{
-				Kind:      KindFunction,
-				Execution: ExecutionClient,
+				Kind:         KindFunction,
+				Execution:    ExecutionClient,
+				CacheControl: tool.CacheControl,
 				Function: &Function{
 					Name:        tool.Function.Name,
 					Description: tool.Function.Description,
@@ -125,6 +127,7 @@ func extractOpenAIChatRequest(request any) (any, Set, error) {
 		if err != nil {
 			return nil, Set{}, fmt.Errorf("tools[%d]: %w", index, err)
 		}
+		definition.CacheControl = tool.CacheControl
 		set.Definitions = append(set.Definitions, definition)
 	}
 

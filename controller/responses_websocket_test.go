@@ -28,6 +28,8 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -333,6 +335,7 @@ func waitPerfCounters(t *testing.T, wantRequests int64) (requests, successes int
 
 func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
 	t.Helper()
+	require.NoError(t, i18n.Init())
 	user, token := setupResponsesWSRequestTest(t)
 	previousTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -414,11 +417,17 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 		c.Set(common.RequestIdKey, "responses-ws-billing")
 		ResponsesWebSocket(c)
 	})
-	engine.POST("/v1/responses", middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
-		defer func() { fixture.httpDone <- struct{}{} }()
-		c.Set(common.RequestIdKey, "responses-http-billing")
-		Relay(c, types.RelayFormatOpenAIResponses)
-	})
+	for path, format := range map[string]types.RelayFormat{
+		"/v1/responses":        types.RelayFormatOpenAIResponses,
+		"/v1/chat/completions": types.RelayFormatOpenAI,
+		"/v1/messages":         types.RelayFormatClaude,
+	} {
+		engine.POST(path, middleware.TokenAuth(), middleware.ModelRequestRateLimit(), middleware.Distribute(), func(c *gin.Context) {
+			defer func() { fixture.httpDone <- struct{}{} }()
+			c.Set(common.RequestIdKey, "responses-http-billing")
+			Relay(c, format)
+		})
+	}
 	gateway := httptest.NewServer(engine)
 	fixture.gatewayURL = gateway.URL
 	t.Cleanup(gateway.Close)
@@ -1005,6 +1014,305 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				assert.Equal(t, int64(1), successes)
 			})
 		}
+	}
+}
+
+func (fixture *responsesWSBillingTest) addSSEBackup(t *testing.T, channelType int) *model.Channel {
+	t.Helper()
+	backup := &model.Channel{
+		Name: "backup", Key: "key-two", Status: common.ChannelStatusEnabled, Type: channelType,
+		Group: "default", Models: "ws-billing", BaseURL: fixture.channel.BaseURL, ModelMapping: fixture.channel.ModelMapping,
+	}
+	require.NoError(t, model.DB.Create(backup).Error)
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Where("channel_id = ?", backup.Id).Delete(&model.Ability{}).Error)
+		require.NoError(t, model.DB.Delete(backup).Error)
+	})
+	require.NoError(t, backup.AddAbilities(model.DB))
+	return backup
+}
+
+func (fixture *responsesWSBillingTest) waitForSSERefund(t *testing.T) {
+	t.Helper()
+	// The token reservation is the last part of the asynchronous refund.
+	require.Eventually(t, func() bool {
+		var token model.Token
+		return model.DB.First(&token, fixture.token.Id).Error == nil && token.RemainQuota == 3000
+	}, 3*time.Second, 10*time.Millisecond)
+	assertResponsesWSAccounting(t, fixture, nil)
+}
+
+func TestChatAndMessagesSSEChannelFailover(t *testing.T) {
+	const (
+		chat       = "/v1/chat/completions"
+		messages   = "/v1/messages"
+		responses  = "/v1/responses"
+		gemini     = "gemini"
+		xai        = "xai"
+		role       = `{"id":"discarded","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`
+		limited    = `{"error":{"type":"rate_limit_error","message":"limited","code":429}}`
+		start      = `{"type":"message_start","message":{"id":"discarded","type":"message","role":"assistant","model":"claude","content":[],"usage":{"input_tokens":12,"output_tokens":1}}}`
+		block      = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		overloaded = `{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`
+		created    = `{"type":"response.created","response":{"id":"discarded","status":"in_progress","output":[]}}`
+		failed     = `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"unavailable"}}}`
+	)
+	for _, tc := range []struct {
+		name, client, upstream string
+		events                 []string
+		attempts, status       int
+		keyRule                bool
+	}{
+		{"chat first event", chat, chat, []string{limited}, 2, 200, false},
+		{"chat named SSE error", chat, chat, []string{role, "event: error\ndata: " + `{"message":"temporarily unavailable"}`}, 2, 200, false},
+		{"messages named SSE error", messages, messages, []string{start, "event: error\ndata: upstream overloaded"}, 2, 200, false},
+		{"chat role then error", chat, chat, []string{role, limited}, 2, 200, true},
+		{"messages first event", messages, messages, []string{overloaded}, 2, 200, false},
+		{"messages metadata then error", messages, messages, []string{start, `{"type":"ping"}`, block, overloaded}, 2, 200, true},
+		{"chat via messages", chat, messages, []string{start, overloaded}, 2, 200, false},
+		{"messages via chat", messages, chat, []string{role, limited}, 2, 200, false},
+		{"chat via responses", chat, responses, []string{created, failed}, 2, 200, false},
+		{"messages via responses", messages, responses, []string{created, failed}, 2, 200, false},
+		{"chat via Gemini", chat, gemini, []string{`{"error":{"code":429,"message":"limited","status":"RESOURCE_EXHAUSTED"}}`}, 2, 200, false},
+		{"messages via Gemini", messages, gemini, []string{limited}, 2, 200, false},
+		{"responses via Gemini", responses, gemini, []string{limited}, 2, 200, false},
+		{"chat via xAI", chat, xai, []string{role, limited}, 2, 200, false},
+		{"chat error finish", chat, chat, []string{role, `{"choices":[{"delta":{},"finish_reason":"error","error":{"message":"failed"}}]}`}, 2, 200, false},
+		{"messages empty thinking block", messages, messages, []string{start, `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`, overloaded}, 2, 200, false},
+		{"chat excluded status", chat, chat, []string{role, `{"error":{"status":504,"message":"timeout"}}`}, 1, 504, false},
+		{"messages excluded status", messages, messages, []string{start, `{"type":"error","status":504,"error":{"type":"timeout","message":"timeout"}}`}, 1, 504, false},
+		{"chat text", chat, chat, []string{role, `{"choices":[{"delta":{"content":"hello"}}]}`, limited}, 1, 200, false},
+		{"chat output with error", chat, chat, []string{role, `{"choices":[{"delta":{"content":"hello"}}],"error":{"message":"failed"}}`}, 1, 200, false},
+		{"chat usage with error", chat, chat, []string{role, `{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15},"error":{"message":"failed"}}`}, 1, 200, false},
+		{"chat reasoning", chat, chat, []string{role, `{"choices":[{"delta":{"reasoning_content":"thought"}}]}`, limited}, 1, 200, false},
+		{"chat tool", chat, chat, []string{role, `{"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"run"}}]}}]}`, limited}, 1, 200, false},
+		{"messages thinking", messages, messages, []string{start, `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thought"}}`, overloaded}, 1, 200, false},
+		{"messages text", messages, messages, []string{start, block, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`, overloaded}, 1, 200, false},
+		{"messages prefilled block", messages, messages, []string{start, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`, overloaded}, 1, 200, false},
+		{"messages tool", messages, messages, []string{start, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"run","input":{}}}`, overloaded}, 1, 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
+			oldRetries := common.RetryTimes
+			common.RetryTimes = 1
+			t.Cleanup(func() { common.RetryTimes = oldRetries })
+			firstPath := tc.upstream
+			switch tc.upstream {
+			case messages:
+				require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeAnthropic).Error)
+			case gemini:
+				require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeGemini).Error)
+				firstPath = "/" + model_setting.GetGeminiVersionSetting("gpt-4o") + "/models/gpt-4o:streamGenerateContent"
+			case xai:
+				require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeXai).Error)
+				firstPath = chat
+			case responses:
+				settings := model_setting.GetGlobalSettings()
+				original := settings.ChatCompletionsToResponsesPolicy
+				settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{
+					Enabled: true, ChannelIDs: []int{fixture.channel.Id}, ModelPatterns: []string{"^ws-billing$"},
+				}
+				t.Cleanup(func() { settings.ChatCompletionsToResponsesPolicy = original })
+			}
+			// An ordered key rule must win even when the backup has higher
+			// priority and the default retry budget is zero.
+			firstPriority := int64(1)
+			if tc.keyRule {
+				firstPriority = -1
+				common.RetryTimes = 0
+			}
+			require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", fixture.channel.Id).Update("priority", firstPriority).Error)
+			backupType := constant.ChannelTypeOpenAI
+			payload := `{"model":"ws-billing","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+			success := []string{
+				`{"id":"winner","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"replacement"}}]}`,
+				`{"id":"winner","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}}`,
+				"[DONE]",
+			}
+			switch tc.client {
+			case responses:
+				payload = `{"model":"ws-billing","stream":true,"input":"hi"}`
+				success = []string{
+					`{"type":"response.output_text.delta","delta":"replacement"}`,
+					`{"type":"response.completed","response":{"id":"winner","status":"completed","usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}`,
+				}
+			case messages:
+				backupType = constant.ChannelTypeAnthropic
+				success = []string{
+					strings.Replace(start, "discarded", "winner", 1), block,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"replacement"}}`,
+					`{"type":"content_block_stop","index":0}`,
+					`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+					`{"type":"message_stop"}`,
+				}
+			}
+			backup := fixture.addSSEBackup(t, backupType)
+			if tc.keyRule {
+				fixture.token.ChannelRules = fmt.Sprintf(`{"ws-billing":{"random_type":"order","retry":1,"channels":[{"id":%d},{"id":%d}]}}`, fixture.channel.Id, backup.Id)
+				require.NoError(t, fixture.token.Update())
+			}
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				attempt := attempts.Add(1)
+				events := tc.events
+				if attempt == 1 {
+					assert.Equal(t, firstPath, r.URL.Path)
+				} else {
+					assert.Equal(t, tc.client, r.URL.Path)
+					events = success
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, event := range events {
+					if strings.HasPrefix(event, "event: ") {
+						_, _ = fmt.Fprintf(w, "%s\n\n", event)
+						continue
+					}
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+				}
+				if attempt == 1 && tc.attempts == 2 {
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}
+			}
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+tc.client, strings.NewReader(payload))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, tc.status, response.StatusCode, string(body))
+			require.Equal(t, tc.attempts, int(attempts.Load()), string(body))
+			if tc.attempts == 2 {
+				assert.NotContains(t, string(body), "discarded")
+				assert.NotContains(t, string(body), `"error"`)
+				assert.Equal(t, 1, strings.Count(string(body), "replacement"), string(body))
+				assertResponsesWSAccounting(t, fixture, []int{1000})
+				var log model.Log
+				require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).First(&log).Error)
+				assert.Equal(t, backup.Id, log.ChannelId)
+			} else if tc.status != 200 {
+				assert.NotContains(t, string(body), "discarded")
+				fixture.waitForSSERefund(t)
+			} else {
+				assert.Contains(t, string(body), "discarded")
+			}
+		})
+	}
+}
+
+func TestResponsesSSEChannelFailover(t *testing.T) {
+	previousRanges := operation_setting.AutomaticRetryStatusCodeRanges
+	t.Cleanup(func() { operation_setting.AutomaticRetryStatusCodeRanges = previousRanges })
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("100-199,300-407,409-503,505-523,525-599"))
+	const (
+		created     = `{"type":"response.created","response":{"id":"first","status":"in_progress","output":[]}}`
+		progress    = `{"type":"response.in_progress","response":{"id":"first","status":"in_progress"}}`
+		limited     = `{"type":"error","code":"rate_limit_exceeded","message":"exceeded token rate limit"}`
+		failed      = `{"type":"response.failed","response":{"id":"first","status":"failed","error":{"code":"server_error","message":"upstream failure"},"usage":null}}`
+		replacement = `{"type":"response.created","response":{"id":"second","status":"in_progress"}}`
+		completed   = `{"type":"response.completed","response":{"id":"second","status":"completed","usage":{"input_tokens":8,"output_tokens":1,"total_tokens":9}}}`
+	)
+	for _, tc := range []struct {
+		name                     string
+		events                   []string
+		retries                  int
+		wantAttempts, wantStatus int
+	}{
+		{"first event rate limit", []string{limited}, 1, 2, 200},
+		{"Azure limit without code", []string{`{"type":"error","message":"Your requests to gpt-6.2-sol for gpt-6.2-sol in swedencentral have exceeded token rate limit."}`}, 1, 2, 429},
+		{"numeric error code", []string{`{"type":"error","code":429,"message":"limited"}`}, 1, 2, 429},
+		{"failure after metadata", []string{created, progress, failed}, 1, 2, 200},
+		{"nested error", []string{created, `{"type":"error","error":{"message":"temporarily unavailable","status":503}}`}, 1, 2, 200},
+		{"error envelope", []string{`{"error":{"code":"server_error","message":"temporarily unavailable"}}`}, 1, 2, 200},
+		{"empty message before failure", []string{created, `{"type":"response.output_item.added","item":{"type":"message","content":[]}}`, `{"type":"response.content_part.added","part":{"type":"output_text","text":""}}`, failed}, 1, 2, 200},
+		{"status included", []string{`{"type":"response.error","status_code":400,"message":"upstream rejected request"}`}, 1, 2, 200},
+		{"status excluded", []string{`{"type":"error","status":408,"message":"timeout"}`}, 1, 1, 408},
+		{"always excluded", []string{`{"type":"error","status":504,"message":"gateway timeout"}`}, 1, 1, 504},
+		{"both channels limited", []string{created, limited}, 10, 2, 429},
+		{"retry budget exhausted", []string{failed}, 1, 2, 502},
+		{"no retry budget", []string{created, failed}, 0, 1, 200},
+		{"only metadata then EOF", []string{created, progress}, 1, 1, 200},
+		{"metadata buffer full", []string{created, progress, progress, progress, progress, progress, progress, progress, progress, failed}, 1, 1, 200},
+		{"text already sent", []string{created, `{"type":"response.output_text.delta","delta":"hello"}`, failed}, 1, 1, 200},
+		{"reasoning already sent", []string{created, `{"type":"response.reasoning_summary_text.delta","delta":"thinking"}`, limited}, 1, 1, 200},
+		{"tool started", []string{created, `{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"run"}}`, failed}, 1, 1, 200},
+		{"failed with usage", []string{created, `{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}`}, 1, 1, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(*websocket.Conn, *http.Request) {})
+			oldRetries := common.RetryTimes
+			common.RetryTimes = tc.retries
+			t.Cleanup(func() { common.RetryTimes = oldRetries })
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				events := tc.events
+				attempt := attempts.Add(1)
+				if attempt > 1 && tc.wantStatus == http.StatusOK {
+					events = []string{replacement, completed}
+				}
+				for _, event := range events {
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
+				}
+				if attempt == 1 && tc.wantAttempts > 1 {
+					// The rejection itself must trigger failover even if the
+					// upstream leaves the connection open after the event.
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}
+			}
+			// Same-priority channels exercise the weighted selector, including
+			// exhaustion when the retry budget exceeds the number of candidates.
+			backup := fixture.addSSEBackup(t, constant.ChannelTypeOpenAI)
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hi","stream":true}`))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			select {
+			case <-fixture.httpDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("HTTP request did not finish")
+			}
+			require.Equal(t, tc.wantAttempts, int(attempts.Load()))
+			require.Equal(t, tc.wantStatus, response.StatusCode, string(body))
+			if tc.wantStatus != http.StatusOK {
+				assert.Contains(t, string(body), `"error"`)
+				assert.NotContains(t, string(body), "response.created")
+				fixture.waitForSSERefund(t)
+				return
+			}
+			wantEvents := tc.events
+			if tc.wantAttempts > 1 {
+				wantEvents = []string{replacement, completed}
+				assertResponsesWSAccounting(t, fixture, []int{1000})
+				var success model.Log
+				require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).First(&success).Error)
+				assert.Equal(t, "second", success.UpstreamMessageId)
+				assert.Equal(t, "second", success.MessageId)
+				var other struct {
+					Admin struct {
+						Channels []string `json:"use_channel"`
+					} `json:"admin_info"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(success.Other, &other))
+				assert.ElementsMatch(t, []string{fmt.Sprint(fixture.channel.Id), fmt.Sprint(backup.Id)}, other.Admin.Channels)
+			}
+			var gotEvents []string
+			for line := range strings.SplitSeq(string(body), "\n") {
+				if data, ok := strings.CutPrefix(line, "data: "); ok {
+					gotEvents = append(gotEvents, data)
+				}
+			}
+			assert.Equal(t, wantEvents, gotEvents)
+		})
 	}
 }
 

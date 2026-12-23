@@ -156,6 +156,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/log/error-logs/:id/header":                         accessTokenLegacyRule,
 	"GET /api/log/error-logs/:id/timing":                         accessTokenLegacyRule,
 	"GET /api/log/error-logs/export":                             accessTokenLegacyRule,
+	"GET /api/log/error-logs/summary":                            accessTokenLegacyRule,
 	"GET /api/model_route_config/":                               accessTokenLegacyRule,
 	"GET /api/model_route_config/:id":                            accessTokenLegacyRule,
 	"GET /api/model_route_config/search":                         accessTokenLegacyRule,

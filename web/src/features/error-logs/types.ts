@@ -50,6 +50,9 @@ export type ErrorLog = {
 }
 
 export type ErrorLogFilters = {
+  status_code?: string
+  error_code?: string
+  no_channel?: 'true'
   upstream_request_id?: string
   id?: string
   ip?: string
@@ -83,4 +86,35 @@ export type ApiResponse<T = unknown> = {
   success: boolean
   message?: string
   data?: T
+}
+
+export type ErrorLogSummary = {
+  total: number
+  requests: number
+  client_uids: number
+  channels: number
+  server_errors: number
+  rate_limited: number
+  start: number
+  end: number
+  bucket_seconds: number
+  trend: number[]
+  top_errors: {
+    status_code: number
+    error_code: string
+    requests: number
+    total: number
+    sample: string
+  }[]
+  top_channels: {
+    channel_id: number
+    channel_name: string
+    total: number
+  }[]
+  top_models: { model_name: string; total: number }[]
+}
+
+export type ErrorLogFocus = {
+  label: string
+  filters: ErrorLogFilters
 }

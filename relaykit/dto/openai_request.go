@@ -112,6 +112,7 @@ type GeneralOpenAIRequest struct {
 	PromptCacheKey       string          `json:"prompt_cache_key,omitempty"`
 	PromptCacheOptions   json.RawMessage `json:"prompt_cache_options,omitempty"`
 	PromptCacheRetention json.RawMessage `json:"prompt_cache_retention,omitempty"`
+	CacheControl         json.RawMessage `json:"cache_control,omitempty"`
 	LogitBias            json.RawMessage `json:"logit_bias,omitempty"`
 	Metadata             json.RawMessage `json:"metadata,omitempty"`
 	Prediction           json.RawMessage `json:"prediction,omitempty"`
@@ -481,6 +482,7 @@ type ToolCallRequest struct {
 	ID           string              `json:"id,omitempty"`
 	Type         string              `json:"type"`
 	Function     FunctionRequest     `json:"function"`
+	CacheControl json.RawMessage     `json:"cache_control,omitempty"`
 	Custom       json.RawMessage     `json:"custom,omitempty"`
 	ExtraContent *OpenAIExtraContent `json:"extra_content,omitempty"`
 	// Native is a complete vendor tool object sent instead of the fields

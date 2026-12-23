@@ -375,6 +375,7 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
 		logRoute.GET("/error-logs", middleware.RootAuth(), controller.GetAllErrorLogs)
+		logRoute.GET("/error-logs/summary", middleware.RootAuth(), controller.GetErrorLogSummary)
 		logRoute.GET("/error-logs/:id/body", middleware.RootAuth(), controller.GetErrorLogBody)
 		logRoute.GET("/error-logs/:id/timing", middleware.RootAuth(), controller.GetErrorLogTiming)
 		logRoute.DELETE("/", middleware.AdminAuth(), controller.DeleteHistoryLogs)
